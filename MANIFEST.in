@@ -1,0 +1,5 @@
+include LICENSE NOTICE tools/build_rpu_assets.py docs/rpu_ops.md docs/rpu_ops.zh-CN.md tests/unit/test_rpu_assets_build.py
+recursive-include xinfer/ops/backends/rpu/src CMakeLists.txt generate_catalog.py catalog.json *.cc *.hpp *.inc *.h *.rc
+recursive-include tests/rpu CMakeLists.txt *.py *.cpp *.hpp *.h
+recursive-include tests/ops/rpu test_*.py
+recursive-exclude xinfer/ops/backends/rpu *.ref *.so *.o *.a
