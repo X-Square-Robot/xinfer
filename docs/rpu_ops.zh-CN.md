@@ -8,10 +8,10 @@ RPU 算子后端位于 `xinfer/ops/backends/rpu/`，单独构建为 `xinfer_rpu.
 
 ## 分发与依赖
 
-| 组件 | 源码分发包 | 使用条件 |
+| 组件 | 获取方式 | 使用条件 |
 |---|---|---|
-| 主机 C++17 运行时、绑定、catalog 与 Python 适配器 | 包含 | 主机解析及设备运行时接入 |
-| 设备 `.rc` 源码及其配套头文件 | 包含 | 使用另行提供的编译器构建算子资产包 |
+| 主机 C++17 运行时、绑定与 catalog | XInfer Git 仓库 | 主机解析及设备运行时接入 |
+| 设备 `.rc` 源码及其配套头文件 | XInfer Git 仓库 | 使用另行提供的编译器构建算子资产包 |
 | 生成的 `.ref` 算子资产 | 另行提供 | 实际算子执行 |
 | Rhino Launch SDK 与 `hxcc` | 由 HUIXI-AI 另行提供 | 运行时构建需要 SDK；设备源码编译需要编译器 |
 | 模型 checkpoint 与请求数据 | 另行提供 | 模型级评估 |
@@ -21,15 +21,17 @@ RPU 算子后端位于 `xinfer/ops/backends/rpu/`，单独构建为 `xinfer_rpu.
 及设备执行是独立步骤。上游第三方归属见 [NOTICE](../NOTICE)。
 
 设备源码面向 R1 Layer0 接口。后续硬件代际的兼容性需要单独移植和验证。
-源码归档包含原生 RPU 源码，Python wheel 包含 Python 适配层，
-原生运行库和设备资产另行构建。
+从 XInfer Git 仓库获取源码，构建原生 RPU 库和算子资产。Python 分发包包含
+适配层。构建时请使用与正在运行的 Python 代码匹配的 Git 版本。
 
 ## 仅主机构建
 
 使用 C++17 编译器、CMake 3.18 或更新版本，以及安装了 Apache TVM FFI 的
-Python 环境。在仓库根目录执行：
+Python 环境。克隆 XInfer 后，在仓库根目录构建。
 
 ```bash
+git clone https://github.com/X-Square-Robot/xinfer.git
+cd xinfer
 python -m pip install -e ".[kernels]"
 cmake -S xinfer/ops/backends/rpu/src -B build/rpu-host \
   -DCMAKE_BUILD_TYPE=Release \

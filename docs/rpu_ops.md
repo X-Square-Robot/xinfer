@@ -9,10 +9,10 @@ entry point is `from xinfer.ops.backends import rpu`.
 
 ## Distribution and dependencies
 
-| Component | Source distribution | Required use |
+| Component | Where to get it | Required use |
 |---|---|---|
-| Host C++17 runtime, bindings, catalog and Python adapters | Included | Host resolution and device runtime integration |
-| Device `.rc` source and its supporting headers | Included | Compile an operator-asset bundle with an externally supplied compiler |
+| Host C++17 runtime, bindings and catalog | XInfer Git repository | Host resolution and device runtime integration |
+| Device `.rc` source and its supporting headers | XInfer Git repository | Compile an operator-asset bundle with an externally supplied compiler |
 | Generated `.ref` operator assets | Supplied separately | Real operator execution |
 | Rhino Launch SDK and `hxcc` | Supplied separately by HUIXI-AI | SDK for runtime builds; compiler for device-source builds |
 | Model checkpoints and request data | Supplied separately | Model-level evaluation |
@@ -25,15 +25,18 @@ Upstream third-party attribution is recorded in [NOTICE](../NOTICE).
 
 The device sources target the R1 Layer0 interface. Compatibility with later
 hardware generations requires a separate port and validation.
-Native RPU sources are distributed in the source archive. The Python wheel
-contains the Python adapters, with native libraries and assets built separately.
+Build the native RPU library and operator assets from a Git checkout of XInfer.
+Python distributions contain the adapters. Use the Git revision that matches
+the Python code you are running.
 
 ## Host-only build
 
 Use a C++17 compiler, CMake 3.18 or newer, and Python with Apache TVM FFI.
-Run these commands from the repository root:
+Clone XInfer and run the build from the repository root.
 
 ```bash
+git clone https://github.com/X-Square-Robot/xinfer.git
+cd xinfer
 python -m pip install -e ".[kernels]"
 cmake -S xinfer/ops/backends/rpu/src -B build/rpu-host \
   -DCMAKE_BUILD_TYPE=Release \
