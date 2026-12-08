@@ -55,18 +55,22 @@ def _array(value, shape, dtype, name):
     return np.ascontiguousarray(value)
 
 
-def _buffer(value, context, shape, *, storage, layout="row_major", distribution="shared", immutable=None):
+def _buffer(
+    value, context, shape, *, storage, layout="row_major", distribution="shared", dtype="float16", immutable=None
+):
     if not isinstance(value, RpuBuffer) or value.context is not context:
         raise ValueError("Action buffers must belong to this RPU context")
     value._check()
     if (
         value.shape != shape
-        or value.dtype != np.dtype("float16")
+        or value.dtype != np.dtype(dtype)
         or value.storage != storage
         or value.layout != layout
         or value.distribution != distribution
     ):
-        raise ValueError(f"incompatible Action buffer; expected {storage}/{layout}/{distribution} FP16 {shape}")
+        raise ValueError(
+            f"incompatible Action buffer; expected {storage}/{layout}/{distribution} {dtype} {shape}"
+        )
     if immutable is not None and value.immutable != immutable:
         raise ValueError("Action buffer has incompatible immutability")
     return value
@@ -132,24 +136,76 @@ class DenoiseWeights:
     """
 
     buffers: Mapping[str, RpuBuffer]
+    precision: str = "fp16"
+    spm_layers: tuple[int, ...] = ()
 
     @classmethod
-    def from_buffers(cls, context, buffers: Mapping[str, RpuBuffer]):
-        expected = {"action.input": ((1024, 64), "nk16"), "action.output": ((64, 1024), "nk16")}
+    def from_buffers(
+        cls, context, buffers: Mapping[str, RpuBuffer], *, precision: str = "fp16", spm_layers: Sequence[int] = ()
+    ):
+        if precision not in ("fp16", "mxint8"):
+            raise ValueError(f"Action precision must be 'fp16' or 'mxint8', got {precision!r}")
+        spm_tuple = tuple(sorted({int(layer) for layer in spm_layers}))
+        if spm_tuple and precision != "mxint8":
+            raise ValueError("Action spm_layers requires precision='mxint8'")
+        spm_set = set(spm_tuple)
+        # Map key -> (shape, storage, layout, distribution, dtype, immutable)
+        expected = {
+            "action.input": ((1024, 64), "ddr", "nk16", "shared", "float16", True),
+            "action.output": ((64, 1024), "ddr", "nk16", "shared", "float16", True),
+        }
         for layer in range(24):
-            for name, shape in (("gate", (8, 256, 1024)), ("up", (8, 256, 1024)), ("down", (8, 1024, 256))):
-                expected[f"action.{layer}.{name}"] = (shape, "tp8_nk16")
-            if layer in FULL_ATTENTION_LAYERS:
-                expected[f"action.{layer}.qkv"] = ((4, 8, 256, 1024), "tp8_nk16")
-                expected[f"action.{layer}.o"] = ((8, 1024, 256), "tp8_nk16")
-                expected[f"action.{layer}.qk_norm"] = ((2, 256), "row_major")
+            if precision == "fp16":
+                for name, shape in (("gate", (8, 256, 1024)), ("up", (8, 256, 1024)), ("down", (8, 1024, 256))):
+                    expected[f"action.{layer}.{name}"] = (shape, "ddr", "tp8_nk16", "shared", "float16", True)
+                if layer in FULL_ATTENTION_LAYERS:
+                    expected[f"action.{layer}.qkv"] = ((4, 8, 256, 1024), "ddr", "tp8_nk16", "shared", "float16", True)
+                    expected[f"action.{layer}.o"] = ((8, 1024, 256), "ddr", "tp8_nk16", "shared", "float16", True)
+                    expected[f"action.{layer}.qk_norm"] = ((2, 256), "ddr", "row_major", "shared", "float16", True)
+            else:
+                in_spm = layer in spm_set
+                storage = "spm" if in_spm else "ddr"
+                dist = "local" if in_spm else "shared"
+                imm = None if in_spm else True
+                col_l = "spm_mxint8_col" if in_spm else "tp8_mxint8_col"
+                col_s = "spm_mxint8_col_scale" if in_spm else "tp8_mxint8_col_scale"
+                row_l = "spm_mxint8_row" if in_spm else "tp8_mxint8_row"
+                row_s = "spm_mxint8_row_scale" if in_spm else "tp8_mxint8_row_scale"
+                for name in ("gate", "up"):
+                    w_shape = (256, 1024) if in_spm else (8, 256, 1024)
+                    s_shape = (256, 32) if in_spm else (8, 256, 32)
+                    expected[f"action.{layer}.{name}"] = (w_shape, storage, col_l, dist, "uint8", imm)
+                    expected[f"action.{layer}.{name}_scale"] = (s_shape, storage, col_s, dist, "uint8", imm)
+                expected[f"action.{layer}.down"] = (
+                    (1024, 256) if in_spm else (8, 1024, 256), storage, row_l, dist, "uint8", imm
+                )
+                expected[f"action.{layer}.down_scale"] = (
+                    (1024, 8) if in_spm else (8, 1024, 8), storage, row_s, dist, "uint8", imm
+                )
+                if layer in FULL_ATTENTION_LAYERS:
+                    expected[f"action.{layer}.qkv"] = (
+                        (4, 256, 1024) if in_spm else (4, 8, 256, 1024), storage, col_l, dist, "uint8", imm
+                    )
+                    expected[f"action.{layer}.qkv_scale"] = (
+                        (4, 256, 32) if in_spm else (4, 8, 256, 32), storage, col_s, dist, "uint8", imm
+                    )
+                    expected[f"action.{layer}.o"] = (
+                        (1024, 256) if in_spm else (8, 1024, 256), storage, row_l, dist, "uint8", imm
+                    )
+                    expected[f"action.{layer}.o_scale"] = (
+                        (1024, 8) if in_spm else (8, 1024, 8), storage, row_s, dist, "uint8", imm
+                    )
+                    expected[f"action.{layer}.qk_norm"] = ((2, 256), "ddr", "row_major", "shared", "float16", True)
         missing = set(expected) - set(buffers)
         if missing:
             raise ValueError(f"Action weight owners are missing {sorted(missing)}")
         result = {}
-        for name, (shape, layout) in expected.items():
-            result[name] = _buffer(buffers[name], context, shape, storage="ddr", layout=layout, immutable=True)
-        return cls(result)
+        for name, (shape, storage, layout, dist, dtype, imm) in expected.items():
+            result[name] = _buffer(
+                buffers[name], context, shape, storage=storage, layout=layout,
+                distribution=dist, dtype=dtype, immutable=imm,
+            )
+        return cls(result, precision=precision, spm_layers=spm_tuple)
 
     def layer(self, layer, name):
         return self.buffers[f"action.{layer}.{name}"]
@@ -332,6 +388,8 @@ class PreparedDenoise:
         collective_window: int = 1,
         whole_stage: bool = False,
         fused_steps: bool = False,
+        precision: str = "fp16",
+        spm_layers: Sequence[int] = (),
     ):
         if (
             not isinstance(max_cached_buckets, int)
@@ -357,15 +415,27 @@ class PreparedDenoise:
             context.require_collective_window(collective_window, family="M16")
         if whole_stage or fused_steps:
             context.require_batch_fused()
+        if precision not in ("fp16", "mxint8"):
+            raise ValueError(f"Action precision must be 'fp16' or 'mxint8', got {precision!r}")
+        if precision == "mxint8" and collective_window != 1:
+            raise ValueError("MXINT8 Action requires whole_stage, fused_steps, or collective_window=1")
         self.collective_window = collective_window
         self.whole_stage = whole_stage
         self.fused_steps = fused_steps
         if len(prefix_caches) != 6:
             raise ValueError("Action needs exactly six resident full-attention prefix cache pairs")
         self.context = context
+        if isinstance(weights, DenoiseWeights):
+            precision = weights.precision if precision == "fp16" and weights.precision != "fp16" else precision
+            spm_layers = weights.spm_layers if not spm_layers and weights.spm_layers else spm_layers
+            raw_buffers = weights.buffers
+        else:
+            raw_buffers = weights
         self.weights = DenoiseWeights.from_buffers(
-            context, weights.buffers if isinstance(weights, DenoiseWeights) else weights
+            context, raw_buffers, precision=precision, spm_layers=spm_layers,
         )
+        self.precision = self.weights.precision
+        self.spm_layers = self.weights.spm_layers
         self.source_caches = tuple(prefix_caches)
         for key, value in self.source_caches:
             for cache, layout in ((key, "causal_k_cache"), (value, "causal_v_cache")):
@@ -456,8 +526,10 @@ class PreparedDenoise:
             occurrence = 48 * step + 2 * layer + kind
             return 3 + (occurrence % 47)
 
+        mxint8 = self.precision == "mxint8"
+
         def down(src, weight, residual, stream, norm, gate_row, next_row, *,
-                 next2_row=None, w_out=None, layer=None, kind=None):
+                 w_scale=None, next2_row=None, w_out=None, layer=None, kind=None):
             tensors = dict(
                 x=src,
                 w=weight,
@@ -468,6 +540,8 @@ class PreparedDenoise:
                 gate_row=gate_row,
                 next_row=next_row,
             )
+            if w_scale is not None:
+                tensors["w_scale"] = w_scale
             if next2_row is not None:
                 tensors.update(next2_row=next2_row, w_out=w_out)
             integers = None
@@ -519,16 +593,19 @@ class PreparedDenoise:
             for layer in range(24):
                 if layer in FULL_ATTENTION_LAYERS:
                     copy(self.weights.layer(layer, "qk_norm"), w.qk_norm, "broadcast")
+                    qkv_tensors = dict(
+                        x=w.normalized,
+                        planes=w.planes,
+                        w=self.weights.layer(layer, "qkv"),
+                        qk_weight=w.qk_norm,
+                        cos=self.cosine,
+                        sin=self.sine,
+                    )
+                    if mxint8:
+                        qkv_tensors["w_scale"] = self.weights.layer(layer, "qkv_scale")
                     op(
                         "qkv_proj",
-                        dict(
-                            x=w.normalized,
-                            planes=w.planes,
-                            w=self.weights.layer(layer, "qkv"),
-                            qk_weight=w.qk_norm,
-                            cos=self.cosine,
-                            sin=self.sine,
-                        ),
+                        qkv_tensors,
                         integers={"position_offset": 0},
                         scalars={"epsilon": 1.0e-6},
                     )
@@ -550,18 +627,21 @@ class PreparedDenoise:
                         w.normalized,
                         rows[2 * layer],
                         rows[2 * layer + 1],
+                        w_scale=self.weights.layer(layer, "o_scale") if mxint8 else None,
                         layer=layer,
                         kind=0,
                     )
-                op(
-                    "gemm_glu",
-                    dict(
-                        x=w.normalized,
-                        out=w.gate,
-                        w_gate=self.weights.layer(layer, "gate"),
-                        w_up=self.weights.layer(layer, "up"),
-                    ),
+                glu_tensors = dict(
+                    x=w.normalized,
+                    out=w.gate,
+                    w_gate=self.weights.layer(layer, "gate"),
+                    w_up=self.weights.layer(layer, "up"),
                 )
+                if mxint8:
+                    glu_tensors["w_gate_scale"] = self.weights.layer(layer, "gate_scale")
+                    glu_tensors["w_up_scale"] = self.weights.layer(layer, "up_scale")
+                op("gemm_glu", glu_tensors)
+                down_scale = self.weights.layer(layer, "down_scale") if mxint8 else None
                 next_layer = layer + 1
                 if next_layer == 24:
                     down(
@@ -572,6 +652,7 @@ class PreparedDenoise:
                         w.normalized,
                         rows[2 * layer + 1],
                         rows[48],
+                        w_scale=down_scale,
                         layer=layer,
                         kind=1,
                     )
@@ -584,6 +665,7 @@ class PreparedDenoise:
                         w.mixed,
                         rows[2 * layer + 1],
                         rows[2 * next_layer],
+                        w_scale=down_scale,
                         next2_row=rows[2 * next_layer + 1],
                         w_out=w.normalized,
                         layer=layer,
@@ -598,6 +680,7 @@ class PreparedDenoise:
                         w.normalized,
                         rows[2 * layer + 1],
                         rows[2 * next_layer],
+                        w_scale=down_scale,
                         layer=layer,
                         kind=1,
                     )
@@ -773,6 +856,8 @@ class PreparedDenoise:
             collectives_per_step=30,
             collective_window=self.collective_window,
             whole_stage=self.whole_stage,
+            precision=self.precision,
+            spm_layers=list(self.spm_layers),
             collectives_per_request=240,
             cached_buckets=sorted(self._plans),
             max_cached_buckets=self.max_cached_buckets,

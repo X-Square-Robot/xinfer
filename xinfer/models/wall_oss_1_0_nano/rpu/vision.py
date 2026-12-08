@@ -24,6 +24,13 @@ MERGED_ROWS = 217
 CAMERA_PATCH_ROWS = (308, 280, 280)
 SLOT_BYTES = PATCH_ROWS * 1024 * 2
 WORKSPACE_BYTES = 3 * SLOT_BYTES
+# P2 compact FP8 workspace inside the shared 6 MiB workspace arena:
+# three FP16 slots (0..2) plus one shared FP8 activation + scale scratch (slot 3).
+FP8_Q_OFFSET = 3 * SLOT_BYTES
+FP8_Q_BYTES = PATCH_ROWS * 1024  # also covers single-chunk merger [217, 4096]
+FP8_SA_OFFSET = FP8_Q_OFFSET + FP8_Q_BYTES
+FP8_SA_BYTES = PATCH_ROWS * 16 * 2
+FP8_WORKSPACE_BYTES = FP8_SA_OFFSET + FP8_SA_BYTES
 
 
 def vision_coordinates() -> np.ndarray:
@@ -95,9 +102,12 @@ class VisionPlan:
     output_rows = MERGED_ROWS
 
     def __init__(self, context, config, weights: Mapping, position_embedding, *, workspace=None,
-                 fused=True, fused_reduce_norm=False, whole_stage=False, fused_stage=False):
+                 fused=True, fused_reduce_norm=False, whole_stage=False, fused_stage=False,
+                 precision="fp16"):
         if config.action_horizon != 16 or config.max_prefix_length != 512:
-            raise ValueError("VisionPlan requires the admitted WALL-OSS-1.0-Nano FP16 TP8 profile")
+            raise ValueError("VisionPlan requires the admitted WALL-OSS-1.0-Nano TP8 profile")
+        if precision not in ("fp16", "fp8_w8a8"):
+            raise ValueError(f"VisionPlan precision must be 'fp16' or 'fp8_w8a8', got {precision!r}")
         if not isinstance(fused, bool):
             raise TypeError("fused must be an explicit bool")
         if not isinstance(fused_reduce_norm, bool):
@@ -109,14 +119,19 @@ class VisionPlan:
         if whole_stage and fused_stage:
             raise ValueError("whole_stage already fuses the entire vision stage; "
                              "fused_stage is the embedding-plain/tower-merger-fused mode")
+        if precision == "fp8_w8a8" and (not fused or not fused_reduce_norm):
+            raise ValueError("FP8 W8A8 VisionPlan requires fused=True and fused_reduce_norm=True")
         self.context, self.config, self.weights, self.fused = context, config, weights, fused
+        self.precision = precision
         self.fused_reduce_norm = fused_reduce_norm
         self.whole_stage = whole_stage
         self.fused_stage = fused_stage
         self._collective_occurrence = 0
+        required_bytes = FP8_WORKSPACE_BYTES if precision == "fp8_w8a8" else WORKSPACE_BYTES
+        self.workspace_bytes = required_bytes
         self.workspace = (workspace if workspace is not None
-                          else context.empty((WORKSPACE_BYTES // 2,), distribution="local"))
-        if math.prod(self.workspace.shape) * 2 < WORKSPACE_BYTES or self.workspace.context is not context:
+                          else context.empty((required_bytes // 2,), distribution="local"))
+        if math.prod(self.workspace.shape) * 2 < required_bytes or self.workspace.context is not context:
             raise ValueError("VisionPlan workspace is too small or belongs to another context")
         self.pixels = context.empty((PATCH_ROWS, 1536), storage="ddr", distribution="shared")
         if sum(CAMERA_PATCH_ROWS) != PATCH_ROWS:
@@ -182,8 +197,9 @@ class VisionPlan:
         self.operations = tuple(self.operations)
         self.operation_count = len(self.operations)
         self.collective_count = 50  # patch gather + 24*(O+down) + merger reduce
-        # There are two merger chunks, each with its own explicit reduction.
-        self.collective_count += 1
+        if self.precision == "fp16":
+            # FP16 merger uses two chunks, each with its own explicit reduction.
+            self.collective_count += 1
 
     def _v(self, slot, shape, *, byte_offset=0, distribution="replicated", shard_axis=-1):
         return self.context.view(self.workspace, shape, offset_bytes=slot * SLOT_BYTES + byte_offset,
@@ -263,6 +279,26 @@ class VisionPlan:
             "gamma": self._w(stem + ".weight"), "beta": self._w(stem + ".bias"),
         }, integers=integers, scalars={"epsilon": 1.0e-6})
 
+    def _fp8_act(self, shape, *, distribution="replicated", shard_axis=-1):
+        q = self.context.view(
+            self.workspace, shape, offset_bytes=FP8_Q_OFFSET, dtype="uint8",
+            distribution=distribution, shard_axis=shard_axis,
+        )
+        sa_dist = "local" if distribution == "sharded" else distribution
+        sa = self.context.view(
+            self.workspace, (shape[0], 16), offset_bytes=FP8_SA_OFFSET, dtype="float16",
+            distribution=sa_dist, shard_axis=-1,
+        )
+        return q, sa
+
+    def _reduce_norm_fp8(self, partial, residual, x, q, a_scale, stem):
+        integers = ({"counter": self._next_counter()}
+                    if self.whole_stage or self.fused_stage else None)
+        self._op("all_reduce", {
+            "x": partial, "residual": residual, "out": x, "q": q, "a_scale": a_scale,
+            "gamma": self._w(stem + ".weight"), "beta": self._w(stem + ".bias"),
+        }, integers=integers, scalars={"epsilon": 1.0e-6})
+
     def _build_embedding(self):
         pixel = self._v(1, (PATCH_ROWS, 1536))
         shard = self._v(0, (PATCH_ROWS, 128), distribution="sharded", shard_axis=1)
@@ -278,6 +314,9 @@ class VisionPlan:
                  integers={"vectors_per_block": 32}, operation="add")
 
     def _build_tower(self):
+        if self.precision == "fp8_w8a8":
+            self._build_tower_fp8()
+            return
         residual = self._v(0, (PATCH_ROWS, 1024))
         residual_shard = (self._v(0, (PATCH_ROWS, 1024), distribution="sequence_shard", shard_axis=0)
                           if self.fused_reduce_norm else residual)
@@ -359,7 +398,104 @@ class VisionPlan:
                     "out": residual,
                 }, integers=arr_integers)
 
+    def _build_tower_fp8(self):
+        # P1 + P2 compact SPM layout:
+        #   slot 0: residual / residual_shard, aliased by up [868, 512] after post_shard is live
+        #   slot 1: post / post_shard, aliased by attended [868, 128] once slot 1 is dead
+        #   slot 2: q/k/v (3*128) and row-GEMM partial [868, 1024]
+        #   slot 3 (FP8_Q_OFFSET / FP8_SA_OFFSET): shared FP8 activation (q, a_scale)
+        residual = self._v(0, (PATCH_ROWS, 1024))
+        residual_shard = self._v(0, (PATCH_ROWS, 1024), distribution="sequence_shard", shard_axis=0)
+        post = self._v(1, (PATCH_ROWS, 1024))
+        post_shard = self._v(1, (PATCH_ROWS, 1024), distribution="sequence_shard", shard_axis=0)
+        partial = self._v(2, (PATCH_ROWS, 1024), distribution="partial")
+        q, k, v = (self._v(2, (PATCH_ROWS, 128), byte_offset=i * PATCH_ROWS * 128 * 2,
+                           distribution="sharded", shard_axis=1) for i in range(3))
+        attended = self._v(1, (PATCH_ROWS, 128), distribution="sharded", shard_axis=1)
+        up = self._v(0, (PATCH_ROWS, 512), distribution="sharded", shard_axis=1)
+        fp8_q, fp8_sa = self._fp8_act((PATCH_ROWS, 1024), distribution="replicated")
+        o_q, o_sa = self._fp8_act((PATCH_ROWS, 128), distribution="sharded", shard_axis=1)
+        down_q, down_sa = self._fp8_act((PATCH_ROWS, 512), distribution="sharded", shard_axis=1)
+        for layer in range(24):
+            stem = str(layer)
+            if layer == 0:
+                self._norm(residual, post, stem + ".norm1")
+                self._op("fp8_quantize", {"x": post, "q": fp8_q, "a_scale": fp8_sa})
+            self._op("qkv_proj", {
+                "x": fp8_q, "a_scale": fp8_sa, "out_q": q, "out_k": k, "out_v": v,
+                "w": self._w(stem + ".qkv"), "w_scale": self._w(stem + ".qkv_scale"),
+                "bias": self._w(stem + ".qkv_bias"), "cos": self.cosine, "sin": self.sine,
+            })
+            self._op("attention", {"q": q, "k": k, "v": v, "out": attended},
+                     integers={"length0": 308, "length1": 280, "length2": 280})
+            self._op("fp8_quantize", {"x": attended, "q": o_q, "a_scale": o_sa})
+            self._op("gemm", {
+                "x": o_q, "a_scale": o_sa, "out": partial,
+                "w": self._w(stem + ".o"), "w_scale": self._w(stem + ".o_scale"),
+                "bias": self._w(stem + ".o_bias"),
+            }, parallel="row")
+            self._reduce_norm_fp8(
+                partial, residual if layer == 0 else residual_shard,
+                post_shard, fp8_q, fp8_sa, stem + ".norm2",
+            )
+            self._op("gemm", {
+                "x": fp8_q, "a_scale": fp8_sa, "out": up,
+                "w": self._w(stem + ".up"), "w_scale": self._w(stem + ".up_scale"),
+                "bias": self._w(stem + ".up_bias"),
+            }, activation="gelu")
+            self._op("fp8_quantize", {"x": up, "q": down_q, "a_scale": down_sa})
+            self._op("gemm", {
+                "x": down_q, "a_scale": down_sa, "out": partial,
+                "w": self._w(stem + ".down"), "w_scale": self._w(stem + ".down_scale"),
+                "bias": self._w(stem + ".down_bias"),
+            }, parallel="row")
+            if layer < 23:
+                self._reduce_norm_fp8(
+                    partial, post_shard, residual_shard, fp8_q, fp8_sa,
+                    str(layer + 1) + ".norm1",
+                )
+            else:
+                arr_integers = {"with_residual": 1}
+                if self.whole_stage or self.fused_stage:
+                    arr_integers["counter"] = self._next_counter()
+                self._op("all_reduce", {
+                    "x": partial, "residual": post_shard, "out": residual,
+                }, integers=arr_integers)
+
+    def _build_merger_fp8(self):
+        # Single-chunk 217-row FP8 merger fits inside the same 6 MiB workspace.
+        source = self._v(0, (PATCH_ROWS, 1024))
+        normalized = self._v(1, (PATCH_ROWS, 1024))
+        self._norm(source, normalized, "merger.norm")
+        grouped = self._v(1, (MERGED_ROWS, 4096))
+        fc1_q, fc1_sa = self._fp8_act((MERGED_ROWS, 4096), distribution="replicated")
+        self._op("fp8_quantize", {"x": grouped, "q": fc1_q, "a_scale": fc1_sa})
+        hidden = self._v(2, (MERGED_ROWS, 512), distribution="sharded", shard_axis=1)
+        self._op("gemm", {
+            "x": fc1_q, "a_scale": fc1_sa, "out": hidden,
+            "w": self._w("merger.linear_fc1"), "w_scale": self._w("merger.linear_fc1_scale"),
+            "bias": self._w("merger.linear_fc1_bias"),
+        }, activation="gelu")
+        fc2_q, fc2_sa = self._fp8_act((MERGED_ROWS, 512), distribution="sharded", shard_axis=1)
+        self._op("fp8_quantize", {"x": hidden, "q": fc2_q, "a_scale": fc2_sa})
+        partial = self._v(1, (MERGED_ROWS, 2048), distribution="partial")
+        self._op("gemm", {
+            "x": fc2_q, "a_scale": fc2_sa, "out": partial,
+            "w": self._w("merger.linear_fc2"), "w_scale": self._w("merger.linear_fc2_scale"),
+            "bias": self._w("merger.linear_fc2_bias"),
+        }, parallel="row")
+        output = self._v(0, (MERGED_ROWS, 2048))
+        arr_integers = {"with_residual": 0}
+        if self.whole_stage or self.fused_stage:
+            arr_integers["counter"] = self._next_counter()
+        self._op("all_reduce", {"x": partial, "out": output}, integers=arr_integers)
+        self.output = output
+        self._copy(self.output, self.output_ddr, mode="core0")
+
     def _build_merger(self):
+        if self.precision == "fp8_w8a8":
+            self._build_merger_fp8()
+            return
         for patch_offset, patch_rows in ((0, 512), (512, 356)):
             rows = patch_rows // 4
             source = self._v(0, (patch_rows, 1024), byte_offset=patch_offset * 1024 * 2)

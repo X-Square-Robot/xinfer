@@ -17,6 +17,54 @@ from xinfer.models.registry import WALL_OSS_1_0_NANO_ID
 from xinfer.platforms.rpu.plan import RpuRequestPlan
 
 from .config import WallOSS10NanoRPUConfig, preflight_checkpoint
+from .quant import (
+    action_spm_weight_bytes,
+    pack_mxint8_col_ddr,
+    pack_mxint8_col_spm,
+    pack_mxint8_row_ddr,
+    pack_mxint8_row_spm,
+    resolve_rpu_precision,
+)
+
+_FP8_QUANT_CHUNK = 24
+_VISION_FP8_COL = frozenset(("qkv", "up", "linear_fc1"))
+_VISION_FP8_ROW = frozenset(("o", "down", "linear_fc2"))
+_LANG_FP8_COL = frozenset(("gateup", "qkv", "qkv_zba"))
+_LANG_FP8_ROW = frozenset(("down", "o", "gdn_out"))
+_ACTION_MXINT8_COL = frozenset(("gate", "up", "qkv"))
+_ACTION_MXINT8_ROW = frozenset(("down", "o"))
+
+
+def _fp8_weight_parallel(name: str, precision) -> str | None:
+    parts = name.split(".")
+    if len(parts) != 3:
+        return None
+    stage, _, kind = parts
+    if stage == "vision" and precision.vision_fp8:
+        if kind in _VISION_FP8_COL:
+            return "column"
+        if kind in _VISION_FP8_ROW:
+            return "row"
+    elif stage == "text" and precision.lang_fp8:
+        if kind in _LANG_FP8_COL:
+            return "column"
+        if kind in _LANG_FP8_ROW:
+            return "row"
+    return None
+
+
+def _action_mxint8_spec(name: str, precision) -> tuple[int, str] | None:
+    if not precision.action_mxint8:
+        return None
+    parts = name.split(".")
+    if len(parts) != 3 or parts[0] != "action" or not parts[1].isdigit():
+        return None
+    kind = parts[2]
+    if kind in _ACTION_MXINT8_COL:
+        return int(parts[1]), "column"
+    if kind in _ACTION_MXINT8_ROW:
+        return int(parts[1]), "row"
+    return None
 
 
 class WallOSS10NanoRPU(VLAModel):
@@ -35,14 +83,13 @@ class WallOSS10NanoRPU(VLAModel):
     def from_checkpoint(cls, path, *, device, ops=None, quantization="fp16", **options):
         if device not in ("rpu", "rpu:0"):
             raise ValueError("WALL-OSS-1.0-Nano first profile requires device rpu:0")
-        if quantization != "fp16":
-            raise ValueError("WALL-OSS-1.0-Nano accepts only FP16")
         allowed = {"allow_candidate", "image_workers", "audit_inputs", "max_cached_signatures",
                    "prefill_collective_window", "action_collective_window", "action_whole_stage",
                    "action_fused_steps", "vision_whole_stage", "vision_fused_stage",
-                   "prefill_whole_stage"}
+                   "prefill_whole_stage", "action_spm_layers"}
         if set(options) - allowed:
             raise ValueError(f"unsupported wall_oss_1_0_nano execution options: {sorted(set(options) - allowed)}")
+        precision = resolve_rpu_precision(quantization, action_spm_layers=options.get("action_spm_layers"))
         if options.get("allow_candidate", False) is not True:
             raise ValueError("WALL-OSS-1.0-Nano experimental RPU execution requires explicit allow_candidate=True")
         capacity = options.get("max_cached_signatures", 2)
@@ -79,12 +126,20 @@ class WallOSS10NanoRPU(VLAModel):
             raise ValueError("prefill_whole_stage must be an explicit boolean")
         if prefill_whole_stage and window != 1:
             raise ValueError("prefill_whole_stage replaces windowing; use prefill_collective_window1")
+        if precision.lang_fp8 and window != 1:
+            raise ValueError("FP8 prefill requires prefill_whole_stage=True or prefill_collective_window=1")
+        if precision.action_mxint8 and action_window != 1:
+            raise ValueError(
+                "MXINT8 Action requires action_whole_stage, action_fused_steps, or action_collective_window=1"
+            )
         manifest = preflight_checkpoint(path)
         model = cls()
         model.checkpoint, model.config = Path(path), manifest.config
         model.manifest = manifest
         model.ops = ops
-        model.quantization = quantization
+        model.precision = precision
+        model.quantization = precision.preset
+        model.action_spm_layers = precision.action_spm_layers
         model.rpu_allow_candidate = True
         model.max_cached_signatures = capacity
         model.prefill_collective_window = window
@@ -122,10 +177,18 @@ class WallOSS10NanoRPU(VLAModel):
     def build_processors(cls, checkpoint, *, image_workers=6, audit_inputs=False, **options):
         from .processing import WallOSS10NanoRPUInputProcessor, WallOSS10NanoRPUOutputProcessor
 
-        unknown = set(options) - {"quantization", "allow_candidate", "max_cached_signatures",
-                                  "prefill_collective_window", "action_collective_window"}
-        if unknown or options.get("quantization", "fp16") != "fp16":
-            raise ValueError("WALL-OSS-1.0-Nano processors require the fixed FP16 profile")
+        unknown = set(options) - {
+            "quantization", "allow_candidate", "max_cached_signatures",
+            "prefill_collective_window", "action_collective_window",
+            "action_whole_stage", "action_fused_steps", "vision_whole_stage",
+            "vision_fused_stage", "prefill_whole_stage", "action_spm_layers",
+        }
+        if unknown:
+            raise ValueError(f"unsupported WALL-OSS-1.0-Nano processor options: {sorted(unknown)}")
+        resolve_rpu_precision(
+            options.get("quantization", "fp16"),
+            action_spm_layers=options.get("action_spm_layers"),
+        )
         config = WallOSS10NanoRPUConfig.load(checkpoint)
         return (
             WallOSS10NanoRPUInputProcessor(checkpoint, config, image_workers=image_workers, audit_inputs=audit_inputs),
@@ -153,6 +216,14 @@ class WallOSS10NanoRPU(VLAModel):
         if (self.action_whole_stage or self.action_fused_steps or self.vision_whole_stage
                 or self.vision_fused_stage or self.prefill_whole_stage):
             context.require_batch_fused()
+        if self.precision.vision_fp8:
+            context.require_quantization("vision_fp8_w8a8")
+        if self.precision.lang_fp8:
+            context.require_quantization("lang_fp8_w8a8")
+        if self.precision.action_mxint8:
+            context.require_quantization("action_mxint8")
+        if self.action_spm_layers:
+            context.require_quantization("action_mxint8_spm")
         from .action import prepare_conditioning
         from .weights import WeightPreparer
 
@@ -163,16 +234,109 @@ class WallOSS10NanoRPU(VLAModel):
         self.normalizers = preparer.load_normalizers()
         del host
         preparer.release_host_tensors()
-        for record in preparer.iter_prepared():
-            self.weights[record.name] = context.prepare_weight(record.array, layout=record.layout)
-            self.weight_manifest.append(record.manifest_row())
-        if len(self.weights) != 654:
-            raise ValueError("the admitted checkpoint must produce exactly 654 device weight records")
+        self._load_prepared_weights(context, preparer)
         self.workspace = context.empty((self.workspace_bytes // 2,), distribution="local")
         self._base_resources = frozenset(context._resources)
         self._build_plans()
         self._prepared = True
         self.stats["weight_preparations"] += 1
+
+    def _load_prepared_weights(self, context, preparer):
+        spm_set = set(self.action_spm_layers)
+        fp8_ops = []
+        fp8_temps = []
+
+        def flush_fp8():
+            if not fp8_ops:
+                return
+            batch = None
+            try:
+                batch = context.batch(fp8_ops)
+                batch.execute().wait()
+            finally:
+                if batch is not None:
+                    batch.close()
+                for op in reversed(fp8_ops):
+                    op.close()
+                for temp in reversed(fp8_temps):
+                    temp.close()
+                fp8_ops.clear()
+                fp8_temps.clear()
+
+        source_records = 0
+        try:
+            for record in preparer.iter_prepared():
+                source_records += 1
+                self.weight_manifest.append(record.manifest_row())
+                fp8_parallel = _fp8_weight_parallel(record.name, self.precision)
+                if fp8_parallel is not None:
+                    src = context.prepare_weight(record.array, layout="tp8_nk16")
+                    fp8_temps.append(src)
+                    q_layout = "tp8_fp8_col" if fp8_parallel == "column" else "tp8_fp8_row"
+                    ws_layout = q_layout + "_scale"
+                    n_dim = record.array.shape[1]
+                    q_buf = context.empty(
+                        record.array.shape, dtype="uint8", storage="ddr",
+                        layout=q_layout, distribution="shared",
+                    )
+                    ws_buf = context.empty(
+                        (n_dim // 16, 8, 16, 16), dtype="float16", storage="ddr",
+                        layout=ws_layout, distribution="shared",
+                    )
+                    op = context.prepare(
+                        "fp8_quantize_weight",
+                        tensors={"src": src, "q": q_buf, "w_scale": ws_buf},
+                        parallel=fp8_parallel,
+                    )
+                    fp8_ops.append(op)
+                    self.weights[record.name] = q_buf
+                    self.weights[record.name + "_scale"] = ws_buf
+                    if len(fp8_ops) >= _FP8_QUANT_CHUNK:
+                        flush_fp8()
+                    continue
+
+                mxint8_spec = _action_mxint8_spec(record.name, self.precision)
+                if mxint8_spec is not None:
+                    layer, parallel = mxint8_spec
+                    is_row = parallel == "row"
+                    if layer in spm_set:
+                        tiles, scales = (
+                            pack_mxint8_row_spm(record.array) if is_row else pack_mxint8_col_spm(record.array)
+                        )
+                        w_layout = "spm_mxint8_row" if is_row else "spm_mxint8_col"
+                        s_layout = w_layout + "_scale"
+                        w_buf = context.empty(
+                            tiles.shape[1:], dtype="uint8", storage="spm",
+                            layout=w_layout, distribution="local",
+                        )
+                        w_buf.copy_from(tiles)
+                        s_buf = context.empty(
+                            scales.shape[1:], dtype="uint8", storage="spm",
+                            layout=s_layout, distribution="local",
+                        )
+                        s_buf.copy_from(scales)
+                        self.weights[record.name] = w_buf
+                        self.weights[record.name + "_scale"] = s_buf
+                    else:
+                        tiles, scales = (
+                            pack_mxint8_row_ddr(record.array) if is_row else pack_mxint8_col_ddr(record.array)
+                        )
+                        w_layout = "tp8_mxint8_row" if is_row else "tp8_mxint8_col"
+                        s_layout = w_layout + "_scale"
+                        self.weights[record.name] = context.prepare_weight(tiles, layout=w_layout)
+                        self.weights[record.name + "_scale"] = context.prepare_weight(scales, layout=s_layout)
+                    continue
+
+                self.weights[record.name] = context.prepare_weight(record.array, layout=record.layout)
+            flush_fp8()
+        except BaseException:
+            for op in reversed(fp8_ops):
+                op.close()
+            for temp in reversed(fp8_temps):
+                temp.close()
+            raise
+        if source_records != 654:
+            raise ValueError("the admitted checkpoint must produce exactly 654 device weight records")
 
     def _build_plans(self):
         from .denoise import DenoiseWorkspace, PreparedDenoise
@@ -185,16 +349,21 @@ class WallOSS10NanoRPU(VLAModel):
             workspace=self.workspace, fused_reduce_norm=True,
             whole_stage=self.vision_whole_stage,
             fused_stage=self.vision_fused_stage,
+            precision=self.precision.vision,
         )
         self.prefix_state = PrefillState(self.context)
         self.action_workspace = DenoiseWorkspace(self.context, arena=self.workspace)
         caches = tuple(zip((self.prefix_state.key_caches[i] for i in (3, 7, 11, 15, 19, 23)),
                            (self.prefix_state.value_caches[i] for i in (3, 7, 11, 15, 19, 23))))
-        self.action = PreparedDenoise(self.context, self.weights, self.conditioning, caches,
-                                     workspace=self.action_workspace, max_cached_buckets=2,
-                                     collective_window=self.action_collective_window,
-                                     whole_stage=self.action_whole_stage,
-                                     fused_steps=self.action_fused_steps)
+        self.action = PreparedDenoise(
+            self.context, self.weights, self.conditioning, caches,
+            workspace=self.action_workspace, max_cached_buckets=2,
+            collective_window=self.action_collective_window,
+            whole_stage=self.action_whole_stage,
+            fused_steps=self.action_fused_steps,
+            precision=self.precision.action,
+            spm_layers=self.action_spm_layers,
+        )
         self._invalid = False
 
     @staticmethod
@@ -243,7 +412,7 @@ class WallOSS10NanoRPU(VLAModel):
                                bucket=prepared.tensors["prefix_bucket"], workspace=self.workspace,
                                state=self.prefix_state, image_features=self.vision.output_ddr,
                                image_starts=starts, collective_window=self.prefill_collective_window,
-                               whole_stage=self.prefill_whole_stage)
+                               whole_stage=self.prefill_whole_stage, precision=self.precision.lang)
         except BaseException:
             self._close_resources(r for r in self.context._resources if r not in before)
             raise
@@ -372,7 +541,15 @@ class WallOSS10NanoRPU(VLAModel):
             self._prepared = False
 
     def describe_rpu(self):
-        return dict(profile=self.config.name, stats=dict(self.stats),
+        return dict(profile=self.config.name, quantization=self.quantization,
+                    precision=dict(
+                        vision=self.precision.vision,
+                        lang=self.precision.lang,
+                        action=self.precision.action,
+                        action_spm_layers=list(self.action_spm_layers),
+                    ),
+                    action_spm_bytes_per_core=action_spm_weight_bytes(self.action_spm_layers),
+                    stats=dict(self.stats),
                     prefill_collective_window=self.prefill_collective_window,
                     action_collective_window=self.action_collective_window,
                     action_whole_stage=self.action_whole_stage,

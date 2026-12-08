@@ -119,7 +119,7 @@ class PrefillPlan:
     def __init__(self, context, config, weights: Mapping, *, prefix_length: int, bucket=None,
                  workspace=None, input_ddr=None, state: PrefillState | None = None,
                  image_features=None, image_starts=None, token_embedding=True, collective_window=1,
-                 whole_stage=False):
+                 whole_stage=False, precision="fp16"):
         if (isinstance(prefix_length, bool) or not isinstance(prefix_length, int)
                 or not 1 < prefix_length <= 512):
             raise ValueError("prefill requires a complete prefix of 2..512 real tokens")
@@ -127,7 +127,9 @@ class PrefillPlan:
         if bucket is not None and bucket != expected_bucket:
             raise ValueError("prefill bucket must be ceil64 of real length")
         if config.max_prefix_length != 512:
-            raise ValueError("PrefillPlan requires the admitted WALL-OSS-1.0-Nano FP16 TP8 configuration")
+            raise ValueError("PrefillPlan requires the admitted WALL-OSS-1.0-Nano TP8 configuration")
+        if precision not in ("fp16", "fp8_w8a8"):
+            raise ValueError(f"PrefillPlan precision must be 'fp16' or 'fp8_w8a8', got {precision!r}")
         if (isinstance(collective_window, bool) or not isinstance(collective_window, int)
                 or not 1 <= collective_window <= 15):
             raise ValueError("Prefill supports collective_window in [1,15] "
@@ -136,12 +138,15 @@ class PrefillPlan:
             raise ValueError("Prefill whole_stage must be an explicit boolean")
         if whole_stage and collective_window != 1:
             raise ValueError("Prefill whole_stage replaces windowing; use collective_window1")
+        if precision == "fp8_w8a8" and collective_window != 1:
+            raise ValueError("FP8 prefill requires whole_stage=True or collective_window=1")
         if collective_window != 1:
             context.require_collective_window(collective_window)
         if whole_stage:
             context.require_batch_fused()
         self.collective_window = collective_window
         self.whole_stage = whole_stage
+        self.precision = precision
         self.context, self.config, self.weights = context, config, weights
         self.prefix_length, self.bucket = prefix_length, expected_bucket
         self.slot_bytes = self.bucket * 2048 * 2
@@ -211,11 +216,19 @@ class PrefillPlan:
         self._copy(self.sine_ddr, self.sine, mode="broadcast")
         self._copy(self.input_ddr, self._v(0, (self.bucket, 2048)), mode="broadcast")
         self._collective_occurrence = 0
+        if self.precision == "fp8_w8a8":
+            self._rms(self._v(0, (self.bucket, 2048)), self._v(2, (self.bucket, 2048)),
+                      "text.0.input_layernorm")
+            q0, sa0 = self._fp8_slot(1, 2048)
+            self._op("fp8_quantize", {"x": self._v(2, (self.bucket, 2048)), "q": q0, "a_scale": sa0})
         for layer in range(24):
             begin = len(self.operations)
-            self._layer(layer)
+            if self.precision == "fp8_w8a8":
+                self._layer_fp8(layer)
+            else:
+                self._layer(layer)
             self.layer_operations.append(tuple(self.operations[begin:]))
-        self.output = self._v(0, (self.bucket, 2048))  # 24 swaps return to slot A
+        self.output = self._v(0, (self.bucket, 2048))  # 24 swaps (or FP8 invariant) return to slot A
         self._rms(self.output, self.output, "text.final_norm")
         self.operations = tuple(self.operations)
         if self.whole_stage:
@@ -280,6 +293,78 @@ class PrefillPlan:
         self._op("rmsnorm", {"x": source, "out": target, "weight": gamma}, scalars={"epsilon": 1.0e-6},
                  mode=mode)
 
+    def _fp8_slot(self, slot, columns, *, distribution="replicated", shard_axis=-1):
+        m = self.bucket
+        q = self.context.view(
+            self.workspace, (m, columns), offset_bytes=slot * self.slot_bytes, dtype="uint8",
+            distribution=distribution, shard_axis=shard_axis,
+        )
+        sa_offset = ((m * columns + 255) // 256) * 256
+        sa_dist = "local" if distribution == "sharded" else distribution
+        sa = self.context.view(
+            self.workspace, (m, 16), offset_bytes=slot * self.slot_bytes + sa_offset,
+            dtype="float16", distribution=sa_dist, shard_axis=-1,
+        )
+        return q, sa
+
+    def _reduce_rms_fp8(self, partial, residual, x, q, a_scale, key):
+        gamma = self.context.view(self.state.norm_weight, (2048,))
+        gamma = self._param(key, gamma)
+        integers = {"counter": self._next_counter()} if self.whole_stage else None
+        self._op("all_reduce", {
+            "x": partial, "residual": residual, "out": x, "q": q, "a_scale": a_scale, "gamma": gamma,
+        }, integers=integers, scalars={"epsilon": 1.0e-6})
+
+    def _layer_fp8(self, layer):
+        # P1 + P3 3-slot invariant (zero extra SPM beyond the 6 MiB shared workspace):
+        #   entering layer: slot 0 = residual (replicated at L0, sequence_shard at L1..23),
+        #                   slot 1 = FP8 (q, a_scale) of input_layernorm(residual),
+        #                   slot 2 = free scratch.
+        m, stem = self.bucket, f"text.{layer}."
+        if layer == 0:
+            residual = self._v(0, (m, 2048))
+        else:
+            residual = self._v(0, (m, 2048), distribution="sequence_shard", shard_axis=0)
+        if layer in FULL_ATTENTION_LAYERS:
+            branch = self._full_attention(layer, 1, 2)
+            o_key = stem + "o"
+        else:
+            branch = self._gdn(layer, 1, 2)
+            o_key = stem + "gdn_out"
+        branch_q, branch_sa = self._fp8_slot(1, 256, distribution="sharded", shard_axis=1)
+        self._op("fp8_quantize", {"x": branch, "q": branch_q, "a_scale": branch_sa})
+        partial = self._v(2, (m, 2048), distribution="partial")
+        self._op("gemm", {
+            "x": branch_q, "a_scale": branch_sa, "out": partial,
+            "w": self._weight(o_key), "w_scale": self._weight(o_key + "_scale"),
+        }, parallel="row")
+        mixed = self._v(1, (m, 2048), distribution="sequence_shard", shard_axis=0)
+        mlp_q, mlp_sa = self._fp8_slot(0, 2048)
+        self._reduce_rms_fp8(partial, residual, mixed, mlp_q, mlp_sa,
+                             stem + "post_attention_layernorm")
+        gate = self._v(2, (m, 768), distribution="sharded", shard_axis=1)
+        up = self._v(2, (m, 768), byte_offset=m * 768 * 2, distribution="sharded", shard_axis=1)
+        self._op("gemm_glu", {
+            "x": mlp_q, "a_scale": mlp_sa, "out_gate": gate, "out_up": up,
+            "w": self._weight(stem + "gateup"), "w_scale": self._weight(stem + "gateup_scale"),
+        }, activation="none")
+        down_q, down_sa = self._fp8_slot(0, 768, distribution="sharded", shard_axis=1)
+        self._op("silu_and_mul", {"x": gate, "y": up, "q": down_q, "a_scale": down_sa})
+        down = self._v(2, (m, 2048), distribution="partial")
+        self._op("gemm", {
+            "x": down_q, "a_scale": down_sa, "out": down,
+            "w": self._weight(stem + "down"), "w_scale": self._weight(stem + "down_scale"),
+        }, parallel="row")
+        if layer < 23:
+            next_res = self._v(0, (m, 2048), distribution="sequence_shard", shard_axis=0)
+            next_q, next_sa = self._fp8_slot(1, 2048)
+            self._reduce_rms_fp8(down, mixed, next_res, next_q, next_sa,
+                                 f"text.{layer + 1}.input_layernorm")
+        else:
+            self._op("all_reduce", {"x": down, "residual": mixed, "out": self._v(0, (m, 2048))},
+                     integers=({"with_residual": 1, "counter": self._next_counter()}
+                               if self.whole_stage else {"with_residual": 1}))
+
     def _layer(self, layer):
         m = self.bucket
         a, b, c = layer % 2, 1 - layer % 2, 2
@@ -331,10 +416,22 @@ class PrefillPlan:
             raise MemoryError("GDN live producer buffers exceed the declared phase slot")
         projected = [self.context.view(pad, (m, 256), offset_bytes=3 * 256 * 2,
                                        distribution="sharded", shard_axis=1) for pad in pads]
-        self._op("qkv_proj", {
-            "x": self._v(normalized_slot, (m, 2048)), "out_q": projected[0], "out_k": projected[1],
-            "out_v": projected[2], "out_z": z, "out_b": b, "out_a": alpha,
-            "w": self._weight(stem + "qkv_zba")})
+        if self.precision == "fp8_w8a8":
+            q_in, sa_in = self._fp8_slot(normalized_slot, 2048)
+            qkv_tensors = {
+                "x": q_in, "a_scale": sa_in,
+                "out_q": projected[0], "out_k": projected[1], "out_v": projected[2],
+                "out_z": z, "out_b": b, "out_a": alpha,
+                "w": self._weight(stem + "qkv_zba"), "w_scale": self._weight(stem + "qkv_zba_scale"),
+            }
+        else:
+            qkv_tensors = {
+                "x": self._v(normalized_slot, (m, 2048)),
+                "out_q": projected[0], "out_k": projected[1], "out_v": projected[2],
+                "out_z": z, "out_b": b, "out_a": alpha,
+                "w": self._weight(stem + "qkv_zba"),
+            }
+        self._op("qkv_proj", qkv_tensors)
         conv = {"history": self.state.history, "history_out": self.state.history_out}
         for path, pad, output in zip(("q", "k", "v"), pads, convolved):
             conv[path + "pad"], conv[path + "out"] = pad, output
@@ -364,9 +461,19 @@ class PrefillPlan:
             byte_offset=i * m * 256 * 2, distribution="sharded", shard_axis=1) for i in range(6)]
         local_key = self._v(data_slot, (m, 256), byte_offset=2 * m * 256 * 2, distribution="local")
         local_value = self._v(data_slot, (m, 256), byte_offset=3 * m * 256 * 2, distribution="local")
-        self._op("qkv_proj", {
-            "x": self._v(normalized_slot, (m, 2048)), "out_q": q, "out_qgate": gate,
-            "out_k": local_key, "out_v": local_value, "w": self._weight(stem + "qkv")})
+        if self.precision == "fp8_w8a8":
+            q_in, sa_in = self._fp8_slot(normalized_slot, 2048)
+            qkv_tensors = {
+                "x": q_in, "a_scale": sa_in, "out_q": q, "out_qgate": gate,
+                "out_k": local_key, "out_v": local_value,
+                "w": self._weight(stem + "qkv"), "w_scale": self._weight(stem + "qkv_scale"),
+            }
+        else:
+            qkv_tensors = {
+                "x": self._v(normalized_slot, (m, 2048)), "out_q": q, "out_qgate": gate,
+                "out_k": local_key, "out_v": local_value, "w": self._weight(stem + "qkv"),
+            }
+        self._op("qkv_proj", qkv_tensors)
         for plane, name in ((0, "q_norm"), (2, "k_norm")):
             local = self._v(data_slot, (m, 256), byte_offset=plane * m * 256 * 2, distribution="local")
             self._rms(local, local, stem + name)
