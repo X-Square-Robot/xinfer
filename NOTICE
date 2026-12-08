@@ -5,8 +5,10 @@ This product includes software adapted from the following third-party project:
 
 1. RhinoForge (Apache-2.0)
 The XInfer RPU backend for WALL-OSS-1.0-Nano (`xinfer/models/wall_oss_1_0_nano/rpu/`)
-adapts checkpoint handling, camera preprocessing, and evaluation geometry helpers
-from RhinoForge (revision 2535a27756486bdb139b06764975edbe00004d63).
+adapts checkpoint handling, camera preprocessing, evaluation geometry helpers,
+and FP8 W8A8 / MXINT8 quantization references from RhinoForge, and ports FP8 W8A8
+and MXINT8 device kernel sources into `xinfer/ops/backends/rpu/src/` from HUIXI-AI's
+Apache-2.0 RPU operator sources.
 The following notice is reproduced from RhinoForge:
 
 RhinoForge

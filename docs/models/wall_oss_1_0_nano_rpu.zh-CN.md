@@ -94,9 +94,12 @@ RPU 与 CPU、CUDA、Ascend 使用同一注册表和 `build_table`。匹配的�
 
 ## 模型选项
 
-RPU 模型只接受 `quantization="fp16"` 并要求 `allow_candidate=True`。
-这些选项与公开的 `image_preprocess_device` 设置相互独立：RPU 输入处理
-始终在 CPU 上执行。
+RPU 模型接受 `quantization` 取值 `"fp16"`（默认）、`"action_mxint8"`
+（Action Expert MXINT8 W8A16）以及 `"w8"`（Vision FP8 W8A8 紧凑 SPM 与单块 merger、
+Language Prefill FP8 W8A8 融合 reduce-RMSNorm-quant 与 SiLU-mul-quant、以及
+Action MXINT8 加 Layer 0 LocalSPM 常驻；同时兼容 `"rpu_c3"` 别名并归一化为 `"w8"`），
+且要求 `allow_candidate=True`。这些选项与公开的 `image_preprocess_device` 设置
+相互独立：RPU 输入处理始终在 CPU 上执行。
 
 | 选项 | 默认值 | 契约 |
 | --- | --- | --- |
@@ -110,6 +113,7 @@ RPU 模型只接受 `quantization="fp16"` 并要求 `allow_candidate=True`。
 | `vision_whole_stage` | `False` | 准备一个整体融合 Vision 阶段 |
 | `vision_fused_stage` | `False` | 在不启用 whole-stage 选项时融合 Vision 阶段 |
 | `prefill_whole_stage` | `False` | 准备一个整体融合 Prefill 阶段 |
+| `action_spm_layers` | `None` | 常驻 LocalSPM 的 Action MXINT8 层列表（`w8` 默认 `(0,)`，其余默认 `()`） |
 
 非默认集体和融合模式要求对应的原生能力。互斥的组合会在读取 checkpoint
 之前被拒绝。窗口设置跨普通请求和显式 reset 保留，不会静默降低。
@@ -117,8 +121,9 @@ RPU 模型只接受 `quantization="fp16"` 并要求 `allow_candidate=True`。
 例如：
 
 ```python
-with Policy("wall-oss-1.0-nano", checkpoint, device="rpu:0", quantization="fp16",
-            allow_candidate=True, prefill_collective_window=4) as policy:
+with Policy("wall-oss-1.0-nano", checkpoint, device="rpu:0", quantization="w8",
+            allow_candidate=True, vision_whole_stage=True,
+            prefill_whole_stage=True, action_whole_stage=True) as policy:
     result = policy.infer(observation)
 ```
 
@@ -190,6 +195,7 @@ python -m pytest -q -m "not gpu and not assets" \
   tests/models/test_wall_oss_1_0_nano_prefill.py \
   tests/models/test_wall_oss_1_0_nano_profile.py \
   tests/models/test_wall_oss_1_0_nano_rpu_processing.py \
+  tests/models/test_wall_oss_1_0_nano_rpu_w8.py \
   tests/models/test_wall_oss_1_0_nano_static_steps.py \
   tests/models/test_wall_oss_1_0_nano_vision.py \
   tests/models/test_wall_oss_1_0_nano_weights.py \

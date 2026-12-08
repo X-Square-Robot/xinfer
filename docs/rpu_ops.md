@@ -161,6 +161,15 @@ steps. A partial projection output remains partial until the caller connects
 its reduction. Candidate entries require `allow_candidate=True`; candidate
 admission and symbol availability do not imply board acceptance.
 
+Quantized candidate entries add FP8 E4M3FN W8A8 (`fp8_quantize`,
+`fp8_quantize_weight`, Vision/Merger/Language FP8 GEMMs and fused
+reduce-norm-quant / SiLU-mul-quant kernels using `tp8_fp8_{col,row}{,_scale}`
+DDR layouts) and Action MXINT8 W8A16 (`tp8_mxint8_*` DDR and `spm_mxint8_*`
+LocalSPM layouts within the 7.5 MiB per-core LocalSPM arena). Native capability
+helpers (`vision_fp8_w8a8_available`, `lang_fp8_w8a8_available`,
+`action_mxint8_available`, `action_mxint8_spm_available`) report whether the
+active catalog and library export each quantized group.
+
 ## Validation boundary
 
 Host-only CTest and Python tests check contracts, family resolution and loader

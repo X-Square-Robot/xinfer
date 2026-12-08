@@ -111,9 +111,13 @@ registry selection does not establish board numerical acceptance.
 
 ## Model options
 
-The RPU model accepts only `quantization="fp16"` and requires
-`allow_candidate=True`. These options are separate from the public
-`image_preprocess_device` setting: RPU input processing stays on the CPU.
+The RPU model accepts `quantization` values `"fp16"` (default), `"action_mxint8"`
+(Action Expert MXINT8 W8A16), and `"w8"` (Vision FP8 W8A8 with compact SPM and
+single-chunk merger, Language Prefill FP8 W8A8 with fused reduce-RMSNorm-quant and
+SiLU-mul-quant, plus Action MXINT8 with Layer 0 LocalSPM residency; `"rpu_c3"` is
+accepted as an alias for `"w8"`), and requires `allow_candidate=True`. These options
+are separate from the public `image_preprocess_device` setting: RPU input processing
+stays on the CPU.
 
 | Option | Default | Contract |
 | --- | --- | --- |
@@ -127,6 +131,7 @@ The RPU model accepts only `quantization="fp16"` and requires
 | `vision_whole_stage` | `False` | Prepare one fused vision stage |
 | `vision_fused_stage` | `False` | Fuse the vision stage without its whole-stage option |
 | `prefill_whole_stage` | `False` | Prepare one fused prefill stage |
+| `action_spm_layers` | `None` | Action MXINT8 layers staged in LocalSPM (`(0,)` default for `w8`, `()` otherwise) |
 
 Non-default collective and fused modes require their corresponding native
 capabilities. Mutually exclusive combinations are rejected before checkpoint
@@ -136,8 +141,9 @@ reset; they are not silently reduced.
 For example:
 
 ```python
-with Policy("wall-oss-1.0-nano", checkpoint, device="rpu:0", quantization="fp16",
-            allow_candidate=True, prefill_collective_window=4) as policy:
+with Policy("wall-oss-1.0-nano", checkpoint, device="rpu:0", quantization="w8",
+            allow_candidate=True, vision_whole_stage=True,
+            prefill_whole_stage=True, action_whole_stage=True) as policy:
     result = policy.infer(observation)
 ```
 
@@ -224,6 +230,7 @@ python -m pytest -q -m "not gpu and not assets" \
   tests/models/test_wall_oss_1_0_nano_prefill.py \
   tests/models/test_wall_oss_1_0_nano_profile.py \
   tests/models/test_wall_oss_1_0_nano_rpu_processing.py \
+  tests/models/test_wall_oss_1_0_nano_rpu_w8.py \
   tests/models/test_wall_oss_1_0_nano_static_steps.py \
   tests/models/test_wall_oss_1_0_nano_vision.py \
   tests/models/test_wall_oss_1_0_nano_weights.py \

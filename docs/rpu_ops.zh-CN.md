@@ -139,6 +139,14 @@ TP 接口使用常驻缓冲区与准备操作。调用方负责张量分布、�
 通信步骤。投影的 partial 输出在调用方连接规约之前仍是 partial。
 候选入口要求 `allow_candidate=True`；候选准入和符号可用不代表板卡验收。
 
+量化候选入口补充了 FP8 E4M3FN W8A8（`fp8_quantize`、`fp8_quantize_weight`、
+Vision／Merger／Language FP8 GEMM 及融合 reduce-norm-quant／SiLU-mul-quant 算子，
+使用 `tp8_fp8_{col,row}{,_scale}` DDR 布局）以及 Action MXINT8 W8A16（在每核
+7.5 MiB LocalSPM 预算内支持 `tp8_mxint8_*` DDR 与 `spm_mxint8_*` LocalSPM 布局）。
+原生能力查询函数（`vision_fp8_w8a8_available`、`lang_fp8_w8a8_available`、
+`action_mxint8_available`、`action_mxint8_spm_available`）报告当前 catalog 与
+动态库是否导出各组量化算子。
+
 ## 验证边界
 
 仅主机 CTest 和 Python 测试不执行设备算子，用于检查契约、族解析及加载行为。
