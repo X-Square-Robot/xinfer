@@ -1,0 +1,10 @@
+// Copyright 2026 X-Square Robot. SPDX-License-Identifier: Apache-2.0
+#include "mlp_fusion_epilogue.h"
+#define VFP8_ENTRY vision_up_gelu_fp8_w8a8
+#define VFP8_COL_PIPELINED 1
+#define VFP8_SPLIT_QKV 0
+#define VFP8_N 512
+#define VFP8_K 1024
+#define VFP8_PROLOGUE vf_gelu_config();
+#define VFP8_EPILOGUE(r, sc, n_base, m_idx, rows) vf_gelu<1, 1>((r), (sc), 4);
+#include "../gemm/vision_fp8_w8a8.h"

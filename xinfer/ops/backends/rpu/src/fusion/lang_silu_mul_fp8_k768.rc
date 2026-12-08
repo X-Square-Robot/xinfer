@@ -1,0 +1,92 @@
+// Copyright 2026 X-Square Robot. SPDX-License-Identifier: Apache-2.0
+#include "__clang_rpu_builtin_vars.h"
+#include "../quant/fp8_common.h"
+using namespace rpu;
+
+// Fused SiLU(gate) * up + per-row FP8 E4M3FN quantization for TP8 Language MLP
+// down-projection input ([rows, 768] FP16 per core -> [rows, 768] FP8 + [rows, 16] sa).
+// Bit-identical to silu_mul_fp16 followed by fp8_quant_rows_f16(K=768).
+// Compact 100-vector VLM footprint (<128 vectors -> 2x warp occupancy per core):
+//   vx[48] (reused in-place as q8[0..47] at offset 0), tmp[48] (sigmoid -> up -> abs),
+//   acc_abs[1], t0[1], t1[1], sv[1].
+// Grid: {rows / 16, 1, 1}, rows % 16 == 0 in [64, 512], 8 cores broadcast.
+// ABI (32-bit LocalSPM offsets): gate [0:1], up [2:3], q_out [4:5], sa_out [6:7], rows [8:9].
+__rprog__ void lang_silu_mul_fp8_k768(
+    half *gate, half *up, char *q_out, half *sa_out, unsigned int rows) {
+  constexpr short CHUNKS = 48;    // 768 / 16
+  constexpr short CHUNKS32 = 24;  // 768 / 32
+  const unsigned int row = (unsigned int)blockIdx.x * 16u + (unsigned int)threadId;
+  if (row >= rows) return;
+
+  __local__ f16v16 vx[CHUNKS], tmp[CHUNKS];
+  __local__ f16v16 acc_abs[1], t0[1], t1[1], sv[1];
+
+  const int row_off = (int)(row * 768u);
+  vldSetTsize32B(CHUNKS, 1);
+  vldSetTstep32B_0(1, 16);
+  vldSetTstep32B_1(0, 0);
+  vldRepeat_async(vx, gate, row_off);
+  fenceVld((short)0);
+
+  vcfg_set_valu(vcfg_valu_target::imm0, (half)1.0f);
+  vcfg_set_valu(vcfg_valu_target::imm1, (half)1.0f);
+  vcfg_set_valu(vcfg_valu_target::imm2, (half)1.0f);
+  valuSetTsize(CHUNKS, 1);
+  valuSetTstep0(1, 1, 1);
+  valuSetTstep1(0, 0, 0);
+  valuRepeat(tmp, vx, (half)0.0f, __ValuOpc::sigmoid);
+  valuRepeat(vx, vx, tmp, __ValuOpc::mul);
+  // Reuse tmp for up once vx * sigmoid(vx) finishes.
+  vldRepeat_async(tmp, up, row_off);
+  fenceVld((short)0);
+  valuRepeat(vx, vx, tmp, __ValuOpc::mul);
+
+  // Per-row abs-max reduction (32 + 16 vectors).
+  valuExecute(acc_abs, (half)0.0f, (half)0.0f, __ValuOpc::add);
+  for (short c = 0; c < CHUNKS; c += 32) {
+    const short n = (CHUNKS - c) < 32 ? (short)(CHUNKS - c) : (short)32;
+    vcfg_set_valu(vcfg_valu_target::imm1, (half)-1.0f);
+    valuSetTsize(n, 1);
+    valuSetTstep0((short)1, (short)1, (short)1);
+    valuSetTstep1((short)0, (short)0, (short)0);
+    valuRepeat(tmp, vx + c, vx + c, __ValuOpc::max);
+    vcfg_set_valu(vcfg_valu_target::imm1, (half)1.0f);
+    vcfg_set_valu(vcfg_valu_target::acc_init_fp16, (half)0.0f);
+    valuSetTsize(n, 1);
+    valuSetTstep0((short)0, (short)1, (short)0);
+    valuRepeat(t0, tmp, (half)0.0f, __ValuOpc::max_pool);
+    valuExecute(acc_abs, acc_abs, t0, __ValuOpc::max);
+  }
+  const half amax = fp8::reduce_lanes_max(acc_abs, t0);
+  const fp8::RowScale rs = fp8::make_row_scale(amax, t0, t1);
+
+  valuSetTsize(CHUNKS, 1);
+  valuSetTstep0((short)1, (short)1, (short)0);
+  valuSetTstep1((short)0, (short)0, (short)0);
+  vcfg_set_valu(vcfg_valu_target::imm0, rs.p2);
+  valuRepeat(vx, vx, (half)0.0f, __ValuOpc::add);
+  vcfg_set_valu(vcfg_valu_target::imm0, rs.p1);
+  vcfg_set_valu(vcfg_valu_target::imm2, rs.inv_m);
+  valuRepeat(vx, vx, (half)0.0f, __ValuOpc::add);
+  vcfg_set_valu(vcfg_valu_target::imm0, (half)1.0f);
+  vcfg_set_valu(vcfg_valu_target::imm2, (half)1.0f);
+  valuRepeat(vx, vx, (half)fp8::kClampMax, __ValuOpc::min);
+  valuRepeat(vx, vx, (half)(-fp8::kClampMax), __ValuOpc::max);
+
+  // Pack 48 f8e4m3v16 vectors in-place into vx[0..23] (base offset 0).
+  fp8::vf8 *q8 = reinterpret_cast<fp8::vf8 *>(vx);
+#pragma rpu_hwloop_ul
+  for (short i = 0; i < CHUNKS; ++i)
+    valuExecute(q8 + i, vx + i, (half)0.0f, __ValuOpc::add);
+
+  fp8::make_act_scale_vec(sv, amax);
+  fp8::reset_valu_fp16(t0);
+
+  half *q_h = reinterpret_cast<half *>(q_out);
+  vstSetTsize32B(CHUNKS32, 1);
+  vstSetTstep32B_0(1, 16);
+  vstSetTstep32B_1(0, 0);
+  vstRepeat_async(vx, q_h, (int)(row * 384u));
+  vstExecute_async(sv, sa_out + (int)(row * 16u), (short)0);
+  fenceVst((short)0);
+}

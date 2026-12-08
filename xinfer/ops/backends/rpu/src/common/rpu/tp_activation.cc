@@ -27,6 +27,26 @@ bool lower_matrix_validation(const Request& r, Lowered& out) {
 bool lower_tensor_validation(const Request& r, Lowered& out) {
   using namespace tensor_validation;
   const auto& op = r.op;
+  if (op == "lang_silu_mul_fp8_k768") {
+    const auto& x = tensor(r, "x", "spm", "row_major", "float16");
+    const auto m = rows(x, "x");
+    shape(x, {m, 768}, "x");
+    distribution(x, "sharded", "x");
+    check_tensor(x.shard_axis == 1, "lang_silu_mul_fp8_k768 x must shard columns");
+    const auto& y = matrix(r, "y", m, 768, "sharded");
+    const auto& q = tensor(r, "q", "spm", "row_major", "uint8");
+    shape(q, {m, 768}, "q");
+    distribution(q, "sharded", "q");
+    check_tensor(q.shard_axis == 1, "lang_silu_mul_fp8_k768 q must shard columns");
+    const auto& a_scale = tensor(r, "a_scale", "spm", "row_major", "float16");
+    shape(a_scale, {m, 16}, "a_scale");
+    check_tensor(a_scale.distribution == "local" ||
+                     (a_scale.distribution == "sharded" && a_scale.shard_axis == 1),
+                 "lang_silu_mul_fp8_k768 a_scale must be local or sharded axis 1");
+    const auto p = fp8_w8a8::lang_silu_mul_fp8_k768({
+        address(x), address(y), address(q), address(a_scale), m});
+    return done(r, out, convert(p, entry(p.name)));
+  }
   if (op == "gelu_f16" || op == "unary_f16") {
     const auto& src = tensor(r, "src");
     const auto& dst = tensor(r, "out");

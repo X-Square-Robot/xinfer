@@ -9,6 +9,8 @@
 #include "common/rpu/elementwise_abi.hpp"
 #include "common/rpu/mlp_attention_abi.hpp"
 #include "common/rpu/mlp_projection.hpp"
+#include "common/rpu/fp8_w8a8_abi.hpp"
+#include "common/rpu/mxint8_abi.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -44,7 +46,7 @@ inline const Tensor& tensor(const Request& r, const char* name,
   check_tensor(t.layout == layout, std::string(name) + " requires layout " + layout);
   check_tensor(t.dtype == dtype, std::string(name) + " requires " + dtype);
   const auto count = elements(t, name);
-  const auto itemsize = dtype == "int32" ? 4U : 2U;
+  const auto itemsize = dtype == "int32" ? 4U : (dtype == "uint8" || dtype == "int8") ? 1U : 2U;
   check_tensor(count <= UINT64_MAX / itemsize && t.bytes >= count * itemsize,
           std::string(name) + " allocation is smaller than its shape");
   if (storage == "spm") {
@@ -127,9 +129,18 @@ inline float scalar(const Request& r, const char* name, double fallback) {
 inline bool done(const Request& r, Lowered& out, const abi::LaunchPlan& p) {
   out.plan = p;
   if (r.op == "all_reduce_residual_layernorm") out.writes = {"x", "norm"};
-  else if (r.op.find("down_allreduce_rmsnorm_") == 0) {
+  else if (r.op == "vision_all_reduce_layernorm_fp8" || r.op == "lang_all_reduce_rmsnorm_fp8") {
+    out.writes = {"x", "q", "a_scale"};
+  } else if (r.op == "fp8_quant_rows_f16" || r.op == "lang_silu_mul_fp8_k768") {
+    out.writes = {"q", "a_scale"};
+  } else if (r.op.find("fp8_quant_") == 0) {
+    out.writes = {"q", "w_scale"};
+  } else if (r.op.find("down_allreduce_rmsnorm_") == 0 ||
+             r.op.find("action_down_allreduce_rmsnorm_mxint8_") == 0) {
     out.writes = {"partial", "stream", "norm"};
     if (r.used_tensors.count("w_out")) out.writes.push_back("w_out");
+  } else if (r.op == "vision_qkv_rope_fp8_w8a8") {
+    out.writes = {"q", "k", "v"};
   } else if (r.op == "gdr_prefill_f16") {
     out.writes = {"state", "scratch", "out"};
     // Optional outputs become writes only after their enabled branch binds

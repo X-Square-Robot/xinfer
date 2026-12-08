@@ -1,0 +1,344 @@
+// Copyright 2026 X-Square Robot. SPDX-License-Identifier: Apache-2.0
+#include "__clang_rpu_builtin_vars.h"
+#include "../quant/fp8_common.h"
+using namespace rpu;
+
+// Fused all_reduce_residual + rmsnorm_f16 + per-row FP8 E4M3FN quant +
+// half-bandwidth FP8 all-gather for TP8 Wall Qwen3.5 Language Prefill
+// ([rows, 2048] FP16, rows % 16 == 0 in [64, 512]):
+//   X = sum_c P_c + R                   (FP16, shard-valid on each core)
+//   (Q, SA) = QuantFP8(RMSNorm(X; gamma, eps))
+//                                       (replicated on all eight cores)
+// Bit-identical to lang_all_reduce_rmsnorm followed by fp8_quant_rows_f16(K=2048).
+// Q/SA may alias residual or partial (consumed before barrier<8,2>);
+// X must be disjoint from partial, residual, Q, SA; Q must be disjoint from SA.
+typedef __attribute__((address_space(1))) f16v16 vlm_f16v16;
+
+static __attribute__((always_inline)) __SRAM half *peer_address(
+    __SRAM half *base, unsigned short peer, unsigned short stride_hi) {
+  int bank_bytes = (int)(unsigned short)(peer * stride_hi) << 16;
+  return reinterpret_cast<__SRAM half *>(reinterpret_cast<int>(base) + bank_bytes);
+}
+
+template <short PHASE, short GPHASE, bool RELEASE = true>
+__attribute__((always_inline)) inline void barrier(unsigned short block,
+                                                   unsigned short counter) {
+  watom(0, 1, field_mode::core, modify_mode::add);
+  if (block == 0) {
+    watoms(0, 0, (short)(8 * PHASE - 1), field_mode::core, cmp_mode::gt,
+           modify_mode::add);
+    if (GPHASE > 0) {
+      watom((short)counter, 1, field_mode::global, modify_mode::add);
+      watoms((short)counter, 0, (short)(8 * GPHASE - 1), field_mode::global,
+             cmp_mode::gt, modify_mode::add);
+    }
+    if (RELEASE) watom(1, 1, field_mode::core, modify_mode::add);
+  }
+  if (RELEASE)
+    watoms(1, 0, (short)(PHASE - 1), field_mode::core, cmp_mode::gt,
+           modify_mode::add);
+  fenceAtom((short)0);
+}
+
+__rprog__ void lang_all_reduce_rmsnorm_fp8(
+    __SRAM half *x_global, __SRAM half *partial, half *residual,
+    unsigned short rows, unsigned short core_stride_hi,
+    unsigned short blocks_per_core, unsigned short global_sync_counter,
+    __SRAM char *q_global, half *x_local, half *partial_local,
+    char *q_local, half *gamma_src,
+    unsigned short mean_scale_low, unsigned short mean_scale_high,
+    half epsilon, unsigned short /*pad0*/,
+    __SRAM half *sa_global, half *sa_local) {
+  if (rows < 64 || rows > 512 || (rows & 15) != 0 || blocks_per_core != 8 ||
+      global_sync_counter < 3 || global_sync_counter > 50) return;
+  const unsigned short total_vectors = rows * 8;
+  const unsigned short base_vectors = rows;
+  const unsigned short q_base_vectors = rows >> 1;  // rows * 2048 B / (8 * 512 B)
+  const unsigned short owner = coreId_u;
+  const unsigned short block = (unsigned short)blockIdx.x;
+  const unsigned short G = global_sync_counter;
+  const short count = (short)(rows >> 3);    // 8..64 FP16 512B-vectors/block
+  const short q_count = (short)(rows >> 4);  // 4..32 FP8  512B-vectors/block
+  auto shard_start = [&](unsigned short p) -> unsigned short {
+    return p * base_vectors;
+  };
+  auto shard_end = [&](unsigned short p) -> unsigned short {
+    return (p + 1) * base_vectors;
+  };
+  auto slice_offset = [&](unsigned short p) -> int {
+    const unsigned short v = shard_start(p) + block * (unsigned short)count;
+    return (int)v * 256 + (int)threadId * 16;
+  };
+  auto q_slice_offset = [&](unsigned short p) -> int {
+    const unsigned short v = p * q_base_vectors + block * (unsigned short)q_count;
+    return (int)v * 256 + (int)threadId * 16;
+  };
+  auto x = [&](unsigned short i) {
+    return peer_address(partial, (owner + i) & 7, core_stride_hi);
+  };
+
+  // Single 256-vector VLM arena (all VLM indices strictly < 256):
+  //   P1:      A[0..63], B[64..127], C[128..191], D[192..255]  (count <= 64)
+  //   RMSNorm: xv[0..127], gram[128], norm[129], scratch[130], then gamma[128..255]
+  //   FP8 Q:   xv[0..127], tmp[128..159], acc_abs[160], t0[161], t1[162], sv[163]
+  //            q8[0..127] packed in-place at arena[0..63] (base offset 0)
+  //   P2:      A[0..31] + sa_A[63], B[64..95] + sa_B[127]      (q_count <= 32)
+  __local__ f16v16 arena[256];
+  auto *A = arena, *B = arena + 64, *C = arena + 128, *D = arena + 192;
+  const int offset = slice_offset(owner);
+
+  barrier<1, 1>(block, G);
+
+  // ---------------- P1: all_reduce_residual's reduce-scatter -------------
+  vcfg_set_valu(vcfg_valu_target::imm0, (half)1.0f);
+  vcfg_set_valu(vcfg_valu_target::imm1, (half)1.0f);
+  vcfg_set_valu(vcfg_valu_target::imm2, (half)1.0f);
+  vldSetTsize32B(count, 1);
+  vldSetTstep32B_0(1, 256);
+  vldSetTstep32B_1(0, 0);
+  valuSetTsize(count, 1);
+  valuSetTstep0(1, 1, 1);
+  valuSetTstep1(0, 0, 0);
+  vldRepeat_async(A, partial_local, offset);
+  vldRepeat_async(B, x(1), offset);
+  fenceVld((short)0);
+  barrier<2, 0>(block, G);
+  vldRepeat_async(C, x(2), offset);
+  valuRepeat(A, A, B, __ValuOpc::add);              // t01
+  fenceVld((short)0);
+  barrier<3, 0>(block, G);
+  vldRepeat_async(B, x(3), offset);
+  fenceVld((short)0);
+  barrier<4, 0>(block, G);
+  vldRepeat_async(D, x(4), offset);
+  valuRepeat(C, C, B, __ValuOpc::add);              // t23
+  valuRepeat(A, A, C, __ValuOpc::add);              // t0123
+  fenceVld((short)0);
+  barrier<5, 0>(block, G);
+  vldRepeat_async(B, x(5), offset);
+  fenceVld((short)0);
+  barrier<6, 0>(block, G);
+  vldRepeat_async(C, x(6), offset);
+  valuRepeat(D, D, B, __ValuOpc::add);              // t45
+  fenceVld((short)0);
+  barrier<7, 0>(block, G);
+  vldRepeat_async(B, x(7), offset);
+  fenceVld((short)0);
+  valuRepeat(C, C, B, __ValuOpc::add);              // t67
+  valuRepeat(D, D, C, __ValuOpc::add);              // t4567
+  valuRepeat(A, A, D, __ValuOpc::add);
+  vldRepeat_async(B, residual, offset);
+  fenceVld((short)0);
+  valuRepeat(A, A, B, __ValuOpc::add);
+  vstSetTsize32B(count, 1);
+  vstSetTstep32B_0(1, 256);
+  vstSetTstep32B_1(0, 0);
+  vstRepeat(A, x_local, offset);
+  fenceVst((short)0);
+
+  barrier<8, 2>(block, G);
+
+  // Tiles (16 rows = 128 vectors) overlapping this core's shard: [kfirst, klast).
+  const unsigned short my_start = shard_start(owner), my_end = shard_end(owner);
+  const unsigned short kfirst = my_start / 128, klast = (my_end + 127) / 128;
+  const unsigned short need_start = kfirst * 128;
+  const unsigned short need_end =
+      klast * 128 < total_vectors ? klast * 128 : total_vectors;
+
+  // ---------------- RMSNorm + In-VLM FP8 Quantization --------------------
+  if (kfirst + block < klast) {
+    if (block == 0 && need_start < my_start) {
+      const int at = (int)need_start * 256 + (int)threadId * 16;
+      vldSetTsize32B((short)(my_start - need_start), 1);
+      vldRepeat_async(arena, peer_address(x_global, owner - 1, core_stride_hi), at);
+      fenceVld((short)0);
+      vstSetTsize32B((short)(my_start - need_start), 1);
+      vstRepeat(arena, x_local, at);
+      fenceVst((short)0);
+      vldSetTsize32B(1, 1);
+      vldRepeat(arena, x_local, (int)threadId * 16);
+    }
+    if (kfirst + block + 1 == klast && need_end > my_end) {
+      const int at = (int)my_end * 256 + (int)threadId * 16;
+      vldSetTsize32B((short)(need_end - my_end), 1);
+      vldRepeat_async(arena, peer_address(x_global, owner + 1, core_stride_hi), at);
+      fenceVld((short)0);
+      vstSetTsize32B((short)(need_end - my_end), 1);
+      vstRepeat(arena, x_local, at);
+      fenceVst((short)0);
+      vldSetTsize32B(1, 1);
+      vldRepeat(arena, x_local, (int)threadId * 16);
+    }
+
+    const unsigned short tid = threadId;
+    const unsigned short chunks = 128;
+    const unsigned int row = (unsigned int)(kfirst + block) * 16 + tid;
+    const unsigned int load_row = row < rows ? row : (unsigned int)rows - 1;
+    const int row_offset = (int)(load_row * 2048u);
+
+    auto *xv = arena;
+    auto *gram = arena + 128, *norm = arena + 129, *scratch = arena + 130;
+    auto *gamma = arena + 128;
+
+    vcfg_set_valu(vcfg_valu_target::imm0, (half)1.0f);
+    vcfg_set_valu(vcfg_valu_target::imm1, (half)1.0f);
+    vcfg_set_valu(vcfg_valu_target::imm2, (half)1.0f);
+    vcfg_set_vmat(vcfg_vmat_target::acc_init_fp32_l, (short)0);
+    vcfg_set_vmat(vcfg_vmat_target::acc_init_fp32_h, (short)0);
+    vcfg_set_vmat(vcfg_vmat_target::scale_allch_l, (short)mean_scale_low);
+    vcfg_set_vmat(vcfg_vmat_target::scale_allch_h, (short)mean_scale_high);
+
+    vldSetTsize32B(chunks, 1);
+    vldSetTstep32B_0(1, 16);
+    vldSetTstep32B_1(0, 0);
+    vldRepeat(xv, x_local, row_offset);
+
+    vmatSetTsize(chunks, 1);
+    vmatSetTstep0(0, 1, 1);
+    vmatSetTstep1(0, 0, 0);
+    LoopOutInfo outlp[1] = {{(short)0}};
+    LoopClrInfo clrlp[1] = {{(short)0}};
+    LoopOutLPAttr out(outlp);
+    LoopClrLPAttr clr(clrlp);
+    vmatRepeat(gram, xv, xv, &out, &clr);
+
+    half mean_square;
+    vcfg_set_valu(vcfg_valu_target::imm2, gram, (short)tid);
+    valuExecute(scratch, (half)1.0f, (half)0.0f, __ValuOpc::add);
+    vcfg_set_valu(vcfg_valu_target::imm2, (half)1.0f);
+    vsfuScalar(mean_square, scratch, (short)0, __ShuffleMode::Psel);
+    const unsigned short bits = reinterpret_cast<unsigned short&>(mean_square);
+    const unsigned short any_small = sumint(bits);
+    const unsigned short any_large = sumint((unsigned short)(0xffffu - bits));
+
+    valuSetTsize(chunks, 1);
+    valuSetTstep0(1, 1, 0);
+    valuSetTstep1(0, 0, 0);
+    half adjusted_epsilon = epsilon;
+    if (any_small < 0x0400u || any_large <= 0x83ffu) {
+      half scale = (half)1.0f;
+      if (bits < 0x0400u) {
+        scale = (half)128.0f;
+        adjusted_epsilon = (half)0.016384f;
+      } else if (bits >= 0x7c00u) {
+        scale = (half)0.00390625f;
+        adjusted_epsilon = (half)0.0f;
+      }
+      valuRepeat(xv, xv, scale, __ValuOpc::mul);
+      vmatRepeat(gram, xv, xv, &out, &clr);
+      vcfg_set_valu(vcfg_valu_target::imm2, gram, (short)tid);
+      valuExecute(scratch, (half)1.0f, (half)0.0f, __ValuOpc::add);
+      vcfg_set_valu(vcfg_valu_target::imm2, (half)1.0f);
+      vsfuScalar(mean_square, scratch, (short)0, __ShuffleMode::Psel);
+    }
+
+    valuExecute(norm, mean_square, adjusted_epsilon, __ValuOpc::add);
+    valuExecute(norm, norm, (half)0.0f, __ValuOpc::sqrt_reciprocal);
+    valuRepeat(xv, xv, norm, __ValuOpc::mul);
+    // gram/norm/scratch are dead; reuse arena[128..255] for gamma.
+    vldRepeat(gamma, gamma_src, (int)0);
+    valuSetTstep0(1, 1, 1);
+    valuRepeat(xv, xv, gamma, __ValuOpc::mul);
+
+    // ---- In-VLM FP8 E4M3FN quantization (bit-exact to fp8_quant_rows_f16) ----
+    // gamma (arena[128..255]) is now dead.
+    auto *tmp = arena + 128;     // [128..159]
+    auto *acc_abs = arena + 160;
+    auto *t0 = arena + 161;
+    auto *t1 = arena + 162;
+    auto *sv = arena + 163;
+    valuExecute(acc_abs, (half)0.0f, (half)0.0f, __ValuOpc::add);
+    for (short c = 0; c < 128; c += 32) {
+      vcfg_set_valu(vcfg_valu_target::imm1, (half)-1.0f);
+      valuSetTsize((short)32, 1);
+      valuSetTstep0((short)1, (short)1, (short)1);
+      valuSetTstep1((short)0, (short)0, (short)0);
+      valuRepeat(tmp, xv + c, xv + c, __ValuOpc::max);
+      vcfg_set_valu(vcfg_valu_target::imm1, (half)1.0f);
+      vcfg_set_valu(vcfg_valu_target::acc_init_fp16, (half)0.0f);
+      valuSetTsize((short)32, 1);
+      valuSetTstep0((short)0, (short)1, (short)0);
+      valuRepeat(t0, tmp, (half)0.0f, __ValuOpc::max_pool);
+      valuExecute(acc_abs, acc_abs, t0, __ValuOpc::max);
+    }
+    const half amax = fp8::reduce_lanes_max(acc_abs, t0);
+    const fp8::RowScale rs = fp8::make_row_scale(amax, t0, t1);
+
+    valuSetTsize((short)128, 1);
+    valuSetTstep0((short)1, (short)1, (short)0);
+    valuSetTstep1((short)0, (short)0, (short)0);
+    vcfg_set_valu(vcfg_valu_target::imm0, rs.p2);
+    valuRepeat(xv, xv, (half)0.0f, __ValuOpc::add);
+    vcfg_set_valu(vcfg_valu_target::imm0, rs.p1);
+    vcfg_set_valu(vcfg_valu_target::imm2, rs.inv_m);
+    valuRepeat(xv, xv, (half)0.0f, __ValuOpc::add);
+    vcfg_set_valu(vcfg_valu_target::imm0, (half)1.0f);
+    vcfg_set_valu(vcfg_valu_target::imm2, (half)1.0f);
+    valuRepeat(xv, xv, (half)fp8::kClampMax, __ValuOpc::min);
+    valuRepeat(xv, xv, (half)(-fp8::kClampMax), __ValuOpc::max);
+
+    // Pack 128 f8e4m3v16 vectors in-place into arena[0..63] (base offset 0).
+    // For i in 0..127: writes half of arena[i >> 1] <= i (strictly behind xv + i).
+    fp8::vf8 *q8 = reinterpret_cast<fp8::vf8 *>(arena);
+#pragma rpu_hwloop_ul
+    for (short i = 0; i < 128; ++i)
+      valuExecute(q8 + i, xv + i, (half)0.0f, __ValuOpc::add);
+    fp8::make_act_scale_vec(sv, amax);
+    fp8::reset_valu_fp16(t0);
+
+    half *q_local_h = reinterpret_cast<half *>(q_local);
+    const int q_row_off = (int)(load_row * 1024u);
+    const int sa_row_off = (int)(load_row * 16u);
+    vstSetTsize32B((short)64, 1);
+    vstSetTstep32B_0(1, 16);
+    vstSetTstep32B_1(0, 0);
+    if (row < rows) {
+      vstRepeat_async(arena, q_local_h, q_row_off);
+      vstExecute_async(sv, sa_local + sa_row_off, (short)0);
+    }
+    fenceVst((short)0);
+  }
+
+  barrier<9, 3>(block, G);
+
+  // ---------------- P2: half-bandwidth all-gather on FP8 Q + SA ----------
+  auto *q_global_h = reinterpret_cast<__SRAM half *>(q_global);
+  auto *q_local_h = reinterpret_cast<half *>(q_local);
+  const unsigned short r_cnt = rows >> 3;  // 8..64 rows/core (< 128 lanes)
+  const unsigned short my_lane = (unsigned short)(block * 16 + threadId);
+
+  vldSetTstep32B_0(1, 256);
+  vldSetTstep32B_1(0, 0);
+  vstSetTstep32B_0(1, 256);
+  vstSetTstep32B_1(0, 0);
+
+  auto gather = [&](unsigned short j, vlm_f16v16 *buf, vlm_f16v16 *sa_buf) {
+    const unsigned short p = (owner + j) & 7;
+    const int q_off = q_slice_offset(p);
+    const unsigned short r0 = p * r_cnt;
+    const unsigned short r_safe =
+        my_lane < r_cnt ? (unsigned short)(r0 + my_lane) : (unsigned short)(r0 + r_cnt - 1);
+    const int sa_off = (int)r_safe * 16;
+
+    vldSetTsize32B(q_count, 1);
+    vldRepeat_async(buf, peer_address(q_global_h, p, core_stride_hi), q_off);
+    vldSetTsize32B(1, 1);
+    vldRepeat_async(sa_buf, peer_address(sa_global, p, core_stride_hi), sa_off);
+    fenceVst((short)0);
+    fenceVld((short)0);
+    vstSetTsize32B(q_count, 1);
+    vstRepeat_async(buf, q_local_h, q_off);
+    vstSetTsize32B(1, 1);
+    vstRepeat_async(sa_buf, sa_local, sa_off);
+  };
+  gather(1, A, A + 63); barrier<10, 0>(block, G);
+  gather(2, B, B + 63); barrier<11, 0>(block, G);
+  gather(3, A, A + 63); barrier<12, 0>(block, G);
+  gather(4, B, B + 63); barrier<13, 0>(block, G);
+  gather(5, A, A + 63); barrier<14, 0>(block, G);
+  gather(6, B, B + 63);
+  gather(7, A, A + 63);
+  fenceVst((short)0);
+
+  barrier<15, 4, false>(block, G);
+}

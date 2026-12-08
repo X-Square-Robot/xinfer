@@ -1,0 +1,10 @@
+// Copyright 2026 X-Square Robot. SPDX-License-Identifier: Apache-2.0
+// Action DMA orchestration E1b: gate_up_silu with Wg, Wu and their E8M0
+// scales in this core's LocalSPM shard (the production tile/scale layouts with
+// the core dimension stripped; 256 KiB + 8 KiB per weight per core), bound
+// through raw half* byte registers instead of DDR_large plan types. Same
+// grid, tiles, thread windows and arithmetic as the DDR variant; the base
+// file documents the shard layouts and the bit-exactness argument.
+#define RF_ACTION_WEIGHT_SPM 1
+#define RF_MX_FUSION_ENTRY action_gate_up_silu_mxint8_m16n256k1024_spm
+#include "action_gate_up_silu_mxint8_m16n256k1024.rc"

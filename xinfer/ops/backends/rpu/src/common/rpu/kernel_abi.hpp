@@ -20,7 +20,7 @@ namespace xinfer::rpu::abi {
 
 inline constexpr unsigned version = 11;
 inline constexpr std::uint64_t spm_bytes = 8U * 1024U * 1024U;
-inline constexpr std::uint64_t working_bytes = 7U * 1024U * 1024U;
+inline constexpr std::uint64_t working_bytes = 7680U * 1024U;
 inline constexpr std::uint32_t global_spm_base = 0x40000000U;
 inline constexpr std::uint32_t core_stride_bytes = 0x01000000U;
 
@@ -84,8 +84,36 @@ enum class Entry { LayerNorm, Rope, Gelu, AllReduceResidual,
                    AdaptiveRmsnormHwM32H1024F16,
                    ResidualGateHwM32H1024F16,
                    DownAllReduceRmsnormHwM32,
-                   DownAllReduceRmsnormHwWindowM32 };
-inline constexpr std::array<const char*, 113> names = {
+                   DownAllReduceRmsnormHwWindowM32,
+                   ActionGateUpSiluMxint8M16,
+                   ActionGateUpSiluMxint8M16Spm,
+                   ActionDownAllReduceRmsnormMxint8M16,
+                   ActionDownAllReduceRmsnormMxint8M16Spm,
+                   ActionQkvRopeMxint8M16,
+                   ActionQkvRopeMxint8M16Spm,
+                   Fp8QuantRowsF16,
+                   Fp8QuantColWeightK1024F16,
+                   Fp8QuantColWeightK2048F16,
+                   Fp8QuantColWeightK4096F16,
+                   Fp8QuantRowWeightK1024F16,
+                   Fp8QuantRowWeightK2048F16,
+                   Fp8QuantRowWeightK4096F16,
+                   Fp8QuantRowWeightK6144F16,
+                   LangQkvFp8W8A8,
+                   LangQkvZbaFp8W8A8,
+                   LangGateUpFp8W8A8,
+                   LangOFp8W8A8,
+                   LangDownFp8W8A8,
+                   VisionQkvRopeFp8W8A8,
+                   VisionUpGeluFp8W8A8,
+                   VisionOFp8W8A8,
+                   VisionDownFp8W8A8,
+                   MergerFc1GeluFp8W8A8,
+                   MergerFc2Fp8W8A8,
+                   VisionAllReduceLayerNormFp8,
+                   LangAllReduceRmsnormFp8,
+                   LangSiluMulFp8K768 };
+inline constexpr std::array<const char*, 141> names = {
     "layernorm_f16", "rope_f16", "gelu_f16", "all_reduce_residual",
     "qkv_bias_n384k1024", "o_n1024k128", "up_n512k1024", "down_n1024k512",
     "qkv_zba_n1056k2048", "qkv_qgate_n1024k2048", "o_n2048k256", "gateup_n1536k2048", "down_n2048k768",
@@ -151,7 +179,35 @@ inline constexpr std::array<const char*, 113> names = {
     "adaptive_rmsnorm_hw_m32h1024_f16",
     "residual_gate_hw_m32h1024_f16",
     "down_allreduce_rmsnorm_hw_m32n1024k256_acc32",
-    "down_allreduce_rmsnorm_hw_window_m32n1024k256_acc32"};
+    "down_allreduce_rmsnorm_hw_window_m32n1024k256_acc32",
+    "action_gate_up_silu_mxint8_m16n256k1024",
+    "action_gate_up_silu_mxint8_m16n256k1024_spm",
+    "action_down_allreduce_rmsnorm_mxint8_m16n1024k256",
+    "action_down_allreduce_rmsnorm_mxint8_m16n1024k256_spm",
+    "action_qkv_rope_mxint8_m16k1024",
+    "action_qkv_rope_mxint8_m16k1024_spm",
+    "fp8_quant_rows_f16",
+    "fp8_quant_col_weight_k1024_f16",
+    "fp8_quant_col_weight_k2048_f16",
+    "fp8_quant_col_weight_k4096_f16",
+    "fp8_quant_row_weight_k1024_f16",
+    "fp8_quant_row_weight_k2048_f16",
+    "fp8_quant_row_weight_k4096_f16",
+    "fp8_quant_row_weight_k6144_f16",
+    "lang_qkv_fp8_w8a8",
+    "lang_qkv_zba_fp8_w8a8",
+    "lang_gateup_fp8_w8a8",
+    "lang_o_fp8_w8a8",
+    "lang_down_fp8_w8a8",
+    "vision_qkv_rope_fp8_w8a8",
+    "vision_up_gelu_fp8_w8a8",
+    "vision_o_fp8_w8a8",
+    "vision_down_fp8_w8a8",
+    "merger_fc1_gelu_fp8_w8a8",
+    "merger_fc2_fp8_w8a8",
+    "vision_all_reduce_layernorm_fp8",
+    "lang_all_reduce_rmsnorm_fp8",
+    "lang_silu_mul_fp8_k768"};
 
 inline const char* name(Entry entry) {
   const auto i = static_cast<std::size_t>(entry);

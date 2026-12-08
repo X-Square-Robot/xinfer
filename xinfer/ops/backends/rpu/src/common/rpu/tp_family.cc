@@ -127,9 +127,36 @@ void resolve_gemm(Request& r) {
     return;
   }
   if (scale) fail(f, "output_scale applies to nk16 input projections only");
-  if (w.shape.size() != 3) fail(f, "w must be a tp8_nk16 weight [8,N,K]");
+  if (w.shape.size() != 3) fail(f, "w must be a [8,N,K] TP8 weight");
   const auto n = w.shape[1], k = w.shape[2];
   const auto shape = "(N,K)=(" + std::to_string(n) + "," + std::to_string(k) + ")";
+
+  // FP8 W8A8 projections (explicit a_scale and w_scale inputs).
+  if (find(r, "a_scale") || find(r, "w_scale")) {
+    if (!find(r, "a_scale") || !find(r, "w_scale"))
+      fail(f, "FP8 W8A8 gemm requires both a_scale and w_scale");
+    if (parallel == kParallelRow) {
+      if (activation != kActivationNone) fail(f, "row-parallel FP8 gemm has no fused activation");
+      if (!bias && n == 2048 && (k == 256 || k == 768)) {
+        r.op = k == 256 ? "lang_o_fp8_w8a8" : "lang_down_fp8_w8a8";
+        rename(r, {{"x", "src"}, {"w", "weight"}});
+      } else if (bias && n == 1024 && (k == 128 || k == 512)) {
+        r.op = k == 128 ? "vision_o_fp8_w8a8" : "vision_down_fp8_w8a8";
+        rename(r, {{"w", "weight"}});
+      } else if (bias && n == 2048 && k == 512) {
+        r.op = "merger_fc2_fp8_w8a8";
+        rename(r, {{"w", "weight"}});
+      } else {
+        fail(f, "no row-parallel FP8 gemm for " + shape + (bias ? " with bias" : " without bias"));
+      }
+      return;
+    }
+    if (activation != kActivationGelu || !bias || n != 512 || (k != 1024 && k != 4096))
+      fail(f, "column-parallel FP8 gemm supports (512,1024|4096) with bias and gelu");
+    r.op = k == 1024 ? "vision_up_gelu_fp8_w8a8" : "merger_fc1_gelu_fp8_w8a8";
+    rename(r, {{"w", "weight"}});
+    return;
+  }
 
   if (parallel == kParallelRow) {
     if (activation != kActivationNone) fail(f, "row-parallel gemm has no fused activation");
@@ -188,16 +215,33 @@ void resolve_qkv_proj(Request& r) {
   if (rope && !(find(r, "cos") && find(r, "sin"))) fail(f, "rope requires both cos and sin");
   if (find(r, "planes")) {  // Action QKV + QK RMSNorm + RoPE.
     const auto rows = dim(x, 0, f, "x");
-    if (rows != 16 && rows != 32) fail(f, "action qkv requires x rows 16 or 32");
     if (!rope || !find(r, "qk_weight")) fail(f, "action qkv requires cos, sin and qk_weight");
+    if (find(r, "w_scale")) {
+      if (rows != 16) fail(f, "action MXINT8 qkv requires x rows 16");
+      const bool spm_w = w.layout == "spm_mxint8_col" || w.storage == "spm";
+      r.op = spm_w ? "action_qkv_rope_mxint8_m16k1024_spm" : "action_qkv_rope_mxint8_m16k1024";
+      rename(r, {{"w", "weight"}, {"w_scale", "weight_scale"}, {"cos", "cosine"}, {"sin", "sine"}});
+      return;
+    }
+    if (rows != 16 && rows != 32) fail(f, "action qkv requires x rows 16 or 32");
     r.op = "qknorm_qkv_rope_m" + std::to_string(rows) + "k1024_acc32";
     rename(r, {{"w", "weight"}, {"cos", "cosine"}, {"sin", "sine"}});
     return;
   }
-  if (w.shape.size() != 3) fail(f, "w must be a tp8_nk16 weight [8,N,K]");
+  if (w.shape.size() != 3) fail(f, "w must be a [8,N,K] TP8 weight");
   const auto n = w.shape[1];
+  const bool fp8 = find(r, "a_scale") != nullptr || find(r, "w_scale") != nullptr;
+  if (fp8 && (!find(r, "a_scale") || !find(r, "w_scale")))
+    fail(f, "FP8 W8A8 qkv_proj requires both a_scale and w_scale");
   if (n == 384) {  // Vision.
     if (!find(r, "bias")) fail(f, "vision qkv requires bias");
+    if (fp8) {
+      if (!rope) fail(f, "FP8 vision qkv requires fused rope (cos, sin)");
+      r.op = "vision_qkv_rope_fp8_w8a8";
+      rename(r, {{"w", "weight"}, {"out_q", "q"}, {"out_k", "k"}, {"out_v", "v"},
+                 {"cos", "cosine"}, {"sin", "sine"}});
+      return;
+    }
     if (rope) {
       r.op = "qkv_rope_bias_n384k1024";
       rename(r, {{"w", "weight"}, {"out_q", "q"}, {"out_k", "k"}, {"out_v", "v"},
@@ -209,6 +253,13 @@ void resolve_qkv_proj(Request& r) {
     return;
   }
   if (rope) fail(f, "language qkv applies rope separately (rope op)");
+  if (fp8) {
+    if (n == 1024 && find(r, "out_qgate")) r.op = "lang_qkv_fp8_w8a8";
+    else if (n == 1056 && find(r, "out_z")) r.op = "lang_qkv_zba_fp8_w8a8";
+    else fail(f, "no FP8 language qkv kernel for N=" + std::to_string(n));
+    rename(r, {{"x", "src"}, {"w", "weight"}});
+    return;
+  }
   if (n == 1024 && find(r, "out_qgate")) r.op = "qkv_qgate_n1024k2048";
   else if (n == 1056 && find(r, "out_z")) r.op = "qkv_zba_n1056k2048";
   else if (n == 640) r.op = "tp_qkv_compact_f16";
@@ -230,6 +281,18 @@ void resolve_gemm_glu(Request& r) {
   const auto activation = take_integer(r, "activation", kActivationSilu);
   if (find(r, "w_gate") || find(r, "w_up")) {
     if (activation != kActivationSilu) fail(f, "fused gate/up supports activation silu only");
+    if (find(r, "w_gate_scale") || find(r, "w_up_scale")) {
+      if (!find(r, "w_gate_scale") || !find(r, "w_up_scale"))
+        fail(f, "MXINT8 gate/up requires both w_gate_scale and w_up_scale");
+      if (rows != 16) fail(f, "MXINT8 gate/up requires x rows 16");
+      const auto& gw = need(r, f, "w_gate");
+      const bool spm_w = gw.layout == "spm_mxint8_col" || gw.storage == "spm";
+      r.op = spm_w ? "action_gate_up_silu_mxint8_m16n256k1024_spm"
+                   : "action_gate_up_silu_mxint8_m16n256k1024";
+      rename(r, {{"w_gate", "gate_weight"}, {"w_up", "up_weight"},
+                 {"w_gate_scale", "gate_scale"}, {"w_up_scale", "up_scale"}});
+      return;
+    }
     if (rows != 16 && rows != 32) fail(f, "fused gate/up requires x rows 16 or 32");
     r.op = "gate_up_silu_m" + std::to_string(rows) + "n256k1024_acc32";
     rename(r, {{"w_gate", "gate_weight"}, {"w_up", "up_weight"}});
@@ -238,6 +301,13 @@ void resolve_gemm_glu(Request& r) {
   if (activation != kActivationNone)
     fail(f, "the interleaved language projection returns gate and up separately; "
             "pass activation=none and apply silu_and_mul");
+  if (find(r, "a_scale") || find(r, "w_scale")) {
+    if (!find(r, "a_scale") || !find(r, "w_scale"))
+      fail(f, "FP8 W8A8 gateup requires both a_scale and w_scale");
+    r.op = "lang_gateup_fp8_w8a8";
+    rename(r, {{"x", "src"}, {"w", "weight"}});
+    return;
+  }
   r.op = "gateup_n1536k2048";
   rename(r, {{"x", "src"}, {"w", "weight"}});
 }
@@ -284,7 +354,15 @@ void resolve_l2norm(Request& r) {
 }
 
 // silu_and_mul: out = silu(x) * y; sigmoid_mul: out = sigmoid(gate) * value.
-void resolve_silu_and_mul(Request& r) { r.op = "silu_mul_fp16"; }
+void resolve_silu_and_mul(Request& r) {
+  if (find(r, "q") || find(r, "a_scale")) {
+    if (!find(r, "q") || !find(r, "a_scale"))
+      fail("silu_and_mul", "fused FP8 silu_and_mul requires both q and a_scale");
+    r.op = "lang_silu_mul_fp8_k768";
+    return;
+  }
+  r.op = "silu_mul_fp16";
+}
 void resolve_sigmoid_mul(Request& r) {
   const std::string f = "sigmoid_mul";
   const auto rows = dim(need(r, f, "gate"), 0, f, "gate");
@@ -373,6 +451,13 @@ void resolve_kv_cache_insert(Request& r) {
 //   Fused forms: layernorm(gamma, beta) -> x_out and norm outputs.
 void resolve_all_reduce(Request& r) {
   const std::string f = "all_reduce";
+  if (find(r, "q") || find(r, "a_scale")) {
+    if (!find(r, "q") || !find(r, "a_scale") || !find(r, "gamma"))
+      fail(f, "fused FP8 all_reduce requires q, a_scale and gamma");
+    r.op = find(r, "beta") ? "vision_all_reduce_layernorm_fp8" : "lang_all_reduce_rmsnorm_fp8";
+    rename(r, {{"x", "partial"}, {"out", "x"}});
+    return;
+  }
   if (find(r, "gamma") || find(r, "beta") || find(r, "norm")) {
     r.op = "all_reduce_residual_layernorm";
     rename(r, {{"x", "partial"}, {"out", "x"}});
@@ -393,6 +478,15 @@ void resolve_all_gather(Request& r) {
 void resolve_down_allreduce_norm(Request& r) {
   const std::string f = "down_allreduce_norm";
   const auto rows = dim(need(r, f, "x"), 0, f, "x");
+  if (find(r, "w_scale")) {
+    if (rows != 16) fail(f, "MXINT8 down_allreduce_norm requires x rows 16");
+    const auto& w = need(r, f, "w");
+    const bool spm_w = w.layout == "spm_mxint8_row" || w.storage == "spm";
+    r.op = spm_w ? "action_down_allreduce_rmsnorm_mxint8_m16n1024k256_spm"
+                 : "action_down_allreduce_rmsnorm_mxint8_m16n1024k256";
+    rename(r, {{"x", "src"}, {"w", "weight"}, {"w_scale", "weight_scale"}});
+    return;
+  }
   if (rows != 16 && rows != 32) fail(f, "requires x rows 16 or 32");
   r.op = "down_allreduce_rmsnorm_m" + std::to_string(rows) + "n1024k256_acc32";
   rename(r, {{"x", "src"}, {"w", "weight"}});
@@ -505,9 +599,42 @@ void resolve_expand_kv(Request& r) {
 }
 void resolve_copy_prefix(Request& r) { r.op = "copy_physical_prefix_f16"; }
 
+void resolve_fp8_quantize(Request& r) {
+  (void)need(r, "fp8_quantize", "x");
+  (void)need(r, "fp8_quantize", "q");
+  (void)need(r, "fp8_quantize", "a_scale");
+  r.op = "fp8_quant_rows_f16";
+}
+
+void resolve_fp8_quantize_weight(Request& r) {
+  const std::string f = "fp8_quantize_weight";
+  const auto& src = need(r, f, "src");
+  const auto parallel = take_integer(r, "parallel", -1);
+  if (parallel != kParallelColumn && parallel != kParallelRow)
+    fail(f, "parallel must be column or row");
+  if (src.shape.size() != 3 || src.shape[0] != 8)
+    fail(f, "src requires tp8_nk16 shape [8,N,K]");
+  const auto k = src.shape[2];
+  if (parallel == kParallelColumn) {
+    if (k == 1024) r.op = "fp8_quant_col_weight_k1024_f16";
+    else if (k == 2048) r.op = "fp8_quant_col_weight_k2048_f16";
+    else if (k == 4096) r.op = "fp8_quant_col_weight_k4096_f16";
+    else fail(f, "column weight quantizer supports K in {1024, 2048, 4096}");
+  } else {
+    const auto k_total = k * 8;
+    if (k_total == 1024) r.op = "fp8_quant_row_weight_k1024_f16";
+    else if (k_total == 2048) r.op = "fp8_quant_row_weight_k2048_f16";
+    else if (k_total == 4096) r.op = "fp8_quant_row_weight_k4096_f16";
+    else if (k_total == 6144) r.op = "fp8_quant_row_weight_k6144_f16";
+    else fail(f, "row weight quantizer supports total K in {1024, 2048, 4096, 6144}");
+  }
+}
+
 using Resolver = void (*)(Request&);
 const std::map<std::string, Resolver>& families() {
   static const std::map<std::string, Resolver> table{
+      {"fp8_quantize", resolve_fp8_quantize},
+      {"fp8_quantize_weight", resolve_fp8_quantize_weight},
       {"gemm", resolve_gemm},
       {"qkv_proj", resolve_qkv_proj},
       {"gemm_glu", resolve_gemm_glu},

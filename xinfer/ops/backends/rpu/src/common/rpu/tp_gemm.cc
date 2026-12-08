@@ -213,6 +213,262 @@ bool lower_tensor_validation(const Request& r, Lowered& out) {
         : abi::qkv_up_gemm({which, address(dst), address(src), address(bias),
                             m, w.address}));
   }
+
+  // Action MXINT8 W8A16 gate_up_silu (DDR and LocalSPM weight residency).
+  if (op == "action_gate_up_silu_mxint8_m16n256k1024" ||
+      op == "action_gate_up_silu_mxint8_m16n256k1024_spm") {
+    const bool spm_w = op == "action_gate_up_silu_mxint8_m16n256k1024_spm";
+    const auto& x = matrix(r, "x", 16, 1024, "replicated");
+    const auto& y = matrix(r, "out", 16, 256, "sharded");
+    if (spm_w) {
+      const auto& gw = tensor(r, "gate_weight", "spm", "spm_mxint8_col", "uint8");
+      const auto& uw = tensor(r, "up_weight", "spm", "spm_mxint8_col", "uint8");
+      const auto& gs = tensor(r, "gate_scale", "spm", "spm_mxint8_col_scale", "uint8");
+      const auto& us = tensor(r, "up_scale", "spm", "spm_mxint8_col_scale", "uint8");
+      shape(gw, {256, 1024}, "gate_weight");
+      shape(uw, {256, 1024}, "up_weight");
+      shape(gs, {256, 32}, "gate_scale");
+      shape(us, {256, 32}, "up_scale");
+      distribution(gw, "local", "gate_weight");
+      distribution(uw, "local", "up_weight");
+      distribution(gs, "local", "gate_scale");
+      distribution(us, "local", "up_scale");
+      const auto p = mxint8::gate_up_silu_spm({address(x), address(gw), address(uw),
+                                               address(gs), address(us), address(y)});
+      return done(r, out, convert(p, entry(p.name)));
+    }
+    const auto& gw = tensor(r, "gate_weight", "ddr", "tp8_mxint8_col", "uint8");
+    const auto& uw = tensor(r, "up_weight", "ddr", "tp8_mxint8_col", "uint8");
+    const auto& gs = tensor(r, "gate_scale", "ddr", "tp8_mxint8_col_scale", "uint8");
+    const auto& us = tensor(r, "up_scale", "ddr", "tp8_mxint8_col_scale", "uint8");
+    shape(gw, {8, 256, 1024}, "gate_weight");
+    shape(uw, {8, 256, 1024}, "up_weight");
+    shape(gs, {8, 256, 32}, "gate_scale");
+    shape(us, {8, 256, 32}, "up_scale");
+    distribution(gw, "shared", "gate_weight");
+    distribution(uw, "shared", "up_weight");
+    distribution(gs, "shared", "gate_scale");
+    distribution(us, "shared", "up_scale");
+    check_tensor(gw.immutable && uw.immutable && gs.immutable && us.immutable,
+                 "Action MXINT8 DDR weights/scales must be prepared immutable storage");
+    const auto p = mxint8::gate_up_silu({address(x), gw.address, uw.address,
+                                         gs.address, us.address, address(y)});
+    return done(r, out, convert(p, entry(p.name)));
+  }
+
+  // Action MXINT8 W8A16 qkv_rope (DDR and LocalSPM weight residency).
+  if (op == "action_qkv_rope_mxint8_m16k1024" ||
+      op == "action_qkv_rope_mxint8_m16k1024_spm") {
+    const bool spm_w = op == "action_qkv_rope_mxint8_m16k1024_spm";
+    const auto& x = matrix(r, "x", 16, 1024, "replicated");
+    const auto& planes = tensor(r, "planes", "spm", "row_major", "float16");
+    shape(planes, {4, 16, 256}, "planes");
+    distribution(planes, "local", "planes");
+    const auto& qk = tensor(r, "qk_weight", "spm", "row_major", "float16");
+    shape(qk, {2, 256}, "qk_weight");
+    distribution(qk, "replicated", "qk_weight");
+    const auto& c = tensor(r, "cosine", "ddr", "row_major", "float16");
+    check_tensor(c.shape.size() == 2 && c.shape[1] == 32, "cosine requires [table_rows,32]");
+    distribution(c, "shared", "cosine");
+    const auto n = u32(c.shape[0], "table_rows");
+    const auto& s = tensor(r, "sine", "ddr", "row_major", "float16");
+    shape(s, {n, 32}, "sine");
+    distribution(s, "shared", "sine");
+    check_tensor(!abi::detail::ddr_overlap(c.address, c.bytes, s.address, s.bytes),
+                 "cosine and sine overlap");
+    const auto pos = integer(r, "position_offset", 0);
+    const auto eps = scalar(r, "epsilon", 1.0e-6);
+    denoise::Plan p;
+    if (spm_w) {
+      const auto& w = tensor(r, "weight", "spm", "spm_mxint8_col", "uint8");
+      const auto& ws = tensor(r, "weight_scale", "spm", "spm_mxint8_col_scale", "uint8");
+      shape(w, {4, 256, 1024}, "weight");
+      shape(ws, {4, 256, 32}, "weight_scale");
+      distribution(w, "local", "weight");
+      distribution(ws, "local", "weight_scale");
+      p = mxint8::qkv_rope_spm({address(x), address(planes), address(qk),
+                                address(w), address(ws), c.address, s.address, n, pos, eps});
+    } else {
+      const auto& w = tensor(r, "weight", "ddr", "tp8_mxint8_col", "uint8");
+      const auto& ws = tensor(r, "weight_scale", "ddr", "tp8_mxint8_col_scale", "uint8");
+      shape(w, {4, 8, 256, 1024}, "weight");
+      shape(ws, {4, 8, 256, 32}, "weight_scale");
+      distribution(w, "shared", "weight");
+      distribution(ws, "shared", "weight_scale");
+      check_tensor(w.immutable && ws.immutable,
+                   "Action MXINT8 DDR weights/scales must be prepared immutable storage");
+      p = mxint8::qkv_rope({address(x), address(planes), address(qk),
+                            w.address, ws.address, c.address, s.address, n, pos, eps});
+    }
+    for (const auto id : p.zero_counters) out.zero_counters.push_back(128 + 2 * id);
+    out.plan = convert(p, entry(p.name));
+    out.writes = {"planes"};
+    writable(planes);
+    r.finish();
+    return true;
+  }
+
+  // Vision FP8 W8A8 QKV + RoPE fused projection.
+  if (op == "vision_qkv_rope_fp8_w8a8") {
+    const auto& x = tensor(r, "x", "spm", "row_major", "uint8");
+    const auto m = rows(x, "x");
+    shape(x, {m, 1024}, "x");
+    distribution(x, "replicated", "x");
+    const auto& a_scale = matrix(r, "a_scale", m, 16, "replicated");
+    const auto& w = tensor(r, "weight", "ddr", "tp8_fp8_col", "uint8");
+    shape(w, {8, 384, 1024}, "weight");
+    distribution(w, "shared", "weight");
+    const auto& ws = tensor(r, "w_scale", "ddr", "tp8_fp8_col_scale", "float16");
+    shape(ws, {24, 8, 16, 16}, "w_scale");
+    distribution(ws, "shared", "w_scale");
+    const auto& bias = vector(r, "bias", 384, "local");
+    const auto& q = matrix(r, "q", m, 128, "sharded");
+    const auto& k = matrix(r, "k", m, 128, "sharded");
+    const auto& v = matrix(r, "v", m, 128, "sharded");
+    const auto& c = tensor(r, "cosine", "spm", "row_major", "float16");
+    check_tensor(c.shape.size() == 2 && c.shape[1] == 32 && c.shape[0] >= m,
+                 "cosine requires [table_rows>=rows,32]");
+    distribution(c, "replicated", "cosine");
+    const auto& s = tensor(r, "sine", "spm", "row_major", "float16");
+    shape(s, c.shape, "sine");
+    distribution(s, "replicated", "sine");
+    const auto p = fp8_w8a8::vision_qkv_rope({
+        address(x), address(a_scale), w.address, ws.address,
+        address(q), address(bias), address(k), address(v),
+        address(c), address(s), m});
+    return done(r, out, convert(p, entry(p.name)));
+  }
+
+  // Vision & Merger FP8 W8A8 bias GEMMs (up+GELU, fc1+GELU, o, down, fc2).
+  if (op == "vision_up_gelu_fp8_w8a8" || op == "merger_fc1_gelu_fp8_w8a8" ||
+      op == "vision_o_fp8_w8a8" || op == "vision_down_fp8_w8a8" ||
+      op == "merger_fc2_fp8_w8a8") {
+    const bool col = op == "vision_up_gelu_fp8_w8a8" || op == "merger_fc1_gelu_fp8_w8a8";
+    const std::int64_t k = op == "vision_up_gelu_fp8_w8a8" ? 1024
+                         : op == "merger_fc1_gelu_fp8_w8a8" ? 4096
+                         : op == "vision_o_fp8_w8a8" ? 128 : 512;
+    const std::int64_t n = op == "vision_up_gelu_fp8_w8a8" || op == "merger_fc1_gelu_fp8_w8a8" ? 512
+                         : op == "merger_fc2_fp8_w8a8" ? 2048 : 1024;
+    const auto& x = tensor(r, "x", "spm", "row_major", "uint8");
+    const auto m = rows(x, "x");
+    shape(x, {m, k}, "x");
+    distribution(x, col ? "replicated" : "sharded", "x");
+    check_tensor(col || x.shard_axis == 1, "Vision FP8 row GEMM x must shard columns");
+    const auto& a_scale = tensor(r, "a_scale", "spm", "row_major", "float16");
+    shape(a_scale, {m, 16}, "a_scale");
+    if (col) {
+      distribution(a_scale, "replicated", "a_scale");
+    } else {
+      check_tensor(a_scale.distribution == "local" ||
+                       (a_scale.distribution == "sharded" && a_scale.shard_axis == 1),
+                   "Vision FP8 row GEMM a_scale must be local or sharded axis 1");
+    }
+    const auto& w = tensor(r, "weight", "ddr", col ? "tp8_fp8_col" : "tp8_fp8_row", "uint8");
+    shape(w, {8, n, k}, "weight");
+    distribution(w, "shared", "weight");
+    const auto& ws = tensor(r, "w_scale", "ddr", col ? "tp8_fp8_col_scale" : "tp8_fp8_row_scale", "float16");
+    shape(ws, {n / 16, 8, 16, 16}, "w_scale");
+    distribution(ws, "shared", "w_scale");
+    const auto& bias = vector(r, "bias", n, col ? "sharded" : "owner0");
+    check_tensor(!col || bias.shard_axis == 0, "column bias must shard axis 0");
+    const auto& dst = matrix(r, "out", m, n, col ? "sharded" : "partial");
+    const fp8_w8a8::VisionBiasGemmArgs args{
+        address(x), address(a_scale), w.address, ws.address, address(dst), address(bias), m};
+    const auto p = op == "vision_up_gelu_fp8_w8a8" ? fp8_w8a8::vision_up_gelu(args)
+                 : op == "merger_fc1_gelu_fp8_w8a8" ? fp8_w8a8::merger_fc1_gelu(args)
+                 : op == "vision_o_fp8_w8a8" ? fp8_w8a8::vision_o(args)
+                 : op == "vision_down_fp8_w8a8" ? fp8_w8a8::vision_down(args)
+                                                : fp8_w8a8::merger_fc2(args);
+    return done(r, out, convert(p, entry(p.name)));
+  }
+
+  // Language Prefill FP8 W8A8 GEMMs.
+  if (op == "lang_qkv_fp8_w8a8") {
+    const auto& src = tensor(r, "src", "spm", "row_major", "uint8");
+    const auto m = rows(src, "src");
+    shape(src, {m, 2048}, "src");
+    distribution(src, "replicated", "src");
+    const auto& a_scale = matrix(r, "a_scale", m, 16, "replicated");
+    const auto& w = tensor(r, "weight", "ddr", "tp8_fp8_col", "uint8");
+    shape(w, {8, 1024, 2048}, "weight");
+    distribution(w, "shared", "weight");
+    const auto& ws = tensor(r, "w_scale", "ddr", "tp8_fp8_col_scale", "float16");
+    shape(ws, {64, 8, 16, 16}, "w_scale");
+    distribution(ws, "shared", "w_scale");
+    const auto& oq = matrix(r, "out_q", m, 256, "sharded");
+    const auto& og = matrix(r, "out_qgate", m, 256, "sharded");
+    const auto& ok = matrix(r, "out_k", m, 256, "local");
+    const auto& ov = matrix(r, "out_v", m, 256, "local");
+    const auto p = fp8_w8a8::lang_qkv({
+        address(src), address(a_scale), w.address, ws.address,
+        address(oq), address(og), address(ok), address(ov), m});
+    return done(r, out, convert(p, entry(p.name)));
+  }
+  if (op == "lang_qkv_zba_fp8_w8a8") {
+    const auto& src = tensor(r, "src", "spm", "row_major", "uint8");
+    const auto m = rows(src, "src");
+    shape(src, {m, 2048}, "src");
+    distribution(src, "replicated", "src");
+    const auto& a_scale = matrix(r, "a_scale", m, 16, "replicated");
+    const auto& w = tensor(r, "weight", "ddr", "tp8_fp8_col", "uint8");
+    shape(w, {8, 1056, 2048}, "weight");
+    distribution(w, "shared", "weight");
+    const auto& ws = tensor(r, "w_scale", "ddr", "tp8_fp8_col_scale", "float16");
+    shape(ws, {66, 8, 16, 16}, "w_scale");
+    distribution(ws, "shared", "w_scale");
+    const auto& oq = matrix(r, "out_q", m, 256, "sharded");
+    const auto& ok = matrix(r, "out_k", m, 256, "sharded");
+    const auto& ov = matrix(r, "out_v", m, 256, "sharded");
+    const auto& oz = matrix(r, "out_z", m, 256, "sharded");
+    const auto& ob = matrix(r, "out_b", m, 16, "sharded");
+    const auto& oa = matrix(r, "out_a", m, 16, "sharded");
+    const auto p = fp8_w8a8::lang_qkv_zba({
+        address(src), address(a_scale), w.address, ws.address,
+        address(oq), address(ok), address(ov), address(oz), address(ob), address(oa), m});
+    return done(r, out, convert(p, entry(p.name)));
+  }
+  if (op == "lang_gateup_fp8_w8a8") {
+    const auto& src = tensor(r, "src", "spm", "row_major", "uint8");
+    const auto m = rows(src, "src");
+    shape(src, {m, 2048}, "src");
+    distribution(src, "replicated", "src");
+    const auto& a_scale = matrix(r, "a_scale", m, 16, "replicated");
+    const auto& w = tensor(r, "weight", "ddr", "tp8_fp8_col", "uint8");
+    shape(w, {8, 1536, 2048}, "weight");
+    distribution(w, "shared", "weight");
+    const auto& ws = tensor(r, "w_scale", "ddr", "tp8_fp8_col_scale", "float16");
+    shape(ws, {96, 8, 16, 16}, "w_scale");
+    distribution(ws, "shared", "w_scale");
+    const auto& og = matrix(r, "out_gate", m, 768, "sharded");
+    const auto& ou = matrix(r, "out_up", m, 768, "sharded");
+    const auto p = fp8_w8a8::lang_gateup({
+        address(src), address(a_scale), w.address, ws.address, address(og), address(ou), m});
+    return done(r, out, convert(p, entry(p.name)));
+  }
+  if (op == "lang_o_fp8_w8a8" || op == "lang_down_fp8_w8a8") {
+    const std::int64_t k = op == "lang_o_fp8_w8a8" ? 256 : 768;
+    const auto& src = tensor(r, "src", "spm", "row_major", "uint8");
+    const auto m = rows(src, "src");
+    shape(src, {m, k}, "src");
+    distribution(src, "sharded", "src");
+    check_tensor(src.shard_axis == 1, "Language FP8 row GEMM src must shard columns");
+    const auto& a_scale = tensor(r, "a_scale", "spm", "row_major", "float16");
+    shape(a_scale, {m, 16}, "a_scale");
+    check_tensor(a_scale.distribution == "local" ||
+                     (a_scale.distribution == "sharded" && a_scale.shard_axis == 1),
+                 "Language FP8 row GEMM a_scale must be local or sharded axis 1");
+    const auto& w = tensor(r, "weight", "ddr", "tp8_fp8_row", "uint8");
+    shape(w, {8, 2048, k}, "weight");
+    distribution(w, "shared", "weight");
+    const auto& ws = tensor(r, "w_scale", "ddr", "tp8_fp8_row_scale", "float16");
+    shape(ws, {128, 8, 16, 16}, "w_scale");
+    distribution(ws, "shared", "w_scale");
+    const auto& dst = matrix(r, "out", m, 2048, "partial");
+    const fp8_w8a8::LangRowArgs args{
+        address(src), address(a_scale), w.address, ws.address, address(dst), m};
+    const auto p = op == "lang_o_fp8_w8a8" ? fp8_w8a8::lang_o(args) : fp8_w8a8::lang_down(args);
+    return done(r, out, convert(p, entry(p.name)));
+  }
   return false;
 }
 bool lower_state_validation(const Request& r, Lowered& result) {

@@ -1,0 +1,344 @@
+// Copyright 2026 X-Square Robot. SPDX-License-Identifier: Apache-2.0
+#include "__clang_rpu_builtin_vars.h"
+#include "../quant/fp8_common.h"
+using namespace rpu;
+
+// Fused all_reduce_residual + layernorm_f16 + per-row FP8 E4M3FN quant +
+// half-bandwidth FP8 all-gather for TP8 Wall Qwen3.5 Vision (RPU_C3 route):
+//   X = sum_c P_c + R                   (FP16, shard-valid on each core)
+//   (N_q, N_sa) = QuantFP8(LayerNorm(X; gamma, beta, eps))
+//                                       (replicated on all eight cores!)
+//
+// Why this slashes Vision non-GEMM latency:
+//   - Fuses fp8_quant_rows_f16 in-VLM directly after LayerNorm beta-add
+//     (eliminates 47 kernel launches + 47 full-frame SPM read/write passes).
+//   - P2 all-gathers FP8 N_q (1 B/elem, HALF the bytes of FP16 N) plus tiny
+//     N_sa (32 B/row), cutting P2 peer NoC traffic by 48.4% (1555 -> 802 KiB
+//     at M=868, H=1024).
+//   - Bit-exact to vision_all_reduce_layernorm followed by fp8_quant_rows_f16!
+//
+// ABI (30 16-bit slots, 32-bit pointers on even slots):
+//   [0:1]   x_global (__SRAM half*)
+//   [2:3]   partial (__SRAM half*)
+//   [4:5]   residual (half*)
+//   [6]     rows (multiple of 4 in [128, 868])
+//   [7]     core_stride_hi (core_stride_bytes >> 16)
+//   [8]     blocks_per_core (must be 8)
+//   [9]     global_sync_counter (3..50)
+//   [10:11] q_global (__SRAM char*, replicated FP8 N_q [rows, 1024])
+//   [12:13] x_local (half*)
+//   [14:15] partial_local (half*)
+//   [16:17] q_local (char*)
+//   [18:19] gamma_src (half*)
+//   [20:21] beta_src (half*)
+//   [22]    mean_scale_low (1/1024 FP32 low16)
+//   [23]    mean_scale_high (1/1024 FP32 high16)
+//   [24]    epsilon (FP16)
+//   [25]    pad_unused (0)
+//   [26:27] sa_global (__SRAM half*, replicated FP16 N_sa [rows, 16])
+//   [28:29] sa_local (half*)
+
+typedef __attribute__((address_space(1))) f16v16 vlm_f16v16;
+
+static __attribute__((always_inline)) __SRAM half *peer_address(
+    __SRAM half *base, unsigned short peer, unsigned short stride_hi) {
+  int bank_bytes = (int)(unsigned short)(peer * stride_hi) << 16;
+  return reinterpret_cast<__SRAM half *>(reinterpret_cast<int>(base) + bank_bytes);
+}
+
+template <short PHASE, short GPHASE, bool RELEASE = true>
+__attribute__((always_inline)) inline void barrier(unsigned short block,
+                                                   unsigned short counter) {
+  watom(0, 1, field_mode::core, modify_mode::add);
+  if (block == 0) {
+    watoms(0, 0, (short)(8 * PHASE - 1), field_mode::core, cmp_mode::gt,
+           modify_mode::add);
+    if (GPHASE > 0) {
+      watom((short)counter, 1, field_mode::global, modify_mode::add);
+      watoms((short)counter, 0, (short)(8 * GPHASE - 1), field_mode::global,
+             cmp_mode::gt, modify_mode::add);
+    }
+    if (RELEASE) watom(1, 1, field_mode::core, modify_mode::add);
+  }
+  if (RELEASE)
+    watoms(1, 0, (short)(PHASE - 1), field_mode::core, cmp_mode::gt,
+           modify_mode::add);
+  fenceAtom((short)0);
+}
+
+__rprog__ void vision_all_reduce_layernorm_fp8(
+    __SRAM half *x_global, __SRAM half *partial, half *residual,
+    unsigned short rows, unsigned short core_stride_hi,
+    unsigned short blocks_per_core, unsigned short global_sync_counter,
+    __SRAM char *q_global, half *x_local, half *partial_local,
+    char *q_local, half *gamma_src, half *beta_src,
+    unsigned short mean_scale_low, unsigned short mean_scale_high,
+    half epsilon, unsigned short pad_unused,
+    __SRAM half *sa_global, half *sa_local) {
+  (void)pad_unused;
+  if (rows < 128 || rows > 868 || (rows & 3) != 0 || blocks_per_core != 8 ||
+      global_sync_counter < 3 || global_sync_counter > 50) return;
+
+  // Because rows % 4 == 0:
+  //   FP16 X has total_vectors = rows * 4 (multiple of 16 -> base_vectors = rows / 2, extra = 0).
+  //   FP8 N_q has q_total_vectors = rows * 2 (multiple of 8 -> q_base_vectors = rows / 4, extra = 0).
+  const unsigned short total_vectors = rows * 4;
+  const unsigned short base_vectors = total_vectors / 8;  // exact (rows / 2)
+  const unsigned short q_base_vectors = rows / 4;         // exact half of base_vectors
+  const unsigned short owner = coreId_u;
+  const unsigned short block = (unsigned short)blockIdx.x;
+  const unsigned short G = global_sync_counter;
+
+  auto shard_start = [&](unsigned short p) -> unsigned short {
+    return (unsigned short)(p * base_vectors);
+  };
+  auto shard_end = [&](unsigned short p) -> unsigned short {
+    return (unsigned short)((p + 1) * base_vectors);
+  };
+  const short count = (short)(base_vectors / 8 + (block < (base_vectors & 7)));
+  const int offset = (int)(shard_start(owner) + block * (base_vectors / 8) +
+                           (block < (base_vectors & 7) ? block : (base_vectors & 7))) *
+                         256 +
+                     (int)threadId * 16;
+
+  auto x = [&](unsigned short i) {
+    return peer_address(partial, (owner + i) & 7, core_stride_hi);
+  };
+
+  __local__ f16v16 arena[256];
+  auto *A = arena, *B = arena + 64, *C = arena + 128, *D = arena + 192;
+
+  barrier<1, 1>(block, G);
+
+  // ---------------- P1: all_reduce_residual's reduce-scatter (FP16) --------
+  vcfg_set_valu(vcfg_valu_target::imm0, (half)1.0f);
+  vcfg_set_valu(vcfg_valu_target::imm1, (half)1.0f);
+  vcfg_set_valu(vcfg_valu_target::imm2, (half)1.0f);
+  vldSetTsize32B(count, 1);
+  vldSetTstep32B_0(1, 256);
+  vldSetTstep32B_1(0, 0);
+  valuSetTsize(count, 1);
+  valuSetTstep0(1, 1, 1);
+  valuSetTstep1(0, 0, 0);
+  vldRepeat_async(A, partial_local, offset);
+  vldRepeat_async(B, x(1), offset);
+  fenceVld((short)0);
+  barrier<2, 0>(block, G);
+  vldRepeat_async(C, x(2), offset);
+  valuRepeat(A, A, B, __ValuOpc::add);              // t01
+  fenceVld((short)0);
+  barrier<3, 0>(block, G);
+  vldRepeat_async(B, x(3), offset);
+  fenceVld((short)0);
+  barrier<4, 0>(block, G);
+  vldRepeat_async(D, x(4), offset);
+  valuRepeat(C, C, B, __ValuOpc::add);              // t23
+  valuRepeat(A, A, C, __ValuOpc::add);              // t0123
+  fenceVld((short)0);
+  barrier<5, 0>(block, G);
+  vldRepeat_async(B, x(5), offset);
+  fenceVld((short)0);
+  barrier<6, 0>(block, G);
+  vldRepeat_async(C, x(6), offset);
+  valuRepeat(D, D, B, __ValuOpc::add);              // t45
+  fenceVld((short)0);
+  barrier<7, 0>(block, G);
+  vldRepeat_async(B, x(7), offset);
+  fenceVld((short)0);
+  valuRepeat(C, C, B, __ValuOpc::add);              // t67
+  vldRepeat_async(B, residual, offset);
+  valuRepeat(D, D, C, __ValuOpc::add);              // t4567
+  valuRepeat(A, A, D, __ValuOpc::add);              // t01234567
+  fenceVld((short)0);
+  valuRepeat(A, A, B, __ValuOpc::add);              // + residual
+  vstSetTsize32B(count, 1);
+  vstSetTstep32B_0(1, 256);
+  vstSetTstep32B_1(0, 0);
+  vstRepeat_async(A, x_local, offset);
+  fenceVst((short)0);
+
+  barrier<8, 2>(block, G);
+
+  // ---------------- LN + In-VLM FP8 Quantization ---------------------------
+  const unsigned short my_start = shard_start(owner), my_end = shard_end(owner);
+  const unsigned short kfirst = my_start / 64, klast = (my_end + 63) / 64;
+  const unsigned short need_start = kfirst * 64;
+  const unsigned short need_end =
+      klast * 64 < total_vectors ? klast * 64 : total_vectors;
+
+  if (kfirst + block < klast) {
+    vldSetTstep32B_0(1, 256);
+    vldSetTstep32B_1(0, 0);
+    vstSetTstep32B_0(1, 256);
+    vstSetTstep32B_1(0, 0);
+    if (block == 0 && need_start < my_start) {
+      const int at = (int)need_start * 256 + (int)threadId * 16;
+      vldSetTsize32B((short)(my_start - need_start), 1);
+      vldRepeat_async(arena, peer_address(x_global, owner - 1, core_stride_hi), at);
+      fenceVld((short)0);
+      vstSetTsize32B((short)(my_start - need_start), 1);
+      vstRepeat_async(arena, x_local, at);
+      fenceVst((short)0);
+      vldSetTsize32B(1, 1);
+      vldRepeat(arena, x_local, (int)threadId * 16);
+    }
+    if (kfirst + block + 1 == klast && need_end > my_end) {
+      const int at = (int)my_end * 256 + (int)threadId * 16;
+      vldSetTsize32B((short)(need_end - my_end), 1);
+      vldRepeat_async(arena, peer_address(x_global, owner + 1, core_stride_hi), at);
+      fenceVld((short)0);
+      vstSetTsize32B((short)(need_end - my_end), 1);
+      vstRepeat_async(arena, x_local, at);
+      fenceVst((short)0);
+      vldSetTsize32B(1, 1);
+      vldRepeat(arena, x_local, (int)threadId * 16);
+    }
+    const unsigned short tid = threadId;
+    const unsigned short chunks = 64;
+    auto *xv = arena, *gamma = arena + 64, *beta = arena + 128;
+    auto *ones = arena + 192, *mean_hi = arena + 193, *mean_lo = arena + 194;
+    auto *inv_std = arena + 195;
+    unsigned int row = (unsigned int)(kfirst + block) * 16 + tid;
+    unsigned int load_row = row < rows ? row : (unsigned int)rows - 1;
+    int row_offset = (int)(load_row * 1024u);
+
+    vldSetTsize32B(chunks, 1);
+    vldSetTstep32B_0(1, 16);
+    vldSetTstep32B_1(0, 0);
+    vldRepeat_async(xv, x_local, row_offset);
+    valuExecute(ones, (half)1.0f, (half)0.0f, __ValuOpc::add);
+    vcfg_set_vmat(vcfg_vmat_target::scale_allch_l, (short)mean_scale_low);
+    vcfg_set_vmat(vcfg_vmat_target::scale_allch_h, (short)mean_scale_high);
+    vmatSetTsize(chunks, 1);
+    vmatSetTstep1(0, 0, 0);
+    valuSetTsize(chunks, 1);
+    valuSetTstep1(0, 0, 0);
+    fenceVld((short)0);
+
+    vldRepeat_async(gamma, gamma_src, (int)0);
+    vldRepeat_async(beta, beta_src, (int)0);
+
+    vcfg_set_valu(vcfg_valu_target::imm2, (half)1.0f);
+    vmatSetTstep0(0, 1, 0);
+    LoopOutInfo outlp[1] = {{(short)0}};
+    LoopClrInfo clrlp[1] = {{(short)0}};
+    LoopOutLPAttr out(outlp);
+    LoopClrLPAttr clr(clrlp);
+    vmatRepeat(mean_hi, xv, ones, &out, &clr);
+    valuSetTstep0(1, 1, 0);
+    valuRepeat(xv, xv, mean_hi, __ValuOpc::sub);
+    vmatRepeat(mean_lo, xv, ones, &out, &clr);
+    valuRepeat(xv, xv, mean_lo, __ValuOpc::sub);
+    vmatSetTstep0(0, 1, 1);
+    vmatRepeat(inv_std, xv, xv, &out, &clr);
+    half variance;
+    vcfg_set_valu(vcfg_valu_target::imm2, inv_std, (short)tid);
+    valuExecute(mean_hi, (half)1.0f, (half)0.0f, __ValuOpc::add);
+    vcfg_set_valu(vcfg_valu_target::imm2, (half)1.0f);
+    vsfuScalar(variance, mean_hi, (short)0, __ShuffleMode::Psel);
+    unsigned short variance_bits = reinterpret_cast<unsigned short&>(variance);
+    unsigned short min_complement = sumint((unsigned short)(0xffffu - variance_bits));
+    if (min_complement < 0x8400u) {
+      vcfg_set_vmat(vcfg_vmat_target::scale_allch_h,
+                    (short)(mean_scale_high - 0x0800u));
+      vmatRepeat(mean_lo, xv, xv, &out, &clr);
+      vcfg_set_vmat(vcfg_vmat_target::scale_allch_h, (short)mean_scale_high);
+      vcfg_set_valu(vcfg_valu_target::imm2, mean_lo, (short)tid);
+      valuExecute(mean_hi, (half)1.0f, (half)0.0f, __ValuOpc::add);
+      vcfg_set_valu(vcfg_valu_target::imm2, (half)1.0f);
+      half scaled_variance;
+      vsfuScalar(scaled_variance, mean_hi, (short)0, __ShuffleMode::Psel);
+      half chosen_variance = variance_bits >= 0x7c00u ? scaled_variance : variance;
+      half epsilon_scale = variance_bits >= 0x7c00u ? (half)0.0000152587890625f : (half)1.0f;
+      half inverse_scale = variance_bits >= 0x7c00u ? (half)0.00390625f : (half)1.0f;
+      valuExecute(mean_hi, epsilon, epsilon_scale, __ValuOpc::mul);
+      valuExecute(inv_std, chosen_variance, mean_hi, __ValuOpc::add);
+      valuExecute(inv_std, inv_std, (half)0.0f, __ValuOpc::sqrt_reciprocal);
+      valuExecute(inv_std, inv_std, inverse_scale, __ValuOpc::mul);
+    } else {
+      valuExecute(inv_std, inv_std, epsilon, __ValuOpc::add);
+      valuExecute(inv_std, inv_std, (half)0.0f, __ValuOpc::sqrt_reciprocal);
+    }
+    fenceVld((short)0);
+    vcfg_set_valu(vcfg_valu_target::imm2, inv_std, (short)tid);
+    valuSetTstep0(1, 1, 1);
+    valuRepeat(xv, xv, gamma, __ValuOpc::mul);
+    vcfg_set_valu(vcfg_valu_target::imm2, (half)1.0f);
+    valuRepeat(xv, xv, beta, __ValuOpc::add);
+
+    // ---- In-VLM FP8 E4M3FN quantization (bit-exact to fp8_quant_rows_f16) ----
+    // gamma (arena+64..127) and beta (arena+128..191) are now dead!
+    auto *q8 = reinterpret_cast<fp8::vf8 *>(arena + 64);
+    auto *acc_abs = arena + 128, *t0 = arena + 129, *t1 = arena + 130, *sv = arena + 131;
+    vcfg_set_valu(vcfg_valu_target::imm0, (half)1.0f);
+    vcfg_set_valu(vcfg_valu_target::imm1, (half)1.0f);
+    vcfg_set_valu(vcfg_valu_target::imm2, (half)1.0f);
+    valuExecute(acc_abs, (half)0.0f, (half)0.0f, __ValuOpc::add);
+    for (short i = 0; i < 64; ++i)
+      fp8::accum_abs_max(acc_abs, xv + i, t0);
+    const half amax = fp8::reduce_lanes_max(acc_abs, t0);
+    const fp8::RowScale rs = fp8::make_row_scale(amax, t0, t1);
+    for (short i = 0; i < 64; ++i)
+      fp8::quantize_vec(q8 + i, xv + i, t0, rs);
+    fp8::make_act_scale_vec(sv, amax);
+    fp8::reset_valu_fp16(t0);
+
+    const short live = row < rows ? (short)1 : (short)0;
+    char *qr = q_local + (int)load_row * 1024;
+    half *sr = sa_local + (int)load_row * 16;
+    for (short e = 0; e < live; ++e) {
+      for (short i = 0; i < 64; ++i)
+        vstExecute_async(q8 + i, qr, (short)(i * 16));
+      vstExecute_async(sv, sr, (short)0);
+    }
+    fenceVst((short)0);
+  }
+
+  barrier<9, 3>(block, G);
+
+  // ---------------- P2: half-bandwidth all-gather on FP8 N_q + N_sa --------
+  auto *q_global_h = reinterpret_cast<__SRAM half *>(q_global);
+  auto *q_local_h = reinterpret_cast<half *>(q_local);
+  const short q_count = (short)(q_base_vectors / 8 + (block < (q_base_vectors & 7)));
+  const unsigned short q_block_off =
+      (unsigned short)(block * (q_base_vectors / 8) +
+                       (block < (q_base_vectors & 7) ? block : (q_base_vectors & 7)));
+  const unsigned short my_lane = (unsigned short)(block * 16 + threadId);
+
+  vldSetTstep32B_0(1, 256);
+  vldSetTstep32B_1(0, 0);
+  vstSetTstep32B_0(1, 256);
+  vstSetTstep32B_1(0, 0);
+
+  auto gather = [&](unsigned short j, vlm_f16v16 *buf, vlm_f16v16 *sa_buf) {
+    const unsigned short p = (owner + j) & 7;
+    const int q_off = (int)(p * q_base_vectors + q_block_off) * 256 + (int)threadId * 16;
+    const unsigned short r0 = (unsigned short)(((unsigned int)p * rows) / 8u);
+    const unsigned short r1 = (unsigned short)(((unsigned int)(p + 1) * rows) / 8u);
+    const unsigned short r_cnt = (unsigned short)(r1 - r0);
+    const unsigned short r_safe =
+        my_lane < r_cnt ? (unsigned short)(r0 + my_lane) : (unsigned short)(r1 - 1);
+    const int sa_off = (int)r_safe * 16;
+
+    vldSetTsize32B(q_count, 1);
+    vldRepeat_async(buf, peer_address(q_global_h, p, core_stride_hi), q_off);
+    vldSetTsize32B(1, 1);
+    vldRepeat_async(sa_buf, peer_address(sa_global, p, core_stride_hi), sa_off);
+    fenceVst((short)0);
+    fenceVld((short)0);
+    vstSetTsize32B(q_count, 1);
+    vstRepeat_async(buf, q_local_h, q_off);
+    vstSetTsize32B(1, 1);
+    vstRepeat_async(sa_buf, sa_local, sa_off);
+  };
+  gather(1, A, A + 63); barrier<10, 0>(block, G);
+  gather(2, B, B + 63); barrier<11, 0>(block, G);
+  gather(3, A, A + 63); barrier<12, 0>(block, G);
+  gather(4, B, B + 63); barrier<13, 0>(block, G);
+  gather(5, A, A + 63); barrier<14, 0>(block, G);
+  gather(6, B, B + 63);
+  gather(7, A, A + 63);
+  fenceVst((short)0);
+
+  barrier<15, 4, false>(block, G);
+}

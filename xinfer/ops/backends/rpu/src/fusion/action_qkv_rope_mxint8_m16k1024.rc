@@ -1,0 +1,489 @@
+// Copyright 2026 X-Square Robot. SPDX-License-Identifier: Apache-2.0
+// MXINT8 W8A16 variant of action_qkv_rope_m16k1024_acc32 (fusion/fp16): A is
+// the FP16 program's operand [16,1024] in LocalSPM; the four q,k,v,g weight
+// planes are MXINT8 (INT8, one power-of-two scale per 32 K), dequantized
+// exactly into the FP16 VMAT operands; the GEMM order and the q/k RMSNorm +
+// M-RoPE epilogue are the FP16 program's.
+// W INT8 planes [plane 4][nblock 16][kblock 32][core 8][16 n][32 k] (2 MiB
+// each); W scales E8M0 [plane 4][nblock 16][core 8][16 n][32 kblock]
+// (appended, address>>8).
+//
+// Wall Qwen3.5 Action fused attention input stage, TP8 column parallel:
+//   q,k,v,g = A x W{q,k,v,g}^T        local [16,256] each, K=1024, FP32 acc
+//   q,k     = qk_rmsnorm_mrope(q/k)   RMSNorm over head_dim 256, rotate-half
+//                                     M-RoPE over the first 64 values
+// Replaces four gemm_ddr_col launches plus two qk_rmsnorm_mrope_m16d256_f16
+// launches and is bit-identical to that chain: each output tile keeps the
+// production VMAT K order and FP16 output; the q/k epilogue is the
+// qk_rmsnorm_mrope code, row per thread, on the same FP16 values.
+// The four column groups run through a five-iteration synchronous loop:
+// iteration it computes group it-1, then issues group it's INT8 and scale
+// stream and fences it, so every stream is fully retired before its consumer
+// and the per-group order is the unfused chain's (stream, fence, compute).
+// This is the zero-overlap correctness probe for the decoupled restructure:
+// the restructure is validated first, overlap is added back in single-fence
+// increments once it is board bit-exact.
+//
+// ABI (32-bit slots unless noted): A LocalSPM [16,1024] [0:1]; W DDR
+// (address>>8) [2:3] = the four production transformed weights q,k,v,g back
+// to back (4 MiB each; built once at weight install); planes LocalSPM
+// [4][16,256] q,k,v,g outputs [4:5]; qk_weight LocalSPM [2][256] q then k
+// RMSNorm weights [6:7]; cosine/sine DDR FP16 [rows,32] (address>>8)
+// [8:9],[10:11]; position offset [12] (16-bit); FP32 1/256 bits low/high
+// [13],[14]; epsilon FP16 [15]. planes must not alias A or qk_weight.
+// Core-local atomic counters 0 and 1 (launch registers 128 and 130) must be
+// zero in every launch packet.
+// Launch grid.x=8 on all eight cores: block b computes plane b/2 (q,k,v,g),
+// columns [128*(b%2), +128). The two q blocks and the two k blocks meet at a
+// core-local rendezvous once both halves are stored, then the first block normalizes and rotates
+// the 16 live rows in place. grid.x equals the eight resident warps, so
+// every waiting block's partner is resident.
+
+#include "__clang_rpu_builtin_vars.h"
+#include "../quant/mxint8_common.h"
+using namespace rpu;
+
+// SPM variant (RF_ACTION_WEIGHT_SPM, Action DMA orchestration E1b): the W
+// planes and their E8M0 scales are per-core LocalSPM shards bound through
+// raw half* byte registers (the gemm_spm mechanism) instead of DDR_large
+// plan types. The shard layouts are the production layouts with the core
+// dimension stripped: INT8 [plane 4][nblock 16][kblock 32][16 n][32 k]
+// (256 KiB per plane per core) and E8M0 [plane 4][nblock 16][16 n][32 kblock]
+// (8 KiB per plane per core). Every tile, thread window and load order is
+// the DDR variant's exactly - only the source address space and the
+// pointer/step units (half units instead of a_g1B bytes) change - so the
+// staged bytes, dequant and VMAT accumulation order per output element are
+// identical and the output is bit-exact on identical operands.
+#ifndef RF_MX_FUSION_ENTRY
+#define RF_MX_FUSION_ENTRY action_qkv_rope_mxint8_m16k1024
+#endif
+
+// Profiling only (the Action gate_up kernel's MX_ABLATE pattern): bits skip
+// the per-group weight streams (4: W tiles and scales together, the E1e
+// diagnostic), the W tile streams only (8, the E1f diagnostic), the scale
+// vlds only (16, the E1g mirror diagnostic - tiles kept so the tile stream
+// is convicted or cleared as the sc8 corruptor), the weight dequantization
+// (1) or the VMAT (2); outputs are then meaningless.
+#ifndef MX_ABLATE
+#define MX_ABLATE 0
+#endif
+
+// Issue one column group's weight stream for block (half_index, g): the two
+// n-tiles' 32 K-blocks of INT8 (64 x 32 B staging entries), plus this
+// group's 2*N E8M0 scale windows. The stage_bo/sc8_bo bases must be
+// compile-time constants at every call site so the vld_r destination is an
+// assembly immediate (H1's board-proven form): the vld_r immediate field is
+// 7 bits (hxcc demotes any destination slot above 127 to a register, and no
+// vld_r immediate above 108 appears in any board-proven kernel), and a
+// register-carried destination base is suspect under the loop-pointer
+// repeat machinery (h2/h3/syncpipe corrupted deterministically with one).
+// sc8_bo is f16v16-typed so its vld_r burst destination is the board-proven
+// fragment kind (see the SPM scale block); the observed placement keeps a,
+// sc8 and the lower stage tiles below the immediate ceiling (a@0, sc8@64,
+// stage@70). The caller fences before consuming.
+__attribute__((always_inline)) static void action_qkv_stage_stream(
+#ifdef RF_ACTION_WEIGHT_SPM
+    half *w, half *ws, short core, short half_index, short g,
+    __local__ f16v16 *stage_bo, __local__ f16v16 *sc8_bo, short *loop) {
+  (void)core;
+  const int local_nblock = (int)half_index * 8 + (int)g * 2;
+#if !((MX_ABLATE & 4) || (MX_ABLATE & 8))
+  // SPM shard: one (nblock,kblock) tile is 512 B (256 halves); one nblock is
+  // 32 such tiles (16 KiB, 8192 halves - the DDR variant's 128 KiB nblock
+  // stride divided by the eight interleaved cores; the plane base above
+  // already uses 131072 halves = 16 nblocks). Same tiles, same thread windows.
+  // E1-final: the two nblocks stream as independent 1-D kblock loops - the
+  // gate_up/down SPM board-proven form - instead of one 2-D stepped stream.
+  // The 2-D form is what hxcc lowers to the loop-programmed vld_r.ra_lpaddr
+  // repeat, which is board-proven only in the DDR a_glarge mode. The E1c/E1d
+  // ledger originally attributed the SPM mismatch to the mis-stepped 2-D
+  // staging overwriting the sc8 windows; that theory is superseded: the
+  // actual root cause is the vld_m mode-0 emission that hxcc produces for
+  // the (u8v16, SPM) scale-load forms (see the scale block below), which
+  // corrupted every load that ran under it. Plain per-kblock vld_r under
+  // ab_g1B is proven at shard addresses past 1 MiB (down) and with
+  // register-carried staging destinations (down's st0/st1).
+  half *b_base = w + (int)local_nblock * 8192;
+  {
+    LoopStepInfo b_dst_steps[1] = {{&loop[0], (short)1}};
+    FragVData b_dst(stage_bo, b_dst_steps);
+    LoopStepInfo b_src_steps[1] = {{&loop[0], (int)256}};
+    FragSData b_src(b_base, b_src_steps);
+#pragma rpu_hwloop_ul
+    for (loop[0] = 0; loop[0] < 32; ++loop[0])
+      vldExecute_async(b_dst, b_src, (short)(threadId * 16));
+  }
+  {
+    LoopStepInfo b_dst_steps[1] = {{&loop[0], (short)1}};
+    FragVData b_dst(stage_bo + 32, b_dst_steps);
+    LoopStepInfo b_src_steps[1] = {{&loop[0], (int)256}};
+    FragSData b_src(b_base + 8192, b_src_steps);
+#pragma rpu_hwloop_ul
+    for (loop[0] = 0; loop[0] < 32; ++loop[0])
+      vldExecute_async(b_dst, b_src, (short)(threadId * 16));
+  }
+#endif
+#if !((MX_ABLATE & 4) || (MX_ABLATE & 16))
+  // E8M0 scales: [nblock][16 n][32 kblock] rows of 512 B (256 halves); this
+  // thread's window in a row is its n-row's 32 scale bytes at tid*32 B. One
+  // 2-repeat vld_r burst streams both nblocks' windows (rows one nblock apart
+  // = 256 halves) on the fast request path - the gate_up SPM board-proven
+  // form: an f16v16-typed FragVData destination (immediate slot dst, +1 slot
+  // per repeat) over an ab_g1B raw half* source, which hxcc lowers under the
+  // (f16v16, SPM) vld_m mode 1. The E1d/E1f vld_e form - u8v16 register
+  // destinations - made hxcc emit vld_m mode 0 for (u8v16, SPM), hoisted
+  // above the W-tile streams: the tile vld_r's then misdelivered (E1d's
+  // uniform 0x7FFF NaN) and the vld_e's never delivered at all (E1f's
+  // zero effect). sc8_bo is therefore f16v16-typed so the burst destination
+  // is the proven fragment kind; the dequant prep reads the same bytes
+  // through the caller's mx::as_u8 view.
+  LoopStepInfo sc_dst_steps[1] = {{&loop[1], (short)1}};
+  FragVData sc_dst(sc8_bo, sc_dst_steps);
+  LoopStepInfo sc_src_steps[1] = {{&loop[1], (int)256}};
+  FragSData sc_src(ws + (int)local_nblock * 256, sc_src_steps);
+#pragma rpu_hwloop_ul
+  for (loop[1] = 0; loop[1] < 2; ++loop[1])
+    vldExecute_async(sc_dst, sc_src, (short)(threadId * 16));
+#endif
+#else
+    DDR_large w, DDR_large ws, short core, short half_index, short g,
+    __local__ f16v16 *stage_bo, __local__ f16v16 *sc8_bo, short *loop) {
+  const int local_nblock = (int)half_index * 8 + (int)g * 2;
+#if !((MX_ABLATE & 4) || (MX_ABLATE & 8))
+  // INT8 tiles: one (nblock,kblock) row of eight 512 B core tiles is 4 KiB;
+  // one nblock is 32 rows (128 KiB, 512 units).
+  DDR_large b_base = w + (long)local_nblock * 512 + (long)core * 2;
+  LoopStepInfo b_dst_steps[2] = {
+      {&loop[1], (short)32}, {&loop[0], (short)1}};
+  FragVData b_dst(stage_bo, b_dst_steps);
+  LoopStepInfo b_src_steps[2] = {
+      {&loop[1], (int)131072, __AGran::a_g1B},
+      {&loop[0], (int)4096, __AGran::a_g1B}};
+  FragSData b_src(b_base, b_src_steps);
+#pragma rpu_hwloop_ul
+  for (loop[1] = 0; loop[1] < 2; ++loop[1]) {
+#pragma rpu_hwloop_ul
+    for (loop[0] = 0; loop[0] < 32; ++loop[0])
+      vldExecute_async(b_dst, b_src, (short)(threadId * 32));
+  }
+#endif
+#if !((MX_ABLATE & 4) || (MX_ABLATE & 16))
+  // E8M0 scales: [nblock][core] rows of 16 x 32 bytes (two units). The u8v16
+  // view keeps the two 16-B vld_e destinations in u8v16 units (the SPM arm
+  // retypes sc8_bo for its f16v16 burst; see the SPM scale block).
+  mx::vu8 *sc8v = mx::as_u8(sc8_bo);
+#pragma rpu_hwloop_ul
+  for (loop[1] = 0; loop[1] < 2; ++loop[1]) {
+    DDR_large srow =
+        ws + ((long)(local_nblock + loop[1]) * 8 + (long)core) * 2;
+    vldExecute_async(sc8v + 2 * loop[1], srow, (short)(threadId * 32));
+    vldExecute_async(sc8v + 2 * loop[1] + 1, srow,
+                     (short)(threadId * 32 + 16));
+  }
+#endif
+#endif
+}
+
+__rprog__ void RF_MX_FUSION_ENTRY(
+    half *av,
+#ifdef RF_ACTION_WEIGHT_SPM
+    half *w_qkvg,
+#else
+    DDR_large w_qkvg,
+#endif
+    half *planes, half *qk_weight,
+    DDR_large cosine, DDR_large sine, unsigned short position_offset,
+    unsigned short mean_scale_low, unsigned short mean_scale_high,
+    half epsilon,
+#ifdef RF_ACTION_WEIGHT_SPM
+    half *w_scales) {
+#else
+    DDR_large w_scales) {
+#endif
+  const short vlen = 16;
+  const short a_ld = 1024;
+  const short r_ld = 256;
+  const short M = 1;       // 1 x 16 rows
+  const short N = 2;       // 16-column blocks per group
+  const short K = 64;      // 64 x 16 reduction blocks
+  const short GROUPS = 4;  // 4 x 2 x 16 = 128 columns per grid block
+
+  // GEMM working set a[M*K] + b[N*K] + r[M*N] + stage[64] + sc8/sc[4]
+  // (264 vectors), plus the qk_rmsnorm_mrope epilogue (47): 311 of the
+  // 400-vector VLM arena. Observed placement (E1g assembly): a@0, sc8@64,
+  // sc@66, stage@70, b@134 - the small scale windows land below the stage
+  // buffer, not beside A as originally written. Every A-load, scale-burst and
+  // lower-stage destination is an assembly immediate (the immediate field is
+  // 7 bits); upper stage tiles run register-carried (board-proven by E1g's
+  // correct tiles).
+  __local__ f16v16 a[M * K];
+  __local__ f16v16 b[N * K];
+  __local__ f16v16 r[M * N];
+  // INT8 weight staging as 32-byte entries (one MX block of one row each):
+  // 32-byte loads stream faster than 16-byte loads, and the INT8 view
+  // is only used with pointer arithmetic (see mx::as_i8).
+  __local__ f16v16 stage[N * (K / 2)];
+  // Scale windows declared f16v16 (the gate_up form) so the SPM burst's
+  // FragVData destination is the proven (f16v16, SPM) fragment kind; the
+  // dequant prep reads them through the u8v16 view (2*N u8v16 = N f16v16).
+  __local__ f16v16 sc8f[N];
+  mx::vu8 *sc8 = mx::as_u8(sc8f);
+  __local__ f16v16 sc[2 * N];
+  mx::vi8 *b8 = mx::as_i8(stage);
+  short loop[3];
+
+  const short block = (short)blockIdx.x;
+  const short plane = block >> 1;
+  const short half_index = block & 1;
+  // One 2 MiB INT8 plane is 8192 DDR_large (256-byte) units and its E8M0
+  // scales 64 KiB (256 units); one output plane is [16,256] FP16. In the SPM
+  // variant one plane's shard is 256 KiB (131072 halves) and its scales
+  // 8 KiB (4096 halves).
+#ifdef RF_ACTION_WEIGHT_SPM
+  half *w = w_qkvg + (int)plane * 131072;
+  half *ws = w_scales + (int)plane * 4096;
+#else
+  DDR_large w = w_qkvg + (long)plane * 8192;
+  DDR_large ws = w_scales + (long)plane * 256;
+#endif
+  half *rv = planes + (int)plane * (16 * 256);
+
+  // The FP16 program's A load; the pipeline's first fence covers it.
+  LoopStepInfo a_dst_steps[2] = {
+      {&loop[1], (short)K}, {&loop[0], (short)1}};
+  FragVData a_dst(a, a_dst_steps);
+  LoopStepInfo a_src_steps[2] = {
+      {&loop[1], (int)(vlen * a_ld)}, {&loop[0], (int)vlen}};
+  FragSData a_src(av, a_src_steps);
+#pragma rpu_hwloop_ul
+  for (loop[1] = 0; loop[1] < M; ++loop[1]) {
+#pragma rpu_hwloop_ul
+    for (loop[0] = 0; loop[0] < K; ++loop[0])
+      vldExecute_async(a_dst, a_src, (short)(threadId * a_ld));
+  }
+
+  const short core = (short)coreId_u;
+  // Five-iteration synchronous pipeline over the four column groups:
+  // iteration it computes group it-1, then issues group it's stream into
+  // the single staging buffer and fences it (so the stream for group g is
+  // always retired before compute g and the buffer is free when group g+1
+  // streams). Zero overlap by construction - the correctness-probe form of
+  // the restructure with H1's exact per-group memory layout and addressing:
+  // a@0 and stage@64 are both vld_r immediate destinations, the sc/sc8
+  // windows are per-group at offset 0, and b8 is the loop-invariant
+  // as_i8(stage) view. The only deltas from H1 are the unified it-loop and
+  // its two guards.
+#pragma rpu_hwloop_ul
+  for (short it = 0; it <= GROUPS; ++it) {
+    if (it > 0) {
+      const short group = (short)(it - 1);
+#if !(MX_ABLATE & 1)
+  #pragma rpu_hwloop_ul
+      for (loop[0] = 0; loop[0] < 2 * N; ++loop[0]) {
+        valuExecute(sc + loop[0], sc8 + loop[0], (half)-133.0f,
+                    __ValuOpc::add);
+        valuExecute(sc + loop[0], sc + loop[0], (half)0.0f,
+                    __ValuOpc::power2);
+      }
+      // One mixed-granularity valuRepeat of two replaces the HI/LO
+      // valuExecute pair (lang_qkv_mxint8_dequant, board bit-exact 2026-10-19):
+      // repeat 0 expands the high 16 int8 of block v/2 into FP16 slot v+1,
+      // repeat 1 the low half into slot v, so dst steps back one f16v16 (32 B)
+      // and rs0 one i8v16 (16 B) between repeats and both repeats share the
+      // block's imm2 lane. The staging buffer and b are disjoint, so the
+      // repeat pair has no self-overlap. The raw builtins carry the combined
+      // 138 format (the wrapper setters force equal formats); the hwloop's
+      // register trip keeps every GEP register-addressed, so hxcc's strbs
+      // fusion (armed by manual tstep writes, broken on immediate dst) never
+      // fires here.
+      __builtin_rhvm_valu_set_tsize(2, 1, 138);
+      __builtin_rhvm_valu_set_tstep1(0, 0, 0, 138);
+      __builtin_rhvm_valu_set_tstep0(-1, -1, 0, 138);
+  #pragma rpu_hwloop_ul
+      // One flat hwloop over the N*K/2 MX blocks (the gate_up/down form).
+      // hxcc 1.1.0 (dd03289d) miscompiles this dequant when the same repeats
+      // run under a 2-D hwloop nest whose inner block index is computed from
+      // both loop pointers: every plane of the output came back wrong at the
+      // right magnitude on the board - deterministically, and identically
+      // whatever the W-tile stream or the scale load looked like. Board 2x2:
+      // 2-D + lane (j & 15) and 2-D + lane (j & 15) * 2 both fail; the flat
+      // form passes bit-exact with either lane expression. Block j covers
+      // b's f16v16 slot 2j, so its scale is sc[j >> 4] lane (j & 15).
+      for (loop[0] = 0; loop[0] < N * (K / 2); ++loop[0]) {
+        vcfg_set_valu(vcfg_valu_target::imm2, sc + (loop[0] >> 4),
+                      (short)(loop[0] & 15));
+        valuRepeat(b + 2 * loop[0] + 1, b8 + 2 * loop[0] + 1, (half)0.0f,
+                   __ValuOpc::add);
+      }
+#endif
+      vcfg_set_valu(vcfg_valu_target::imm2, (half)1.0f);
+      // Restore hardware VALU rs0 format to FP16 (blocks with plane >= 2 or
+      // half_index != 0 return right after P1 without running P2 QK-norm/RoPE).
+      valuExecute(sc, sc, (half)0.0f, __ValuOpc::add);
+
+      LoopStepInfo c_steps[3] = {
+          {&loop[2], (short)N}, {&loop[1], (short)1},
+          {&loop[0], (short)0}};
+      FragVData c_dst(r, c_steps);
+      LoopStepInfo ac_steps[3] = {
+          {&loop[2], (short)K}, {&loop[1], (short)0},
+          {&loop[0], (short)1}};
+      FragVData ac(a, ac_steps);
+      LoopStepInfo bc_steps[3] = {
+          {&loop[2], (short)0}, {&loop[1], (short)K},
+          {&loop[0], (short)1}};
+      FragVData bc(b, bc_steps);
+      LoopOutInfo out_info[1] = {{&loop[0]}};
+      // Clear at the first K iteration of each independent output tile.
+      LoopClrInfo clear_info[1] = {{&loop[0]}};
+      LoopOutLPAttr out_attr(out_info);
+      LoopClrLPAttr clear_attr(clear_info);
+#if !(MX_ABLATE & 2)
+  #pragma rpu_hwloop_ul
+      for (loop[2] = 0; loop[2] < M; ++loop[2]) {
+  #pragma rpu_hwloop_ul
+        for (loop[1] = 0; loop[1] < N; ++loop[1]) {
+  #pragma rpu_hwloop_ul
+          for (loop[0] = 0; loop[0] < K; ++loop[0])
+            vmatExecute_async(c_dst, ac, bc, &out_attr, &clear_attr);
+        }
+      }
+#endif
+      fenceVmat((short)0);
+
+      half *group_r = rv + (int)half_index * 128 + (int)group * (int)N * 16;
+      LoopStepInfo r_src_steps[2] = {
+          {&loop[1], (short)N}, {&loop[0], (short)1}};
+      FragVData r_src(r, r_src_steps);
+      LoopStepInfo r_dst_steps[2] = {
+          {&loop[1], (int)(vlen * r_ld)}, {&loop[0], (int)vlen}};
+      FragSData r_dst(group_r, r_dst_steps);
+  #pragma rpu_hwloop_ul
+      for (loop[1] = 0; loop[1] < M; ++loop[1]) {
+  #pragma rpu_hwloop_ul
+        for (loop[0] = 0; loop[0] < N; ++loop[0])
+          vstExecute_async(r_src, r_dst, (short)(threadId * r_ld));
+      }
+      fenceVst((short)0);
+    }
+    if (it < GROUPS) {
+      // Single constant-base call site: the staging vld_r destinations stay
+      // immediate-addressable. The DDR arm keeps the hoisted vld_p.lstep0
+      // loop-programmed repeat (board-proven H1 form, a_glarge); the SPM arm
+      // streams plain per-kblock vld_r's (see action_qkv_stage_stream) because
+      // the loop-programmed repeat is not valid under ab_g1B raw pointers.
+      action_qkv_stage_stream(w, ws, core, half_index, it, stage, sc8f, loop);
+      fenceVld((short)0);
+    }
+  }
+
+  if (plane >= 2) return;
+
+  // Both column halves of this plane are stored before either block reads a
+  // full 256-value row. Core counter `plane` counts the two arrivals.
+  watom((short)plane, 1, field_mode::core, modify_mode::add);
+  watoms((short)plane, 0, 1, field_mode::core, cmp_mode::gt, modify_mode::add);
+  fenceAtom((short)0);
+
+  // Only the first block normalizes the live 16 rows after both halves
+  // arrive. Its partner has completed every store and can leave.
+  if (half_index != 0) return;
+
+  // qk_rmsnorm_mrope_m16d256_f16, row = threadId.
+  constexpr short chunks = 16;
+  unsigned short row = (unsigned short)half_index * 16 + threadId;
+  half *weight = qk_weight + (int)plane * 256;
+
+  __local__ f16v16 x[chunks], gamma[chunks];
+  __local__ f16v16 gram[1], norm[1], reduction_scratch[1];
+  __local__ f16v16 cosv[2], sinv[2], rotated[4], product[4];
+
+  vcfg_set_valu(vcfg_valu_target::imm0, (half)1.0f);
+  vcfg_set_valu(vcfg_valu_target::imm1, (half)1.0f);
+  vcfg_set_valu(vcfg_valu_target::imm2, (half)1.0f);
+  vcfg_set_vmat(vcfg_vmat_target::acc_init_fp32_l, (short)0);
+  vcfg_set_vmat(vcfg_vmat_target::acc_init_fp32_h, (short)0);
+  vcfg_set_vmat(vcfg_vmat_target::scale_allch_l, (short)mean_scale_low);
+  vcfg_set_vmat(vcfg_vmat_target::scale_allch_h, (short)mean_scale_high);
+
+  vldSetTsize32B(chunks, 1);
+  vldSetTstep32B_0(1, 16);
+  vldSetTstep32B_1(0, 0);
+  vldRepeat_async(x, rv, (int)row * 256);
+  vldRepeat_async(gamma, weight, (int)0);
+  const int table_byte_offset = ((int)position_offset + (int)row) * 64;
+  vldExecute_async(cosv + 0, cosine, table_byte_offset + 0);
+  vldExecute_async(cosv + 1, cosine, table_byte_offset + 32);
+  vldExecute_async(sinv + 0, sine, table_byte_offset + 0);
+  vldExecute_async(sinv + 1, sine, table_byte_offset + 32);
+  fenceVld(0);
+
+  vmatSetTsize(chunks, 1);
+  vmatSetTstep0(0, 1, 1);
+  vmatSetTstep1(0, 0, 0);
+  LoopOutInfo outlp[1] = {{(short)0}};
+  LoopClrInfo clrlp[1] = {{(short)0}};
+  LoopOutLPAttr out(outlp);
+  LoopClrLPAttr clr(clrlp);
+  vmatRepeat(gram, x, x, &out, &clr);
+
+  half mean_square;
+  vcfg_set_valu(vcfg_valu_target::imm2, gram, (short)threadId);
+  valuExecute(reduction_scratch, (half)1.0f, (half)0.0f, __ValuOpc::add);
+  vcfg_set_valu(vcfg_valu_target::imm2, (half)1.0f);
+  vsfuScalar(mean_square, reduction_scratch, (short)0, __ShuffleMode::Psel);
+  const unsigned short bits = reinterpret_cast<unsigned short&>(mean_square);
+  const unsigned short any_small = sumint(bits);
+  const unsigned short any_large = sumint((unsigned short)(0xffffu - bits));
+
+  valuSetTsize(chunks, 1);
+  valuSetTstep0(1, 1, 0);
+  valuSetTstep1(0, 0, 0);
+  half adjusted_epsilon = epsilon;
+  if (any_small < 0x0400u || any_large <= 0x83ffu) {
+    half range_scale = (half)1.0f;
+    if (bits < 0x0400u) {
+      range_scale = (half)128.0f;
+      adjusted_epsilon = (half)0.016384f;
+    } else if (bits >= 0x7c00u) {
+      range_scale = (half)0.00390625f;
+      adjusted_epsilon = (half)0.0f;
+    }
+    valuRepeat(x, x, range_scale, __ValuOpc::mul);
+    vmatRepeat(gram, x, x, &out, &clr);
+    vcfg_set_valu(vcfg_valu_target::imm2, gram, (short)threadId);
+    valuExecute(reduction_scratch, (half)1.0f, (half)0.0f, __ValuOpc::add);
+    vcfg_set_valu(vcfg_valu_target::imm2, (half)1.0f);
+    vsfuScalar(mean_square, reduction_scratch, (short)0, __ShuffleMode::Psel);
+  }
+
+  valuExecute(norm, mean_square, adjusted_epsilon, __ValuOpc::add);
+  valuExecute(norm, norm, (half)0.0f, __ValuOpc::sqrt_reciprocal);
+  valuRepeat(x, x, norm, __ValuOpc::mul);
+  valuSetTstep0(1, 1, 1);
+  valuRepeat(x, x, gamma, __ValuOpc::mul);
+
+  // Keep the two rotate-half vector groups explicit (see the unfused kernel:
+  // a two-iteration hardware loop miscompiles the MUL/ADD mode switch).
+  valuExecute(rotated + 0, x + 0, cosv + 0, __ValuOpc::mul);
+  valuExecute(product + 0, x + 2, sinv + 0, __ValuOpc::mul);
+  valuExecute(rotated + 0, rotated + 0, product + 0, __ValuOpc::sub);
+  valuExecute(rotated + 2, x + 2, cosv + 0, __ValuOpc::mul);
+  valuExecute(product + 2, x + 0, sinv + 0, __ValuOpc::mul);
+  valuExecute(rotated + 2, rotated + 2, product + 2, __ValuOpc::add);
+
+  valuExecute(rotated + 1, x + 1, cosv + 1, __ValuOpc::mul);
+  valuExecute(product + 1, x + 3, sinv + 1, __ValuOpc::mul);
+  valuExecute(rotated + 1, rotated + 1, product + 1, __ValuOpc::sub);
+  valuExecute(rotated + 3, x + 3, cosv + 1, __ValuOpc::mul);
+  valuExecute(product + 3, x + 1, sinv + 1, __ValuOpc::mul);
+  valuExecute(rotated + 3, rotated + 3, product + 3, __ValuOpc::add);
+
+  vstSetTsize32B(4, 1);
+  vstSetTstep32B_0(1, 16);
+  vstSetTstep32B_1(0, 0);
+  vstRepeat_async(rotated, rv, (int)row * 256);
+  vstSetTsize32B(chunks - 4, 1);
+  vstRepeat_async(x + 4, rv, (int)row * 256 + 64);
+  fenceVst(0);
+}

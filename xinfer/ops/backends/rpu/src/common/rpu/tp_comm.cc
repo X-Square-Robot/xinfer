@@ -42,6 +42,61 @@ bool lower_tensor_validation(const Request& r, Lowered& out) {
     out.zero_counters = {128, 130, 128 + 2 * static_cast<unsigned>(counter)};
     return done(r, out, p);
   }
+  if (op == "vision_all_reduce_layernorm_fp8") {
+    const auto& partial = tensor(r, "partial");
+    const auto m = rows(partial, "partial");
+    shape(partial, {m, 1024}, "partial");
+    distribution(partial, "partial", "partial");
+    const auto& residual = matrix(r, "residual", m, 1024);
+    if (residual.distribution == "sequence_shard")
+      check_tensor(residual.shard_axis == 0, "Vision residual sequence shard requires axis 0");
+    else distribution(residual, "replicated", "Vision residual");
+    const auto& x = matrix(r, "x", m, 1024, "sequence_shard");
+    check_tensor(x.shard_axis == 0, "sequence_shard x requires axis 0");
+    const auto& q = tensor(r, "q", "spm", "row_major", "uint8");
+    shape(q, {m, 1024}, "q");
+    distribution(q, "replicated", "q");
+    const auto& a_scale = matrix(r, "a_scale", m, 16, "replicated");
+    const auto& gamma = vector(r, "gamma", 1024, "replicated");
+    const auto& beta = vector(r, "beta", 1024, "replicated");
+    const auto counter = integer(r, "counter", 50);
+    check_tensor(counter >= 3 && counter <= 50,
+                 "counter must be a counter pool id in 3..50 or omitted");
+    const unsigned epoch = static_cast<unsigned>(50 - counter);
+    const auto p = fp8_w8a8::vision_all_reduce_layernorm_fp8({
+        address(x), address(partial), address(residual), address(q), address(a_scale),
+        address(gamma), address(beta), m, scalar(r, "epsilon", 1e-6), epoch});
+    out.collective = true;
+    out.zero_counters = {128, 130, 128 + 2 * static_cast<unsigned>(counter)};
+    return done(r, out, convert(p, entry(p.name)));
+  }
+  if (op == "lang_all_reduce_rmsnorm_fp8") {
+    const auto& partial = tensor(r, "partial");
+    const auto m = rows(partial, "partial");
+    shape(partial, {m, 2048}, "partial");
+    distribution(partial, "partial", "partial");
+    const auto& residual = matrix(r, "residual", m, 2048);
+    if (residual.distribution == "sequence_shard")
+      check_tensor(residual.shard_axis == 0, "Language residual sequence shard requires axis 0");
+    else distribution(residual, "replicated", "Language residual");
+    const auto& x = matrix(r, "x", m, 2048, "sequence_shard");
+    check_tensor(x.shard_axis == 0, "sequence_shard x requires axis 0");
+    const auto& q = tensor(r, "q", "spm", "row_major", "uint8");
+    shape(q, {m, 2048}, "q");
+    distribution(q, "replicated", "q");
+    const auto& a_scale = matrix(r, "a_scale", m, 16, "replicated");
+    const auto& gamma = vector(r, "gamma", 2048, "replicated");
+    const auto counter = integer(r, "counter", 50);
+    check_tensor(counter >= 3 && counter <= 50,
+                 "counter must be a counter pool id in 3..50 or omitted");
+    const unsigned epoch = static_cast<unsigned>(50 - counter);
+    const auto p = fp8_w8a8::lang_all_reduce_rmsnorm_fp8({
+        address(x), address(partial), address(residual), address(q), address(a_scale),
+        address(gamma), m, scalar(r, "epsilon", 1e-6), epoch});
+    out.collective = true;
+    out.zero_counters = {128, 130, 128 + 2 * static_cast<unsigned>(counter)};
+    return done(r, out, convert(p, entry(p.name)));
+  }
   return false;
 }
 bool lower_state_validation(const Request& r, Lowered& result) {
@@ -60,9 +115,12 @@ bool lower_state_validation(const Request& r, Lowered& result) {
       const auto& t = data(r, "residual");
       same_expect_shape(out, t, "all_reduce residual");
       if (t.distribution == "sequence_shard") {
-        need(t.shard_axis == 0 && input.shape[1] == 1024 &&
-                 input.shape[0] >= 128 && input.shape[0] <= 868 && input.shape[0] % 4 == 0,
-             "Vision all_reduce residual requires an axis-0 balanced vector shard");
+        const bool vision_ok = input.shape[1] == 1024 &&
+            input.shape[0] >= 128 && input.shape[0] <= 868 && input.shape[0] % 4 == 0;
+        const bool lang_ok = input.shape[1] == 2048 &&
+            input.shape[0] >= 64 && input.shape[0] <= 512 && input.shape[0] % 16 == 0;
+        need(t.shard_axis == 0 && (vision_ok || lang_ok),
+             "all_reduce sequence_shard residual requires an axis-0 balanced vector shard");
       } else expect_distribution(t, "replicated", "all_reduce residual");
       residual = local(t);
     }

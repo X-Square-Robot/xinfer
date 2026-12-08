@@ -9,14 +9,20 @@ namespace xinfer::rpu::tp {
 // that owner and share invalidation; this descriptor alone grants no lifetime.
 inline Tensor contiguous_view(const Tensor& owner,
     const std::vector<std::int64_t>& shape, std::int64_t offset,
-    const std::string& distribution_name, std::int64_t axis) {
+    const std::string& distribution_name, std::int64_t axis,
+    const std::string& dtype_override = "") {
   require(owner.layout == "row_major" && owner.state_kind == "none",
           "views require row_major storage without state/cache semantics");
   require(offset >= 0 && offset % 8 == 0, "view offset must be nonnegative and 8-byte aligned");
   Tensor result = owner;
   result.shape = shape;
-  require(owner.dtype == "float16" || owner.dtype == "int32", "unsupported view dtype");
-  result.bytes = elements(result) * (owner.dtype == "float16" ? 2 : 4);
+  if (!dtype_override.empty()) result.dtype = dtype_override;
+  require(result.dtype == "float16" || result.dtype == "int32" ||
+              result.dtype == "uint8" || result.dtype == "int8",
+          "unsupported view dtype");
+  const std::uint64_t itemsize =
+      result.dtype == "float16" ? 2 : result.dtype == "int32" ? 4 : 1;
+  result.bytes = elements(result) * itemsize;
   require(result.bytes % 8 == 0, "view region must contain complete 8-byte words");
   require(std::uint64_t(offset) <= owner.bytes && result.bytes <= owner.bytes - offset,
           "view exceeds its parent region");

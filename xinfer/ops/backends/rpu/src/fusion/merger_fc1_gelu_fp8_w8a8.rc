@@ -1,0 +1,84 @@
+// Copyright 2026 X-Square Robot. SPDX-License-Identifier: Apache-2.0
+#include "__clang_rpu_builtin_vars.h"
+#include "../quant/fp8_common.h"
+#include "mlp_fusion_epilogue.h"
+
+__rprog__ void merger_fc1_gelu_fp8_w8a8(char *av, half *a_scale, DDR_large wv,
+                                        DDR_large wsv, half *rv, half *bias,
+                                        unsigned short rows) {
+  constexpr short K = 4096;
+  constexpr short AK = 256;
+  constexpr short AK32 = 128;
+  constexpr short HALF_AK = 128;
+  constexpr short N_LOCAL = 512;
+  __local__ f8e4m3v16 b8[AK];
+  __local__ f8e4m3v16 a8[AK];
+  __local__ f16v16 r[1], biasv[1], sw[1], sa[1], sc[4];
+  short lp[1];
+  fp8::vf16 *b_raw = reinterpret_cast<fp8::vf16 *>(b8);
+  fp8::vf16 *a_raw = reinterpret_cast<fp8::vf16 *>(a8);
+
+  const short n_tile = (short)blockIdx.x;
+  if (n_tile >= N_LOCAL / 16) return;
+  const short mt = (short)((rows + 15) / 16);
+
+  rpu::vcfg_set_valu(rpu::vcfg_valu_target::imm0, (half)1.0f);
+  rpu::vcfg_set_valu(rpu::vcfg_valu_target::imm1, (half)1.0f);
+  rpu::vcfg_set_valu(rpu::vcfg_valu_target::imm2, (half)1.0f);
+
+  DDR_large bg = wv + (long)n_tile * AK32 * 16 + (long)coreId_u * 2;
+  LoopStepInfo bd[1] = {{&lp[0], (short)1}};
+  FragVData vb(b_raw, bd);
+  LoopStepInfo bs[1] = {{&lp[0], (int)4096, rpu::__AGran::a_g1B}};
+  FragSData bw(bg, bs);
+#pragma rpu_hwloop_ul
+  for (lp[0] = 0; lp[0] < AK32; ++lp[0])
+    rpu::vldExecute_async(vb, bw, (short)(threadId * 32));
+  DDR_large sg = wsv + ((long)n_tile * 8 + (long)coreId_u) * 2;
+  rpu::vldExecute_async(sw, sg, (short)(threadId * 32));
+  rpu::vldExecute_async(biasv, bias, (short)(n_tile * 16));
+
+  rpu::vcfg_set_vmat(rpu::vcfg_vmat_target::acc_init_fp32_l, (short)0);
+  rpu::vcfg_set_vmat(rpu::vcfg_vmat_target::acc_init_fp32_h, (short)0);
+  rpu::vcfg_set_vmat(rpu::vcfg_vmat_target::scale_allch_l, fp8::kVmatScaleAllChLo);
+  rpu::vcfg_set_vmat(rpu::vcfg_vmat_target::scale_allch_h, fp8::kVmatScaleAllChHi);
+  constexpr short fmt_f8_to_f16 =
+      rpu::acc_format::acc_fp32 | rpu::dst_format::dst_fp16 |
+      rpu::rs0_format::rs0_fp8_e4m3 | rpu::rs1_format::rs1_fp8_e4m3;
+  __builtin_rhvm_vmat_set_tsize(HALF_AK, 1, fmt_f8_to_f16);
+  __builtin_rhvm_vmat_set_tstep0(0, 1, 1, fmt_f8_to_f16);
+  __builtin_rhvm_vmat_set_tstep1(0, 0, 0, fmt_f8_to_f16);
+  LoopOutInfo oi[1] = {{(short)0}};
+  LoopClrInfo ci[1] = {{(short)0}};
+  LoopOutLPAttr oa(oi);
+  LoopClrLPAttr ca(ci);
+
+  half *av_h = reinterpret_cast<half *>(av);
+  for (short m = 0; m < mt; ++m) {
+    const unsigned short row = (unsigned short)(m * 16) + threadId;
+    const unsigned short row_safe = row < rows ? row : (unsigned short)(rows - 1);
+    rpu::vldSetTsize32B(AK32, 1);
+    rpu::vldSetTstep32B_0((short)1, (int)16);
+    rpu::vldSetTstep32B_1((short)0, (int)0);
+    rpu::vldRepeat_async(a_raw, av_h + (int)row_safe * (K / 2), (short)0);
+    rpu::vldExecute_async(sa, a_scale + (int)row_safe * 16, (short)0);
+    rpu::fenceVld(0);
+    if (m > 0) rpu::fenceVst(0);
+
+    rpu::vmatRepeat_async(r, a8, b8, rpu::__OutMode::outoff, &ca);
+    rpu::vmatRepeat_async(r, a8 + HALF_AK, b8 + HALF_AK, &oa, rpu::__ClrMode::clroff);
+    rpu::fenceVmat(0);
+
+    rpu::valuExecute(r, r, sw, rpu::__ValuOpc::mul);
+    rpu::valuExecute(r, r, sa, rpu::__ValuOpc::mul);
+    rpu::valuExecute(r, r, biasv, rpu::__ValuOpc::add);
+    vf_gelu_erf(r, sc, 1);
+
+    const short live = row < rows ? (short)1 : (short)0;
+    half *cr = rv + (int)row * N_LOCAL + (int)n_tile * 16;
+    for (short e = 0; e < live; ++e)
+      rpu::vstExecute_async(r, cr, (short)0);
+  }
+  rpu::fenceVst(0);
+  rpu::vcfg_set_vmat(rpu::vcfg_vmat_target::scale_allch_h, fp8::kVmatScaleOneHi);
+}

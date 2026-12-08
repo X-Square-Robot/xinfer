@@ -1,0 +1,7 @@
+// Copyright 2026 X-Square Robot. SPDX-License-Identifier: Apache-2.0
+#define VFP8_ENTRY merger_fc2_fp8_w8a8
+#define VFP8_N 2048
+#define VFP8_K 512
+#define VFP8_TN 128
+#define VFP8_TM 112
+#include "vision_fp8_w8a8.h"

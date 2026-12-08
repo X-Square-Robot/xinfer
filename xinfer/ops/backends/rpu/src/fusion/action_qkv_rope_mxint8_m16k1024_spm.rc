@@ -1,0 +1,23 @@
+// Copyright 2026 X-Square Robot. SPDX-License-Identifier: Apache-2.0
+// Action DMA orchestration E1b: qkv_rope with the four q,k,v,g W planes and
+// their E8M0 scales in this core's LocalSPM shards (the production layouts
+// with the core dimension stripped; 4 x 256 KiB + 4 x 8 KiB per core, 1 MiB
+// of tiles + 32 KiB of scales total), bound through raw half* byte registers
+// instead of DDR_large plan types. Same grid, tiles, thread windows and
+// arithmetic as the DDR variant; the base file documents the shard layouts
+// and the bit-exactness argument.
+#define RF_ACTION_WEIGHT_SPM 1
+#define RF_MX_FUSION_ENTRY action_qkv_rope_mxint8_m16k1024_spm
+// E1h correctness candidate (orch-e1h): the per-group scale loads are the
+// gate_up board-proven 2-repeat vld_r burst form (see the base file's scale
+// block) - an f16v16-typed FragVData destination over the ab_g1B shard,
+// which hxcc lowers under vld_m mode 1. The E1d/E1f vld_e form made hxcc
+// emit vld_m mode 0 for (u8v16, SPM), hoisted above the W-tile streams: the
+// tiles misdelivered (E1d's uniform 0x7FFF NaN) and the vld_e's never
+// delivered (E1f's zero effect); E1g's pass was then a bench-order artifact
+// (the spm arm free-rode the ddr arm's leftover slots 64..65, convicted by
+// the reordered bench - now the permanent harness). MX_ABLATE stays at the
+// base default 0: the ablate bits remain probe infrastructure, but the gate
+// is the full kernel bit-exact under the reordered bench (reference -> spm
+// -> ddr), which cannot free-ride.
+#include "action_qkv_rope_mxint8_m16k1024.rc"

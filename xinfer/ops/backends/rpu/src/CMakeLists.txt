@@ -39,7 +39,7 @@ set(XINFER_RPU_LOWERING_SOURCES
   common/rpu/tp_activation.cc common/rpu/tp_attention.cc common/rpu/tp_comm.cc
   common/rpu/tp_conv.cc common/rpu/tp_denoise_output.cc common/rpu/tp_elementwise.cc
   common/rpu/tp_gated_delta_rule.cc common/rpu/tp_gemm.cc common/rpu/tp_layout.cc
-  common/rpu/tp_normalization.cc)
+  common/rpu/tp_normalization.cc common/rpu/tp_quant.cc)
 add_library(xinfer_rpu_lowering OBJECT ${XINFER_RPU_LOWERING_SOURCES})
 target_include_directories(xinfer_rpu_lowering PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(xinfer_rpu_lowering PUBLIC cxx_std_17)

@@ -58,10 +58,14 @@ inline TpHost tp_host(tvm::ffi::TensorView tensor) {
     throw std::invalid_argument("TP host shape must not be null");
   const auto dtype = tensor.dtype();
   const bool half = dtype.code == kDLFloat && dtype.bits == 16;
-  if (dtype.lanes != 1 || (!half && !(dtype.code == kDLInt && dtype.bits == 32)))
-    throw std::invalid_argument("TP host dtype must be float16 or int32");
-  TpHost host{nullptr, {}, half ? "float16" : "int32"};
-  std::uint64_t bytes = half ? 2 : 4;
+  const bool i32 = dtype.code == kDLInt && dtype.bits == 32;
+  const bool u8 = dtype.code == kDLUInt && dtype.bits == 8;
+  const bool i8 = dtype.code == kDLInt && dtype.bits == 8;
+  if (dtype.lanes != 1 || (!half && !i32 && !u8 && !i8))
+    throw std::invalid_argument("TP host dtype must be float16, int32, uint8 or int8");
+  const std::uint64_t align = half ? 2 : i32 ? 4 : 1;
+  TpHost host{nullptr, {}, half ? "float16" : i32 ? "int32" : u8 ? "uint8" : "int8"};
+  std::uint64_t bytes = align;
   for (int i = 0; i < tensor.ndim(); ++i) {
     const auto d = tensor.shape()[i];
     if (d <= 0 || std::uint64_t(d) > (1ULL << 40) / bytes)
@@ -76,7 +80,7 @@ inline TpHost tp_host(tvm::ffi::TensorView tensor) {
   const auto offset = tensor.byte_offset();
   if (!base || offset > std::numeric_limits<std::uintptr_t>::max() - base ||
       bytes > std::numeric_limits<std::uintptr_t>::max() - base - offset ||
-      (base + offset) % (half ? 2 : 4))
+      (base + offset) % align)
     throw std::invalid_argument("TP host storage is null, unaligned or overflows");
   host.data = reinterpret_cast<void*>(base + offset); return host;
 }

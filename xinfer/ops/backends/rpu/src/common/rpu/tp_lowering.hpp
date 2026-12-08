@@ -16,4 +16,5 @@ bool lower_gated_delta_rule(const Request&, Lowered&);
 bool lower_gemm(const Request&, Lowered&);
 bool lower_layout(const Request&, Lowered&);
 bool lower_normalization(const Request&, Lowered&);
+bool lower_quant(const Request&, Lowered&);
 }  // namespace xinfer::rpu::tp::detail

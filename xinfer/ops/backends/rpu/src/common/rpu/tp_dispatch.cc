@@ -13,6 +13,7 @@ bool lower_operator(const Request& r, Lowered& out) {
          detail::lower_gated_delta_rule(r, out) ||
          detail::lower_gemm(r, out) ||
          detail::lower_layout(r, out) ||
-         detail::lower_normalization(r, out);
+         detail::lower_normalization(r, out) ||
+         detail::lower_quant(r, out);
 }
 }  // namespace xinfer::rpu::tp

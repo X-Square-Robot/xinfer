@@ -86,6 +86,62 @@ bool lower_tensor_validation(const Request& r, Lowered& out) {
     for (const auto id : p.zero_counters) out.zero_counters.push_back(128 + 2 * id);
     return done(r, out, convert(p, entry(p.name)));
   }
+  if (op == "action_down_allreduce_rmsnorm_mxint8_m16n1024k256" ||
+      op == "action_down_allreduce_rmsnorm_mxint8_m16n1024k256_spm") {
+    const bool spm_w = op == "action_down_allreduce_rmsnorm_mxint8_m16n1024k256_spm";
+    const auto& src = matrix(r, "src", 16, 256, "sharded");
+    const auto& partial = matrix(r, "partial", 16, 1024, "partial");
+    const auto& residual = matrix(r, "residual", 16, 1024, "replicated");
+    const auto& stream = matrix(r, "stream", 16, 1024, "replicated");
+    const auto& norm = matrix(r, "norm", 16, 1024, "replicated");
+    const auto rtc = integer(r, "rtc_rows", 0);
+    const auto& gate = tensor(r, "gate_row", "ddr");
+    const auto& next = tensor(r, "next_row", "ddr");
+    const std::vector<std::int64_t> modulation_shape = rtc
+        ? std::vector<std::int64_t>{2, 3, 1024} : std::vector<std::int64_t>{3, 1024};
+    shape(gate, modulation_shape, "gate_row");
+    shape(next, modulation_shape, "next_row");
+    std::uint64_t next2 = 0;
+    std::uint32_t w_out = 0;
+    if (r.tensors.count("next2_row")) {
+      const auto& row = tensor(r, "next2_row", "ddr");
+      shape(row, modulation_shape, "next2_row");
+      next2 = row.address;
+      w_out = address(matrix(r, "w_out", 16, 1024, "replicated"));
+    }
+    const auto counter = integer(r, "counter", 50);
+    check_tensor(counter == 50 || (counter >= 3 && counter <= 49),
+                 "counter must be a counter pool id in 3..49 or omitted");
+    denoise::Plan p;
+    if (spm_w) {
+      const auto& w = tensor(r, "weight", "spm", "spm_mxint8_row", "uint8");
+      const auto& ws = tensor(r, "weight_scale", "spm", "spm_mxint8_row_scale", "uint8");
+      shape(w, {1024, 256}, "weight");
+      shape(ws, {1024, 8}, "weight_scale");
+      distribution(w, "local", "weight");
+      distribution(ws, "local", "weight_scale");
+      p = mxint8::down_allreduce_rmsnorm_spm({
+          address(src), address(partial), address(residual), address(stream), address(norm),
+          address(w), address(ws), gate.address, next.address, scalar(r, "epsilon", 1e-6),
+          static_cast<unsigned>(counter), next2, w_out, scalar(r, "normalization_scale", 1.0), rtc});
+    } else {
+      const auto& w = tensor(r, "weight", "ddr", "tp8_mxint8_row", "uint8");
+      const auto& ws = tensor(r, "weight_scale", "ddr", "tp8_mxint8_row_scale", "uint8");
+      shape(w, {8, 1024, 256}, "weight");
+      shape(ws, {8, 1024, 8}, "weight_scale");
+      distribution(w, "shared", "weight");
+      distribution(ws, "shared", "weight_scale");
+      check_tensor(w.immutable && ws.immutable,
+                   "Action MXINT8 DDR weights/scales must be prepared immutable storage");
+      p = mxint8::down_allreduce_rmsnorm({
+          address(src), address(partial), address(residual), address(stream), address(norm),
+          w.address, ws.address, gate.address, next.address, scalar(r, "epsilon", 1e-6),
+          static_cast<unsigned>(counter), next2, w_out, scalar(r, "normalization_scale", 1.0), rtc});
+    }
+    out.collective = true;
+    for (const auto id : p.zero_counters) out.zero_counters.push_back(128 + 2 * id);
+    return done(r, out, convert(p, entry(p.name)));
+  }
   return false;
 }
 }  // namespace

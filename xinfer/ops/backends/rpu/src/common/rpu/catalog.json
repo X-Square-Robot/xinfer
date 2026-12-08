@@ -2251,6 +2251,281 @@
       ],
       "admission": "candidate",
       "module": "fusion"
+    },
+    {
+      "name": "action_gate_up_silu_mxint8_m16n256k1024",
+      "source": "fusion/action_gate_up_silu_mxint8_m16n256k1024.rc",
+      "dependencies": [
+        "quant/mxint8_common.h"
+      ],
+      "admission": "candidate",
+      "description": "Fused MXINT8 W8A16 action M16 gate+up+SiLU"
+    },
+    {
+      "name": "action_gate_up_silu_mxint8_m16n256k1024_spm",
+      "source": "fusion/action_gate_up_silu_mxint8_m16n256k1024_spm.rc",
+      "dependencies": [
+        "fusion/action_gate_up_silu_mxint8_m16n256k1024.rc",
+        "quant/mxint8_common.h"
+      ],
+      "admission": "candidate",
+      "description": "Fused MXINT8 W8A16 action M16 gate+up+SiLU with SPM weights"
+    },
+    {
+      "name": "action_down_allreduce_rmsnorm_mxint8_m16n1024k256",
+      "source": "fusion/action_down_allreduce_rmsnorm_mxint8_m16n1024k256.rc",
+      "dependencies": [
+        "quant/mxint8_common.h"
+      ],
+      "admission": "candidate",
+      "description": "Fused MXINT8 W8A16 action M16 down+allreduce+RMSNorm"
+    },
+    {
+      "name": "action_down_allreduce_rmsnorm_mxint8_m16n1024k256_spm",
+      "source": "fusion/action_down_allreduce_rmsnorm_mxint8_m16n1024k256_spm.rc",
+      "dependencies": [
+        "fusion/action_down_allreduce_rmsnorm_mxint8_m16n1024k256.rc",
+        "quant/mxint8_common.h"
+      ],
+      "admission": "candidate",
+      "description": "Fused MXINT8 W8A16 action M16 down+allreduce+RMSNorm with SPM weights"
+    },
+    {
+      "name": "action_qkv_rope_mxint8_m16k1024",
+      "source": "fusion/action_qkv_rope_mxint8_m16k1024.rc",
+      "dependencies": [
+        "quant/mxint8_common.h"
+      ],
+      "admission": "candidate",
+      "description": "Fused MXINT8 W8A16 action M16 QKV+QKNorm+RoPE"
+    },
+    {
+      "name": "action_qkv_rope_mxint8_m16k1024_spm",
+      "source": "fusion/action_qkv_rope_mxint8_m16k1024_spm.rc",
+      "dependencies": [
+        "fusion/action_qkv_rope_mxint8_m16k1024.rc",
+        "quant/mxint8_common.h"
+      ],
+      "admission": "candidate",
+      "description": "Fused MXINT8 W8A16 action M16 QKV+QKNorm+RoPE with SPM weights"
+    },
+    {
+      "name": "fp8_quant_rows_f16",
+      "source": "quant/fp8_quant_rows_f16.rc",
+      "dependencies": [
+        "quant/fp8_common.h"
+      ],
+      "admission": "candidate",
+      "description": "Per-token FP8 E4M3FN activation quantizer"
+    },
+    {
+      "name": "fp8_quant_col_weight_k1024_f16",
+      "source": "quant/fp8_quant_col_weight_k1024_f16.rc",
+      "dependencies": [
+        "quant/fp8_common.h",
+        "quant/fp8_quant_col_weight_kernel.h"
+      ],
+      "admission": "candidate",
+      "description": "Per-channel FP8 column weight quantizer (K=1024)"
+    },
+    {
+      "name": "fp8_quant_col_weight_k2048_f16",
+      "source": "quant/fp8_quant_col_weight_k2048_f16.rc",
+      "dependencies": [
+        "quant/fp8_common.h",
+        "quant/fp8_quant_col_weight_kernel.h"
+      ],
+      "admission": "candidate",
+      "description": "Per-channel FP8 column weight quantizer (K=2048)"
+    },
+    {
+      "name": "fp8_quant_col_weight_k4096_f16",
+      "source": "quant/fp8_quant_col_weight_k4096_f16.rc",
+      "dependencies": [
+        "quant/fp8_common.h",
+        "quant/fp8_quant_col_weight_kernel.h"
+      ],
+      "admission": "candidate",
+      "description": "Per-channel FP8 column weight quantizer (K=4096)"
+    },
+    {
+      "name": "fp8_quant_row_weight_k1024_f16",
+      "source": "quant/fp8_quant_row_weight_k1024_f16.rc",
+      "dependencies": [
+        "quant/fp8_common.h",
+        "quant/fp8_quant_row_weight_kernel.h"
+      ],
+      "admission": "candidate",
+      "description": "Per-channel FP8 row weight quantizer (K=1024)"
+    },
+    {
+      "name": "fp8_quant_row_weight_k2048_f16",
+      "source": "quant/fp8_quant_row_weight_k2048_f16.rc",
+      "dependencies": [
+        "quant/fp8_common.h",
+        "quant/fp8_quant_row_weight_kernel.h"
+      ],
+      "admission": "candidate",
+      "description": "Per-channel FP8 row weight quantizer (K=2048)"
+    },
+    {
+      "name": "fp8_quant_row_weight_k4096_f16",
+      "source": "quant/fp8_quant_row_weight_k4096_f16.rc",
+      "dependencies": [
+        "quant/fp8_common.h",
+        "quant/fp8_quant_row_weight_kernel.h"
+      ],
+      "admission": "candidate",
+      "description": "Per-channel FP8 row weight quantizer (K=4096)"
+    },
+    {
+      "name": "fp8_quant_row_weight_k6144_f16",
+      "source": "quant/fp8_quant_row_weight_k6144_f16.rc",
+      "dependencies": [
+        "quant/fp8_common.h",
+        "quant/fp8_quant_row_weight_kernel.h"
+      ],
+      "admission": "candidate",
+      "description": "Per-channel FP8 row weight quantizer (K=6144)"
+    },
+    {
+      "name": "lang_qkv_fp8_w8a8",
+      "source": "gemm/lang_qkv_fp8_w8a8.rc",
+      "dependencies": [
+        "quant/fp8_common.h",
+        "gemm/lang_col_fp8_w8a8.h"
+      ],
+      "admission": "candidate",
+      "description": "Language full-attention QKV+gate FP8 W8A8 projection"
+    },
+    {
+      "name": "lang_qkv_zba_fp8_w8a8",
+      "source": "gemm/lang_qkv_zba_fp8_w8a8.rc",
+      "dependencies": [
+        "quant/fp8_common.h",
+        "gemm/lang_col_fp8_w8a8.h"
+      ],
+      "admission": "candidate",
+      "description": "Language linear-attention QKVZBA FP8 W8A8 projection"
+    },
+    {
+      "name": "lang_gateup_fp8_w8a8",
+      "source": "gemm/lang_gateup_fp8_w8a8.rc",
+      "dependencies": [
+        "quant/fp8_common.h",
+        "gemm/lang_col_fp8_w8a8.h"
+      ],
+      "admission": "candidate",
+      "description": "Language MLP gate+up FP8 W8A8 projection"
+    },
+    {
+      "name": "lang_o_fp8_w8a8",
+      "source": "gemm/lang_o_fp8_w8a8.rc",
+      "dependencies": [
+        "quant/fp8_common.h",
+        "gemm/lang_row_fp8_w8a8.h"
+      ],
+      "admission": "candidate",
+      "description": "Language attention/GDN output FP8 W8A8 projection"
+    },
+    {
+      "name": "lang_down_fp8_w8a8",
+      "source": "gemm/lang_down_fp8_w8a8.rc",
+      "dependencies": [
+        "quant/fp8_common.h",
+        "gemm/lang_row_fp8_w8a8.h"
+      ],
+      "admission": "candidate",
+      "description": "Language MLP down FP8 W8A8 projection"
+    },
+    {
+      "name": "vision_qkv_rope_fp8_w8a8",
+      "source": "fusion/vision_qkv_rope_fp8_w8a8.rc",
+      "dependencies": [
+        "quant/fp8_common.h",
+        "fusion/mlp_fusion_epilogue.h",
+        "gemm/vision_fp8_w8a8.h"
+      ],
+      "admission": "candidate",
+      "description": "Vision QKV+RoPE FP8 W8A8 fused projection"
+    },
+    {
+      "name": "vision_up_gelu_fp8_w8a8",
+      "source": "fusion/vision_up_gelu_fp8_w8a8.rc",
+      "dependencies": [
+        "quant/fp8_common.h",
+        "fusion/mlp_fusion_epilogue.h",
+        "gemm/vision_fp8_w8a8.h"
+      ],
+      "admission": "candidate",
+      "description": "Vision MLP up+GELU FP8 W8A8 fused projection"
+    },
+    {
+      "name": "vision_o_fp8_w8a8",
+      "source": "gemm/vision_o_fp8_w8a8.rc",
+      "dependencies": [
+        "quant/fp8_common.h",
+        "gemm/vision_fp8_w8a8.h"
+      ],
+      "admission": "candidate",
+      "description": "Vision attention output FP8 W8A8 projection"
+    },
+    {
+      "name": "vision_down_fp8_w8a8",
+      "source": "gemm/vision_down_fp8_w8a8.rc",
+      "dependencies": [
+        "quant/fp8_common.h",
+        "gemm/vision_fp8_w8a8.h"
+      ],
+      "admission": "candidate",
+      "description": "Vision MLP down FP8 W8A8 projection"
+    },
+    {
+      "name": "merger_fc1_gelu_fp8_w8a8",
+      "source": "fusion/merger_fc1_gelu_fp8_w8a8.rc",
+      "dependencies": [
+        "quant/fp8_common.h",
+        "fusion/mlp_fusion_epilogue.h"
+      ],
+      "admission": "candidate",
+      "description": "Vision merger FC1+GELU FP8 W8A8 fused projection"
+    },
+    {
+      "name": "merger_fc2_fp8_w8a8",
+      "source": "gemm/merger_fc2_fp8_w8a8.rc",
+      "dependencies": [
+        "quant/fp8_common.h",
+        "gemm/vision_fp8_w8a8.h"
+      ],
+      "admission": "candidate",
+      "description": "Vision merger FC2 FP8 W8A8 projection"
+    },
+    {
+      "name": "vision_all_reduce_layernorm_fp8",
+      "source": "fusion/vision_all_reduce_layernorm_fp8.rc",
+      "dependencies": [
+        "quant/fp8_common.h"
+      ],
+      "admission": "candidate",
+      "description": "Fused Vision TP8 all-reduce + LayerNorm + FP8 quant + all-gather"
+    },
+    {
+      "name": "lang_all_reduce_rmsnorm_fp8",
+      "source": "fusion/lang_all_reduce_rmsnorm_fp8.rc",
+      "dependencies": [
+        "quant/fp8_common.h"
+      ],
+      "admission": "candidate",
+      "description": "Fused Language TP8 all-reduce + RMSNorm + FP8 quant + all-gather"
+    },
+    {
+      "name": "lang_silu_mul_fp8_k768",
+      "source": "fusion/lang_silu_mul_fp8_k768.rc",
+      "dependencies": [
+        "quant/fp8_common.h"
+      ],
+      "admission": "candidate",
+      "description": "Fused Language SiLU-mul + per-row FP8 quantizer (K=768)"
     }
   ]
 }

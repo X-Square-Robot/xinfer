@@ -1,0 +1,40 @@
+// Copyright 2026 X-Square Robot. SPDX-License-Identifier: Apache-2.0
+#include "mlp_fusion_epilogue.h"
+
+__attribute__((always_inline)) inline void vf_rope_4vec_fp8(
+    __local__ f16v16 *r, __local__ f16v16 *sc,
+    half *cos_table, half *sin_table, short m_idx, unsigned short rows) {
+  const unsigned short token = (unsigned short)(m_idx * 16) + threadId;
+  const unsigned short row = token < rows ? token : (unsigned short)(rows - 1);
+  const int off = (int)row * 32;
+  auto *c = sc, *s = sc + 1, *t0 = sc + 2, *t1 = sc + 3;
+  rpu::vldExecute_async(c, cos_table, off);
+  rpu::vldExecute_async(s, sin_table, off);
+  rpu::fenceVld(0);
+  rpu::valuExecute(t0, r,     c, rpu::__ValuOpc::mul);
+  rpu::valuExecute(t1, r + 2, s, rpu::__ValuOpc::mul);
+  rpu::valuExecute(c,  r + 2, c, rpu::__ValuOpc::mul);
+  rpu::valuExecute(s,  r,     s, rpu::__ValuOpc::mul);
+  rpu::valuExecute(r,     t0, t1, rpu::__ValuOpc::sub);
+  rpu::valuExecute(r + 2, c,  s,  rpu::__ValuOpc::add);
+  rpu::vldExecute_async(c, cos_table + 16, off);
+  rpu::vldExecute_async(s, sin_table + 16, off);
+  rpu::fenceVld(0);
+  rpu::valuExecute(t0, r + 1, c, rpu::__ValuOpc::mul);
+  rpu::valuExecute(t1, r + 3, s, rpu::__ValuOpc::mul);
+  rpu::valuExecute(c,  r + 3, c, rpu::__ValuOpc::mul);
+  rpu::valuExecute(s,  r + 1, s, rpu::__ValuOpc::mul);
+  rpu::valuExecute(r + 1, t0, t1, rpu::__ValuOpc::sub);
+  rpu::valuExecute(r + 3, c,  s,  rpu::__ValuOpc::add);
+}
+
+#define VFP8_ENTRY vision_qkv_rope_fp8_w8a8
+#define VFP8_COL_PIPELINED 1
+#define VFP8_SPLIT_QKV 1
+#define VFP8_N 384
+#define VFP8_K 1024
+#define VFP8_EXTRA_PARAMS , half *cos_table, half *sin_table
+#define VFP8_EXTRA_ARGS , cos_table, sin_table
+#define VFP8_EPILOGUE(r, sc, n_base, m_idx, rows) \
+  if ((n_base) < 16) vf_rope_4vec_fp8((r), (sc), cos_table, sin_table, (m_idx), (rows));
+#include "../gemm/vision_fp8_w8a8.h"

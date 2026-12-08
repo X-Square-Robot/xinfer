@@ -213,8 +213,9 @@ void tp_require_descriptor_headroom() {
           "insufficient file descriptor headroom for SDK allocation; admit a larger process RLIMIT_NOFILE budget");
 }
 std::size_t tp_itemsize(const std::string& dtype) {
-  require(dtype == "float16" || dtype == "int32", "TP dtype must be float16 or int32");
-  return dtype == "float16" ? 2 : 4;
+  require(dtype == "float16" || dtype == "int32" || dtype == "uint8" || dtype == "int8",
+          "TP dtype must be float16, int32, uint8 or int8");
+  return dtype == "float16" ? 2 : dtype == "int32" ? 4 : 1;
 }
 void tp_write(void* target, const void* source, std::size_t bytes) {
   if (bytes % 8 == 0) { write_spm(target, source, bytes); return; }
@@ -233,6 +234,8 @@ std::uint64_t tp_state_capacity(const TpTensor& t) {
 }
 void tp_stats(TpTensor& t, const void* data, std::size_t count) {
   auto& d = t.desc; d.values_known = true; d.finite = true;
+  if (d.dtype == "uint8") { d.minimum = 0.0; d.maximum = 255.0; return; }
+  if (d.dtype == "int8") { d.minimum = -128.0; d.maximum = 127.0; return; }
   d.minimum = std::numeric_limits<double>::infinity(); d.maximum = -d.minimum;
   if (d.dtype == "float16") {
     const auto* values = static_cast<const std::uint16_t*>(data);
@@ -347,7 +350,12 @@ std::shared_ptr<TpTensor> tp_allocate(const std::shared_ptr<TpContext>& context,
   require(storage == "spm" || storage == "ddr", "TP storage must be spm or ddr");
   require(state_kind == "none" || state_kind == "cache" || state_kind == "history" || state_kind == "state",
           "unsupported TP state kind");
-  const std::set<std::string> layouts{"row_major", "nk16", "tp8_nk16", "vision_k_cache", "vision_v_cache", "causal_k_cache", "causal_v_cache"};
+  const std::set<std::string> layouts{
+      "row_major", "nk16", "tp8_nk16",
+      "vision_k_cache", "vision_v_cache", "causal_k_cache", "causal_v_cache",
+      "tp8_fp8_col", "tp8_fp8_col_scale", "tp8_fp8_row", "tp8_fp8_row_scale",
+      "tp8_mxint8_col", "tp8_mxint8_col_scale", "tp8_mxint8_row", "tp8_mxint8_row_scale",
+      "spm_mxint8_col", "spm_mxint8_col_scale", "spm_mxint8_row", "spm_mxint8_row_scale"};
   require(layouts.count(layout_name), "unknown TP physical layout");
   if (tp::is_cache_layout(layout_name)) {
     require(storage == "ddr" && dtype == "float16" && state_kind == "cache",
@@ -359,11 +367,12 @@ std::shared_ptr<TpTensor> tp_allocate(const std::shared_ptr<TpContext>& context,
   if (storage == "spm") {
     const std::set<std::string> roles{"local", "replicated", "sharded", "partial", "single", "owner0", "sequence_shard"};
     require(roles.count(distribution_name), "invalid SPM distribution");
-    require(layout_name == "row_major", "SPM requires contiguous row_major layout");
+    require(layout_name == "row_major" || layout_name.rfind("spm_mxint8_", 0) == 0,
+            "SPM requires row_major or spm_mxint8_* layout");
     if (distribution_name == "sharded" || distribution_name == "sequence_shard")
       require(axis >= 0 && axis < static_cast<std::int64_t>(dims.size()), "sharded tensor requires valid shard_axis");
     else require(axis == -1, "unsharded tensor must not specify shard_axis");
-    require(d.bytes <= abi::working_bytes, "SPM tensor exceeds7 MiB");
+    require(d.bytes <= abi::working_bytes, "SPM tensor exceeds per-core working budget");
     result->allocated = (d.bytes + 255) & ~std::size_t(255);
     // Set allocation ownership only after allocate succeeds.
     const auto allocation = result->allocated; result->allocated = 0;
@@ -593,11 +602,11 @@ Handle tp_empty(Handle ctx, const std::vector<std::int64_t>& dims, const std::st
   auto t = tp_allocate(context, dims, dtype, storage, layout_name, distribution_name, axis, state_kind);
   const auto id = insert(t); t->desc.identity = id; t->aliases->push_back(t); return id;
 }
-Handle tp_view(Handle id, const std::vector<std::int64_t>& dims,
-    std::int64_t offset, const std::string& distribution, std::int64_t axis) {
+Handle tp_view_typed(Handle id, const std::vector<std::int64_t>& dims,
+    std::int64_t offset, const std::string& dtype, const std::string& distribution, std::int64_t axis) {
   auto parent = get<TpTensor>(id, Kind::TpTensor, "TP tensor");
   std::lock_guard<std::recursive_mutex> lock(device_state().mutex); tp_idle();
-  auto descriptor = tp::contiguous_view(parent->desc, dims, offset, distribution, axis);
+  auto descriptor = tp::contiguous_view(parent->desc, dims, offset, distribution, axis, dtype);
   auto view = std::make_shared<TpTensor>(parent->context);
   view->owner = parent;
   view->desc = std::move(descriptor);
@@ -606,11 +615,17 @@ Handle tp_view(Handle id, const std::vector<std::int64_t>& dims,
   view->aliases->push_back(view);
   return insert(std::move(view));
 }
+Handle tp_view(Handle id, const std::vector<std::int64_t>& dims,
+    std::int64_t offset, const std::string& distribution, std::int64_t axis) {
+  return tp_view_typed(id, dims, offset, "", distribution, axis);
+}
 void tp_upload(Handle id, const void* data, const std::vector<std::int64_t>& dims, const std::string& dtype) {
   auto t = get<TpTensor>(id, Kind::TpTensor, "TP tensor");
   std::lock_guard<std::recursive_mutex> lock(device_state().mutex); tp_idle();
   require(data && dtype == t->desc.dtype && !t->desc.immutable, "invalid upload dtype/data or immutable tensor");
-  require(t->desc.layout == "row_major" || tp::is_cache_layout(t->desc.layout), "unsupported upload layout");
+  require(t->desc.layout == "row_major" || tp::is_cache_layout(t->desc.layout) ||
+              t->desc.layout.rfind("spm_mxint8_", 0) == 0,
+          "unsupported upload layout");
   const auto bytes = t->desc.bytes, count = tp::elements(t->desc);
   if (t->desc.storage == "ddr") {
     require(dims == t->desc.shape, "DDR upload shape mismatch");
@@ -657,7 +672,10 @@ void tp_download(void* data, Handle id, const std::vector<std::int64_t>& dims, c
   auto t = get<TpTensor>(id, Kind::TpTensor, "TP tensor");
   std::lock_guard<std::recursive_mutex> lock(device_state().mutex); tp_idle();
   require(data && dtype == t->desc.dtype, "invalid download data or dtype");
-  require(t->desc.layout == "row_major" || tp::is_cache_layout(t->desc.layout), "packed weights have no row-major download");
+  require(t->desc.layout == "row_major" || tp::is_cache_layout(t->desc.layout) ||
+              t->desc.layout.rfind("tp8_fp8_", 0) == 0 ||
+              t->desc.layout.rfind("spm_mxint8_", 0) == 0,
+          "packed weights have no row-major download");
   const auto bytes = t->desc.bytes;
   if (t->desc.storage == "ddr") {
     require(dims == t->desc.shape, "DDR download shape mismatch");
@@ -680,10 +698,28 @@ void tp_download(void* data, Handle id, const std::vector<std::int64_t>& dims, c
       tp_read(static_cast<unsigned char*>(data) + c * bytes, t->spm_pointer(c), bytes);
   }
 }
-Handle tp_weight(Handle ctx, const void* data, const std::vector<std::int64_t>& dims, const std::string& packing) {
+Handle tp_weight(Handle ctx, const void* data, const std::vector<std::int64_t>& dims,
+    const std::string& packing, const std::string& dtype) {
   auto context = get<TpContext>(ctx, Kind::TpContext, "TP context");
   std::lock_guard<std::recursive_mutex> lock(device_state().mutex); tp_idle();
-  require(data && (packing == "tp8_nk16" || packing == "nk16" || packing == "row_major"), "unsupported prepared weight layout");
+  const bool raw_quant = packing == "tp8_fp8_col" || packing == "tp8_fp8_col_scale" ||
+                         packing == "tp8_fp8_row" || packing == "tp8_fp8_row_scale" ||
+                         packing == "tp8_mxint8_col" || packing == "tp8_mxint8_col_scale" ||
+                         packing == "tp8_mxint8_row" || packing == "tp8_mxint8_row_scale";
+  require(data && (packing == "tp8_nk16" || packing == "nk16" || packing == "row_major" || raw_quant),
+          "unsupported prepared weight layout");
+  if (raw_quant) {
+    const bool f16_scale = packing == "tp8_fp8_col_scale" || packing == "tp8_fp8_row_scale";
+    require(dtype == (f16_scale ? "float16" : "uint8"), "prepared quantized weight dtype mismatch");
+    auto t = tp_allocate(context, dims, dtype, "ddr", packing, "shared", -1, "none");
+    check(t->ddr_memory->begin_cpu_access(0, t->desc.bytes), "quant weight begin write");
+    std::memcpy(t->ddr_pointer(), data, t->desc.bytes);
+    check(t->ddr_memory->end_cpu_access(0, t->desc.bytes), "quant weight end write");
+    t->desc.immutable = true;
+    tp_stats(*t, data, tp::elements(t->desc));
+    const auto id = insert(t); t->desc.identity = id; t->aliases->push_back(t); return id;
+  }
+  require(dtype == "float16", "prepared weight requires float16");
   if (packing == "row_major") {
     auto t = tp_allocate(context, dims, "float16", "ddr", packing, "shared", -1, "none");
     check(t->ddr_memory->begin_cpu_access(0, t->desc.bytes), "table begin write");
@@ -993,10 +1029,14 @@ Handle tp_batch(Handle ctx, const std::vector<Handle>& ids) {
     auto plan = node->lowered.plan; auto counters = node->lowered.zero_counters;
     int global_slot = -1;
     if (plan.entry == abi::Entry::AllReduceResidual) global_slot = 12;
-    else if (plan.entry == abi::Entry::AllReduceResidualLayerNormFusion) global_slot = 9;
+    else if (plan.entry == abi::Entry::AllReduceResidualLayerNormFusion ||
+             plan.entry == abi::Entry::VisionAllReduceLayerNormFp8 ||
+             plan.entry == abi::Entry::LangAllReduceRmsnormFp8) global_slot = 9;
     else if (plan.entry == abi::Entry::DownAllReduceRmsnormFusion ||
              plan.entry == abi::Entry::DownAllReduceRmsnormFusionM16 ||
-             plan.entry == abi::Entry::DownAllReduceRmsnormHwM16) global_slot = 24;
+             plan.entry == abi::Entry::DownAllReduceRmsnormHwM16 ||
+             plan.entry == abi::Entry::ActionDownAllReduceRmsnormMxint8M16 ||
+             plan.entry == abi::Entry::ActionDownAllReduceRmsnormMxint8M16Spm) global_slot = 24;
     if (global_slot >= 0) {
       require(reduce_epoch < 48, "TP batch exceeds48 all-reduce epochs");
       // Static counter pool discipline: assign counters 50..3 to launch
@@ -1067,10 +1107,14 @@ Handle tp_batch_with_window(Handle ctx, const std::vector<Handle>& ids,
   tp_require_batch_size(ids);
   auto counter_slot = [](abi::Entry entry) {
     if (entry == abi::Entry::AllReduceResidual) return 12;
-    if (entry == abi::Entry::AllReduceResidualLayerNormFusion) return 9;
+    if (entry == abi::Entry::AllReduceResidualLayerNormFusion ||
+        entry == abi::Entry::VisionAllReduceLayerNormFp8 ||
+        entry == abi::Entry::LangAllReduceRmsnormFp8) return 9;
     if (entry == abi::Entry::DownAllReduceRmsnormFusion ||
         entry == abi::Entry::DownAllReduceRmsnormFusionM16 ||
-        entry == abi::Entry::DownAllReduceRmsnormHwM16) return 24;
+        entry == abi::Entry::DownAllReduceRmsnormHwM16 ||
+        entry == abi::Entry::ActionDownAllReduceRmsnormMxint8M16 ||
+        entry == abi::Entry::ActionDownAllReduceRmsnormMxint8M16Spm) return 24;
     return -1;
   };
   auto eligible = [](abi::Entry entry) {
@@ -1195,8 +1239,12 @@ Handle tp_batch_with_window(Handle ctx, const std::vector<Handle>& ids,
 // Batch-wide ordering must be checked again after a node is rebound.
 unsigned tp_validate_fused(const std::vector<std::shared_ptr<TpNode>>& nodes) {
   auto fused_counter_slot = [](abi::Entry entry) {
-    if (entry == abi::Entry::DownAllReduceRmsnormHwM16) return 24;
-    if (entry == abi::Entry::AllReduceResidualLayerNormFusion) return 9;
+    if (entry == abi::Entry::DownAllReduceRmsnormHwM16 ||
+        entry == abi::Entry::ActionDownAllReduceRmsnormMxint8M16 ||
+        entry == abi::Entry::ActionDownAllReduceRmsnormMxint8M16Spm) return 24;
+    if (entry == abi::Entry::AllReduceResidualLayerNormFusion ||
+        entry == abi::Entry::VisionAllReduceLayerNormFp8 ||
+        entry == abi::Entry::LangAllReduceRmsnormFp8) return 9;
     if (entry == abi::Entry::AllReduceResidual) return 12;
     return -1;
   };

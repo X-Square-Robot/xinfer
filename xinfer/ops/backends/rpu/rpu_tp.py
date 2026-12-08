@@ -10,7 +10,14 @@ that supplied sequence. All calls use the existing AOT xinfer_rpu.so TVM FFI.
 
 import operator
 
-from ._native import lib, require_runtime_assets
+from ._native import (
+    action_mxint8_available,
+    action_mxint8_spm_available,
+    lang_fp8_w8a8_available,
+    lib,
+    require_runtime_assets,
+    vision_fp8_w8a8_available,
+)
 from .rpu import _Resource, _writable_dlpack_input
 
 
@@ -60,6 +67,8 @@ FAMILIES = (
     "unit_tril_inverse",
     "slice_last",
     "transpose",
+    "fp8_quantize",
+    "fp8_quantize_weight",
 )
 _SELECTORS = {
     "parallel": {"column": 0, "row": 1},
@@ -84,6 +93,7 @@ _FAMILY_SELECTORS = {
     "rmsnorm": {"mode": False},
     "activation": {"function": True},
     "binary": {"operation": True},
+    "fp8_quantize_weight": {"parallel": True},
 }
 
 
@@ -407,11 +417,21 @@ class RpuTpContext(_Resource):
         handle = lib.rpu_tp_weight(
             self._handle, _writable_dlpack_input(host), layout
         )
+        dtype = str(getattr(host, "dtype", "float16"))
         return RpuTpTensor(
-            handle, self, host.shape, "float16", "ddr", layout, "shared", immutable=True
+            handle, self, host.shape, dtype, "ddr", layout, "shared", immutable=True
         )
 
-    def view(self, parent, shape, *, offset_bytes=0, distribution=None, shard_axis=-1):
+    def view(
+        self,
+        parent,
+        shape,
+        *,
+        offset_bytes=0,
+        dtype=None,
+        distribution=None,
+        shard_axis=-1,
+    ):
         """Retain a contiguous row-major region without allocating device memory.
 
         Aliases share native upload/device-write proof invalidation. Packed
@@ -422,17 +442,26 @@ class RpuTpContext(_Resource):
             raise ValueError("view parent must belong to this TP context")
         shape = _dims(shape)
         distribution = parent.distribution if distribution is None else distribution
+        target_dtype = parent.dtype if dtype is None else str(dtype)
         offset_bytes, shard_axis = operator.index(offset_bytes), operator.index(
             shard_axis
         )
-        handle = lib.rpu_tp_view(
-            parent._handle, shape, offset_bytes, distribution, shard_axis
-        )
+        if target_dtype == parent.dtype:
+            handle = lib.rpu_tp_view(
+                parent._handle, shape, offset_bytes, distribution, shard_axis
+            )
+        else:
+            typed = lib.get_function("rpu_tp_view_typed")
+            if typed is None:
+                raise RuntimeError("backend lacks typed RPU view support (rpu_tp_view_typed)")
+            handle = typed(
+                parent._handle, shape, offset_bytes, target_dtype, distribution, shard_axis
+            )
         view = RpuTpTensor(
             handle,
             self,
             shape,
-            parent.dtype,
+            target_dtype,
             parent.storage,
             "row_major",
             distribution,
@@ -441,6 +470,22 @@ class RpuTpContext(_Resource):
         )
         view._owner = parent
         return view
+
+    @staticmethod
+    def supports_vision_fp8_w8a8():
+        return vision_fp8_w8a8_available()
+
+    @staticmethod
+    def supports_lang_fp8_w8a8():
+        return lang_fp8_w8a8_available()
+
+    @staticmethod
+    def supports_action_mxint8():
+        return action_mxint8_available()
+
+    @staticmethod
+    def supports_action_mxint8_spm():
+        return action_mxint8_spm_available()
 
     def prepare_copy(self, input, out, *, mode="corewise"):
         """Prepare a device DMA with explicit per-core/broadcast/core0 semantics."""

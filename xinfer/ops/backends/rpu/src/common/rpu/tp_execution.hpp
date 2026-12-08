@@ -19,11 +19,15 @@ XINFER_RPU_API void tp_upload(Handle tensor, const void* data,
 XINFER_RPU_API void tp_download(void* data, Handle tensor,
     const std::vector<std::int64_t>& shape, const std::string& dtype);
 XINFER_RPU_API Handle tp_weight(Handle context, const void* data,
-    const std::vector<std::int64_t>& shape, const std::string& layout);
+    const std::vector<std::int64_t>& shape, const std::string& layout,
+    const std::string& dtype = "float16");
 XINFER_RPU_API void tp_reset(Handle tensor);
 XINFER_RPU_API void tp_invalidate(Handle tensor);
 XINFER_RPU_API Handle tp_view(Handle tensor, const std::vector<std::int64_t>& shape,
     std::int64_t offset_bytes, const std::string& distribution, std::int64_t shard_axis);
+XINFER_RPU_API Handle tp_view_typed(Handle tensor, const std::vector<std::int64_t>& shape,
+    std::int64_t offset_bytes, const std::string& dtype,
+    const std::string& distribution, std::int64_t shard_axis);
 XINFER_RPU_API Handle tp_prepare(Handle context, const std::string& op,
     const std::vector<std::string>& names, const std::vector<Handle>& tensors,
     const std::vector<std::string>& integer_names, const std::vector<std::int64_t>& integers,

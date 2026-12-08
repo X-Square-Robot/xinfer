@@ -12,6 +12,8 @@ __all__ = [
     "RpuBuffer", "RpuContext", "RpuExecution", "RpuWeight",
     "RpuTpContext", "RpuTpExecution", "RpuTpOperation", "RpuTpTensor",
     "bind_ops", "create_backend", "load_backend", "resolve",
+    "action_mxint8_available", "action_mxint8_spm_available",
+    "lang_fp8_w8a8_available", "vision_fp8_w8a8_available",
 ]
 
 
@@ -70,4 +72,13 @@ def __getattr__(name):
         from . import rpu_tp
 
         return getattr(rpu_tp, name)
+    if name in (
+        "action_mxint8_available",
+        "action_mxint8_spm_available",
+        "lang_fp8_w8a8_available",
+        "vision_fp8_w8a8_available",
+    ):
+        from . import _native
+
+        return getattr(_native, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

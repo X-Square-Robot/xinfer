@@ -104,7 +104,7 @@ class RpuExecutionContext:
             provenance=dict(self.provenance), stats=dict(self.stats), epoch=self.epoch,
             closed=self.closed, needs_reset=self.needs_reset,
             limits=dict(tp=8, batch_size=1, max_inflight=1, max_ops_per_batch=1024,
-                        max_collectives_per_batch=48, spm_arena_bytes_per_core=7 * 1024 * 1024,
+                        max_collectives_per_batch=48, spm_arena_bytes_per_core=self._spm_budget_bytes(),
                         nonblocking_completion_query=False, mutable_bindings=True),
             spm_accounting="native allocator includes completion markers and immutable mathematical tables",
             sdk_graph_arena_pool=pool,
@@ -119,8 +119,9 @@ class RpuExecutionContext:
             spm_bytes = 0
             if description.get("storage", "spm") == "spm":
                 spm_bytes = math.ceil(math.prod(shape) * dtype.itemsize / 256) * 256
-                if self.stats["spm_live_bytes_per_core"] + spm_bytes > 7 * 1024 * 1024:
-                    raise MemoryError("RPU per-core 7 MiB SPM budget exceeded")
+                budget = self._spm_budget_bytes()
+                if self.stats["spm_live_bytes_per_core"] + spm_bytes > budget:
+                    raise MemoryError(f"RPU per-core SPM budget ({budget} B) exceeded")
             native = self.native.empty(shape, **description)
             buffer = RpuBuffer(self, native, spm_bytes)
             self.stats["allocations"] += 1
@@ -130,37 +131,80 @@ class RpuExecutionContext:
             self._refresh_spm()
             return buffer
 
+    def _spm_budget_bytes(self):
+        arena = self.stats.get("spm_arena_bytes_per_core")
+        if arena:
+            return arena
+        memory_stats = getattr(self.native, "memory_stats", None)
+        if callable(memory_stats):
+            arena = memory_stats().get("spm_arena_bytes_per_core")
+            if arena:
+                self.stats["spm_arena_bytes_per_core"] = arena
+                return arena
+        return 7680 * 1024
+
     def _refresh_spm(self):
         memory_stats = getattr(self.native, "memory_stats", None)
         if callable(memory_stats):
             values = memory_stats()
-            for key in ("spm_live_bytes_per_core", "spm_peak_bytes_per_core",
-                        "sigmoid_lut_bytes_per_core", "rsqrt_lut_bytes_per_core"):
+            for key in ("spm_arena_bytes_per_core", "spm_live_bytes_per_core",
+                        "spm_peak_bytes_per_core", "sigmoid_lut_bytes_per_core",
+                        "rsqrt_lut_bytes_per_core"):
                 if key in values:
                     self.stats[key] = values[key]
+
+    _UINT8_WEIGHT_LAYOUTS = frozenset({
+        "tp8_fp8_col", "tp8_fp8_row",
+        "tp8_mxint8_col", "tp8_mxint8_col_scale",
+        "tp8_mxint8_row", "tp8_mxint8_row_scale",
+    })
 
     def prepare_weight(self, host, *, layout="tp8_nk16"):
         with self._lock:
             self._check_idle()
-            if not isinstance(host, np.ndarray) or host.dtype != np.float16 or not host.flags.c_contiguous:
-                raise TypeError("weight preparation requires contiguous FP16 NumPy data")
+            expected_dtype = np.uint8 if layout in self._UINT8_WEIGHT_LAYOUTS else np.float16
+            if not isinstance(host, np.ndarray) or host.dtype != expected_dtype or not host.flags.c_contiguous:
+                raise TypeError(
+                    f"weight preparation for {layout!r} requires contiguous {expected_dtype.__name__} NumPy data"
+                )
             buffer = RpuBuffer(self, self.native.prepare_weight(host, layout=layout))
             self.stats["weight_preparations"] += 1
             self.stats["weight_host_bytes"] += host.nbytes
             return buffer
 
-    def view(self, parent, shape, *, offset_bytes=0, distribution=None, shard_axis=-1):
+    def view(self, parent, shape, *, offset_bytes=0, dtype=None, distribution=None, shard_axis=-1):
         with self._lock:
             self._check_idle()
             if not isinstance(parent, RpuBuffer) or parent.context is not self:
                 raise ValueError("view parent must belong to this context")
             parent._check()
-            native = self.native.view(parent.native, shape, offset_bytes=offset_bytes,
-                                      distribution=distribution, shard_axis=shard_axis)
+            kwargs = dict(offset_bytes=offset_bytes, distribution=distribution, shard_axis=shard_axis)
+            if dtype is not None:
+                kwargs["dtype"] = dtype
+            native = self.native.view(parent.native, shape, **kwargs)
             buffer = RpuBuffer(self, native)
             buffer._owner = parent
             self.stats["views"] += 1
             return buffer
+
+    def require_quantization(self, capability):
+        """Admit quantized kernel capabilities explicitly before weight preparation."""
+        methods = {
+            "vision_fp8_w8a8": "supports_vision_fp8_w8a8",
+            "lang_fp8_w8a8": "supports_lang_fp8_w8a8",
+            "action_mxint8": "supports_action_mxint8",
+            "action_mxint8_spm": "supports_action_mxint8_spm",
+        }
+        if capability not in methods:
+            raise ValueError(f"unknown RPU quantization capability: {capability!r}")
+        with self._lock:
+            self._check_idle()
+            if not self.provenance["allow_candidate"]:
+                raise RuntimeError(f"RPU {capability} requires explicit candidate admission")
+            query = getattr(self.native, methods[capability], None)
+            if not callable(query) or not query():
+                raise RuntimeError(f"RPU backend lacks required {capability} kernels")
+            return True
 
     def prepare_copy(self, input, out, *, mode="corewise"):
         modes = {"corewise": 0, "broadcast": 1, "core0": 2, "shared": 3}

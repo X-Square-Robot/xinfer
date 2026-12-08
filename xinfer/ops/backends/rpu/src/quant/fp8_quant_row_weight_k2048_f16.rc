@@ -1,0 +1,4 @@
+// Copyright 2026 X-Square Robot. SPDX-License-Identifier: Apache-2.0
+#define FP8Q_NAME fp8_quant_row_weight_k2048_f16
+#define FP8Q_KC 16
+#include "fp8_quant_row_weight_kernel.h"

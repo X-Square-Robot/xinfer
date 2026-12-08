@@ -29,8 +29,7 @@ void tp_download(tvm::ffi::TensorView output, execution::Handle id) {
 }
 execution::Handle tp_weight(execution::Handle ctx, tvm::ffi::TensorView input, String layout) {
   const auto host = tp_host(input);
-  if (host.dtype != "float16") throw std::invalid_argument("prepared weight requires float16");
-  return execution::tp_weight(ctx, host.data, host.shape, layout);
+  return execution::tp_weight(ctx, host.data, host.shape, layout, host.dtype);
 }
 execution::Handle tp_prepare(execution::Handle ctx, String op,
     Array<String> names, Array<std::int64_t> tensors, Array<String> ikeys,
@@ -57,6 +56,10 @@ void tp_rebind(execution::Handle operation, Array<String> names,
 execution::Handle tp_view(execution::Handle tensor, Array<std::int64_t> dims,
     std::int64_t offset, String distribution, std::int64_t axis) {
   return execution::tp_view(tensor, values(dims), offset, distribution, axis);
+}
+execution::Handle tp_view_typed(execution::Handle tensor, Array<std::int64_t> dims,
+    std::int64_t offset, String dtype, String distribution, std::int64_t axis) {
+  return execution::tp_view_typed(tensor, values(dims), offset, dtype, distribution, axis);
 }
 Array<String> tp_selection(execution::Handle operation) {
   const auto values = execution::tp_selection(operation);
@@ -93,6 +96,7 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(rpu_tp_weight, xinfer::rpu::ffi::tp_weight);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(rpu_tp_reset, xinfer::rpu::execution::tp_reset);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(rpu_tp_invalidate, xinfer::rpu::execution::tp_invalidate);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(rpu_tp_view, xinfer::rpu::ffi::tp_view);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(rpu_tp_view_typed, xinfer::rpu::ffi::tp_view_typed);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(rpu_tp_prepare, xinfer::rpu::ffi::tp_prepare);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(rpu_tp_batch, xinfer::rpu::ffi::tp_batch);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(rpu_tp_batch_with_window, xinfer::rpu::ffi::tp_batch_with_window);

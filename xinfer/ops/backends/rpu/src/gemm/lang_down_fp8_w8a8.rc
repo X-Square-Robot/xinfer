@@ -1,0 +1,7 @@
+// Copyright 2026 X-Square Robot. SPDX-License-Identifier: Apache-2.0
+#define LANG_ENTRY lang_down_fp8_w8a8
+#define LANG_N 2048
+#define LANG_K 768
+#define LANG_TN 128
+#define LANG_TM 64
+#include "lang_row_fp8_w8a8.h"

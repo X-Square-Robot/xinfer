@@ -37,7 +37,8 @@ Array<String> resolve(String op, Array<String> names, Array<Array<std::int64_t>>
     for (const auto d : shapes[i]) t.shape.push_back(d);
     t.layout = std::string(layouts[i]);
     t.distribution = std::string(distributions[i]);
-    t.storage = t.layout == "row_major" && t.distribution != "shared" ? "spm" : "ddr";
+    t.storage = ((t.layout == "row_major" && t.distribution != "shared") ||
+                 t.layout.rfind("spm_", 0) == 0) ? "spm" : "ddr";
     if (!request.tensors.emplace(std::string(names[i]), t).second)
       throw std::invalid_argument("rpu_tp_resolve: duplicate tensor name " +
                                   std::string(names[i]));

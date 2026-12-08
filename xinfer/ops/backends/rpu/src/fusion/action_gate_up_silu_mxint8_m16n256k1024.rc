@@ -1,0 +1,284 @@
+// Copyright 2026 X-Square Robot. SPDX-License-Identifier: Apache-2.0
+// Wall Qwen3.5 Action MLP input stage, MXINT8 W8A16, TP8 column parallel:
+//   gate = A x Wg^T, up = A x Wu^T      local [16,256] each, K=1024, FP32 acc
+//   h    = silu(gate) * up             silu_mul_fp16 steps, FP16 output
+// A is the FP16 program's operand [16,1024] in LocalSPM; Wg and Wu are MXINT8
+// (INT8 elements, one power-of-two scale per 32 K), dequantized exactly to
+// FP16 in VLM (power-of-two scales), so the FP16 VMAT with FP32 accumulation
+// computes the exact MX dot products up to accumulation order.
+//
+// ABI (32-bit slots): A FP16 LocalSPM [16,1024] [0:1]; Wg, Wu INT8 DDR tiles
+// [local_nblock 16][kblock 32][core 8][16 n][32 k] (address>>8) [2:3], [4:5];
+// Wg, Wu scales E8M0 DDR [local_nblock 16][core 8][16 n][32 kblock]
+// (address>>8) [6:7], [8:9]; out FP16 LocalSPM [16,256] [10:11]. Outputs
+// must not alias inputs. Launch grid.x=8 on all eight cores. Block b owns
+// output columns [32b, 32b+32) as two 16-column groups.
+
+#include "__clang_rpu_builtin_vars.h"
+#include "../quant/mxint8_common.h"
+using namespace rpu;
+
+// SPM variant (RF_ACTION_WEIGHT_SPM, Action DMA orchestration E1b): Wg, Wu
+// and their E8M0 scales are per-core LocalSPM shards bound through raw
+// half* byte registers (the gemm_spm mechanism) instead of DDR_large plan
+// types. The shard layouts are the production layouts with the core
+// dimension stripped: INT8 [local_nblock 16][kblock 32][16 n][32 k] (256 KiB
+// per core) and E8M0 [local_nblock 16][16 n][32 kblock] (8 KiB per core).
+// Every tile, thread window and load order is the DDR variant's exactly -
+// only the source address space and the pointer/step units (half units
+// instead of a_g1B bytes) change - so the staged bytes, dequant and VMAT
+// accumulation order per output element are identical and the output is
+// bit-exact on identical operands.
+#ifndef RF_MX_FUSION_ENTRY
+#define RF_MX_FUSION_ENTRY action_gate_up_silu_mxint8_m16n256k1024
+#endif
+
+typedef __attribute__((address_space(1))) u8v16 vu8;
+
+// Profiling only: MX_ABLATE bits skip the weight loads (4), the weight
+// dequantization (1) or the VMAT (2); outputs are then meaningless.
+#ifndef MX_ABLATE
+#define MX_ABLATE 0
+#endif
+
+// Decode 32 scale bytes (two u8 vectors, lane = K block) into FP16 2^(byte-133)
+// = 2^e (mxint8_common.h kScaleByteBias). Called once per stage window: the
+// decoded sc slots persist for the stage's whole dequant (epoch form of the
+// lang gateup scale windows, which reload a 16 B window once per 8 K64 chunks).
+static __attribute__((always_inline)) void decode_scales(mx::vf16 *dst, vu8 *src) {
+  valuExecute(dst, src, (half)-133.0f, __ValuOpc::add);
+  valuExecute(dst + 1, src + 1, (half)-133.0f, __ValuOpc::add);
+  valuExecute(dst, dst, (half)0.0f, __ValuOpc::power2);
+  valuExecute(dst + 1, dst + 1, (half)0.0f, __ValuOpc::power2);
+}
+
+// One pipeline stage = one weight (gate or up) of one 16-column group.
+// Issue its 32 INT8 tile loads (32-byte entries) into a staging buffer.
+static __attribute__((always_inline)) void stage_load(
+#ifdef RF_ACTION_WEIGHT_SPM
+    half *w, short local_nblock, short core, mx::vf16 *stage, short *loop) {
+  (void)core;
+  const short KB = 32;
+  // SPM shard: one (nblock,kblock) tile is 512 B (256 halves); one nblock is
+  // 32 such tiles (16 KiB, 8192 halves - the DDR variant's 128 KiB nblock
+  // stride divided by the eight interleaved cores). Same tiles, same thread
+  // windows.
+  LoopStepInfo dst_steps[1] = {{&loop[0], (short)1}};
+  FragVData dst(stage, dst_steps);
+  LoopStepInfo src_steps[1] = {{&loop[0], (int)256}};
+  FragSData src(w + (int)local_nblock * 8192, src_steps);
+#if !(MX_ABLATE & 4)
+#pragma rpu_hwloop_ul
+  for (loop[0] = 0; loop[0] < KB; ++loop[0])
+    vldExecute_async(dst, src, (short)(threadId * 16));
+#endif
+#else
+    DDR_large w, short local_nblock, short core, mx::vf16 *stage, short *loop) {
+  const short KB = 32;
+  // Tiles: one (nblock,kblock) row of eight 512 B core tiles is 4 KiB (16
+  // DDR_large units); one nblock is 32 such rows (512 units).
+  LoopStepInfo dst_steps[1] = {{&loop[0], (short)1}};
+  FragVData dst(stage, dst_steps);
+  LoopStepInfo src_steps[1] = {{&loop[0], (int)4096, __AGran::a_g1B}};
+  FragSData src(w + ((long)local_nblock * 512 + (long)core * 2), src_steps);
+#if !(MX_ABLATE & 4)
+#pragma rpu_hwloop_ul
+  for (loop[0] = 0; loop[0] < KB; ++loop[0])
+    vldExecute_async(dst, src, (short)(threadId * 32));
+#endif
+#endif
+}
+
+// Dequantize exactly into FP16 b and run the production-order FP16 VMAT (out
+// after the full K loop) into r. The stage's scale window sc must already be
+// decoded (epoch-persistent sc[8] slots, decoded once in the main flow); the
+// caller owns the fenceVmat so the next stage's scale decode can issue while
+// this VMAT drains.
+static __attribute__((always_inline)) void stage_compute(
+    mx::vf16 *a, mx::vi8 *w8, mx::vf16 *sc, mx::vf16 *b, mx::vf16 *r,
+    short *loop) {
+  const short K = 64, KB = 32;
+#if !(MX_ABLATE & 1)
+  // One mixed-granularity valuRepeat of two repeats replaces the HI/LO
+  // valuExecute pair (lang gateup/qkv form, board bit-exact 2026-10-19):
+  // repeat 0 expands the high 16 INT8 of MX block loop[0] into FP16 slot
+  // 2*loop[0]+1, repeat 1 the low half into slot 2*loop[0], so dst steps back
+  // one f16v16 (32 B) and rs0 one i8v16 (16 B) between repeats and both
+  // repeats share the block's imm2 scale lane. The raw builtins carry the
+  // combined 138 format (fp16 dst / int8 rs0) that the wrapper setters force
+  // equal; the hwloop's runtime trip keeps every GEP register-addressed, so
+  // hxcc's valu_e.strbs auto-fusion (broken on immediate dst) never fires.
+  // b and the w8 stage are distinct arrays here, so unlike the lang in-place
+  // expansion no descending order is needed; the repeat engine snapshots
+  // rs0 before writing dst per repeat either way.
+  __builtin_rhvm_valu_set_tsize(2, 1, 138);
+  __builtin_rhvm_valu_set_tstep1(0, 0, 0, 138);
+  __builtin_rhvm_valu_set_tstep0(-1, -1, 0, 138);
+#pragma rpu_hwloop_ul
+  for (loop[0] = 0; loop[0] < KB; ++loop[0]) {
+    vcfg_set_valu(vcfg_valu_target::imm2, sc + (loop[0] >> 4), (short)(loop[0] & 15));
+    valuRepeat(b + 2 * loop[0] + 1, w8 + 2 * loop[0] + 1, (half)0.0f,
+               __ValuOpc::add);
+  }
+#endif
+  vcfg_set_valu(vcfg_valu_target::imm2, (half)1.0f);
+  valuExecute(sc, sc, (half)0.0f, __ValuOpc::add);
+  LoopStepInfo c_steps[1] = {{&loop[0], (short)0}};
+  FragVData c(r, c_steps);
+  LoopStepInfo k_steps[1] = {{&loop[0], (short)1}};
+  FragVData ac(a, k_steps), bc(b, k_steps);
+  LoopOutInfo out_info[1] = {{&loop[0]}};
+  // Clear at the first K iteration of each independent output tile.
+  LoopClrInfo clear_info[1] = {{&loop[0]}};
+  LoopOutLPAttr out_attr(out_info);
+  LoopClrLPAttr clear_attr(clear_info);
+#if !(MX_ABLATE & 2)
+#pragma rpu_hwloop_ul
+  for (loop[1] = 0; loop[1] < 1; ++loop[1]) {
+#pragma rpu_hwloop_ul
+    for (loop[0] = 0; loop[0] < K; ++loop[0])
+      vmatExecute_async(c, ac, bc, &out_attr, &clear_attr);
+  }
+#endif
+}
+
+__rprog__ void RF_MX_FUSION_ENTRY(
+    half *av,
+#ifdef RF_ACTION_WEIGHT_SPM
+    half *wg, half *wu, half *wgs, half *wus,
+#else
+    DDR_large wg, DDR_large wu, DDR_large wgs, DDR_large wus,
+#endif
+    half *rv) {
+  const short K = 64;       // 64 x 16 reduction vectors (32 MX blocks)
+  const short KB = 32;      // MX blocks per row
+
+  __local__ f16v16 a[K];
+  // INT8 weight staging as 32-byte entries (one MX block of one row each):
+  // 32-byte loads stream about 3.6x faster than 16-byte loads (board probe),
+  // and INT8 views are only used with pointer arithmetic (see mx::as_i8).
+  // Four stage quarters carved from ONE array at constant offsets (a
+  // separately declared array can land past the VLM arena) so two weight
+  // streams are continuously outstanding: stages 2/3 stream while stages 0/1
+  // are dequantized and multiplied, and the last two overlap group 0's
+  // compute (stages: group 0 gate, group 0 up, group 1 gate, group 1 up).
+  __local__ f16v16 st[4 * KB];
+  // Dequant double buffer, carved from one array at constant half offsets (a
+  // separately declared array can land past the VLM arena): stage s expands
+  // into b + (s & 1) * K, so the wrap-phase dequant of stage s+1 may run
+  // while stage s's VMAT still drains from the other half.
+  __local__ f16v16 b[2 * K];
+  // E8M0 scale windows, coalesced: each [nblock][core] row is 16 x 32 bytes
+  // contiguous (two DDR_large units) and this thread needs its 32-B window at
+  // threadId*32, while the two groups' rows are one nblock apart = 4 KiB (the
+  // same stride as the weight streams' kblock step). One 2-repeat vld_r burst
+  // per weight therefore streams both of a weight's windows on the fast
+  // request path instead of eight scattered 16-B entries (each ~600 ns at the
+  // head of the load queue, board-measured 2026-10-20). Layout: [gate g0][gate
+  // g1][up g0][up g1], one f16v16 (32 B) entry each.
+  __local__ f16v16 s8f[4];
+  mx::vu8 *s8 = mx::as_u8(s8f);
+  __local__ f16v16 sc[8];     // decoded 2^e windows: [stage][2], persist
+  __local__ f16v16 rg[1], ru[1], sig[1], h[2];
+  short loop[3];
+
+  const short core = (short)coreId_u;
+  const short block = (short)blockIdx.x;
+  // A and every stage's scales first (a fence waits for all outstanding loads).
+  LoopStepInfo a_dst_steps[2] = {
+      {&loop[1], (short)K}, {&loop[0], (short)1}};
+  FragVData a_dst(a, a_dst_steps);
+  LoopStepInfo a_src_steps[2] = {
+      {&loop[1], (int)(16 * 1024)}, {&loop[0], (int)16}};
+  FragSData a_src(av, a_src_steps);
+#pragma rpu_hwloop_ul
+  for (loop[1] = 0; loop[1] < 1; ++loop[1]) {
+#pragma rpu_hwloop_ul
+    for (loop[0] = 0; loop[0] < K; ++loop[0])
+      vldExecute_async(a_dst, a_src, (short)(threadId * 1024));
+  }
+  // Scales first (a fence waits for all outstanding loads): two 2-repeat
+  // bursts, one per weight, each reading this thread's two 32-B group windows
+  // (4 KiB apart) from the (nblock, core) scale rows.
+#ifdef RF_ACTION_WEIGHT_SPM
+  // SPM shard: one (nblock, core) scale row is 512 B (256 halves); the two
+  // groups' rows are one nblock apart (256 halves).
+  const int srow = (int)(block * 2) * 256;
+  LoopStepInfo sc_dst_steps[1] = {{&loop[2], (short)1}};
+  LoopStepInfo sc_src_steps[1] = {{&loop[2], (int)256}};
+  const short sc_lane = (short)(threadId * 16);
+#else
+  const long srow_units = ((long)(block * 2) * 8 + (long)core) * 2;
+  LoopStepInfo sc_dst_steps[1] = {{&loop[2], (short)1}};
+  LoopStepInfo sc_src_steps[1] = {{&loop[2], (int)4096, __AGran::a_g1B}};
+  const short sc_lane = (short)(threadId * 32);
+#endif
+  FragVData sc_g_dst(s8f, sc_dst_steps);
+#ifdef RF_ACTION_WEIGHT_SPM
+  FragSData sc_g_src(wgs + srow, sc_src_steps);
+#else
+  FragSData sc_g_src(wgs + srow_units, sc_src_steps);
+#endif
+#pragma rpu_hwloop_ul
+  for (loop[2] = 0; loop[2] < 2; ++loop[2])
+    vldExecute_async(sc_g_dst, sc_g_src, sc_lane);
+  FragVData sc_u_dst(s8f + 2, sc_dst_steps);
+#ifdef RF_ACTION_WEIGHT_SPM
+  FragSData sc_u_src(wus + srow, sc_src_steps);
+#else
+  FragSData sc_u_src(wus + srow_units, sc_src_steps);
+#endif
+#pragma rpu_hwloop_ul
+  for (loop[2] = 0; loop[2] < 2; ++loop[2])
+    vldExecute_async(sc_u_dst, sc_u_src, sc_lane);
+  stage_load(wg, (short)(block * 2), core, st, loop);
+  stage_load(wu, (short)(block * 2), core, st + KB, loop);
+  fenceVld((short)0);
+  // Software-pipelined stage ring (the load engine never idles): F1 retires
+  // the A fetch, the scale rows and the first two stage streams, then stages
+  // 2/3 are issued immediately so their DDR streams run while group 0's
+  // dequant + VMAT proceed; F2 (before group 1's first dequant) is the only
+  // fenceVld in between. Every stage's scale window is decoded exactly once
+  // into persistent sc[8] slots: stage 0's before its dequant, each later one
+  // issued while the previous VMATs drain, so the decode valu chain hides
+  // behind them (the wrap-phase valu issue the lang gateup campaign
+  // board-proved). Wrap-phase dequant: stage s+1's dequant VALUs are also
+  // issued while stage s's VMAT still drains - legal because the b halves and
+  // the staged i8 windows are disjoint from that VMAT's a/b reads (qkv-h2
+  // board failure was the unsplit single b) - so only two fenceVmat remain
+  // (each drains the two VMATs of one 16-column group).
+  stage_load(wg, (short)(block * 2 + 1), core, st + 2 * KB, loop);
+  stage_load(wu, (short)(block * 2 + 1), core, st + 3 * KB, loop);
+  mx::vi8 *w0 = mx::as_i8(st);
+  mx::vi8 *w1 = mx::as_i8(st + KB);
+  mx::vi8 *w2 = mx::as_i8(st + 2 * KB);
+  mx::vi8 *w3 = mx::as_i8(st + 3 * KB);
+  decode_scales(sc, s8);
+  stage_compute(a, w0, sc, b, rg, loop);
+  // up g0 window sits after both gate windows (s8f[2] = s8 + 4).
+  decode_scales(sc + 2, s8 + 4);
+  stage_compute(a, w1, sc + 2, b + K, ru, loop);
+  fenceVmat((short)0);
+  // silu_mul_fp16: sig = sigmoid(g); g = g*sig; h = g*u.
+  valuExecute(sig, rg, (half)0.0f, __ValuOpc::sigmoid);
+  valuExecute(rg, rg, sig, __ValuOpc::mul);
+  valuExecute(h, rg, ru, __ValuOpc::mul);
+  // Per-group epilogue: group 0's 16 output columns retire here, right after
+  // the fenceVmat that drained group 0's two VMATs, and the store overlaps
+  // group 1's stages. The groups write disjoint out column ranges
+  // [orow, orow+16) and [orow+16, orow+32), so the stores retire
+  // independently; only the last group's silu_mul + store stay on the tail.
+  const short orow = (short)(threadId * 256 + block * 32);
+  vstExecute(h, rv, orow);
+  fenceVld((short)0);
+  // gate g1 window is the gate burst's second repeat (s8f[1] = s8 + 2).
+  decode_scales(sc + 4, s8 + 2);
+  stage_compute(a, w2, sc + 4, b, rg, loop);
+  decode_scales(sc + 6, s8 + 6);
+  stage_compute(a, w3, sc + 6, b + K, ru, loop);
+  fenceVmat((short)0);
+  valuExecute(sig, rg, (half)0.0f, __ValuOpc::sigmoid);
+  valuExecute(rg, rg, sig, __ValuOpc::mul);
+  valuExecute(h + 1, rg, ru, __ValuOpc::mul);
+  vstExecute(h + 1, rv, (short)(orow + 16));
+}

@@ -1,0 +1,148 @@
+// Copyright 2026 X-Square Robot. SPDX-License-Identifier: Apache-2.0
+// Online per-token FP16 -> OCP FP8 E4M3FN activation quantizer in LocalSPM.
+//
+// Converts X[rows, K] (FP16) into Q[rows, K] (FP8 E4M3FN bytes) and
+// A_scale[rows, 16] (FP16, broadcast s_a_stored = amax * 16/440 per row).
+// Supports any rows in [1, 868] (grid = ceil(rows/16) blocks/core, 1 row/thread)
+// and any K multiple of 16 up to 4096. K <= 2048 runs in a single pass using
+// vldRepeat + valuRepeat + 32B vstRepeat (board-verified 46.4 us @ M=464, K=2048).
+//
+// ABI (32-bit slots): x [0:1], q [2:3], a_scale [4:5], rows [6], k [7].
+#include "__clang_rpu_builtin_vars.h"
+#include "fp8_common.h"
+using namespace rpu;
+
+__rprog__ void fp8_quant_rows_f16(half *x, char *q, half *a_scale,
+                                  unsigned short rows, unsigned short k) {
+  constexpr short kMaxSingleKC = 128;  // K <= 2048 in a single SPM read pass
+  constexpr short kAbsChunk = 32;
+  // VLM: v[128]=256 + q8[128]=128 + tmp[32]=64 + misc[4]=8 = 456/800 entries.
+  __local__ f16v16 v[kMaxSingleKC];
+  __local__ f8e4m3v16 q8[kMaxSingleKC];
+  __local__ f16v16 tmp[kAbsChunk];
+  __local__ f16v16 acc_abs[1], t0[1], t1[1], sv[1];
+
+  const unsigned short block_row0 = (unsigned short)(blockIdx.x * 16);
+  const bool full_warp = (unsigned short)(block_row0 + 15) < rows;
+  const unsigned short row = block_row0 + threadId;
+  const unsigned short row_safe = row < rows ? row : (unsigned short)(rows - 1);
+  const short live = row < rows ? (short)1 : (short)0;
+  const short kc = (short)(k / 16);
+  half *xr = x + (int)row_safe * (int)k;
+  char *qr = q + (int)row_safe * (int)k;
+  half *qr_h = reinterpret_cast<half *>(qr);
+  half *sr = a_scale + (int)row_safe * 16;
+
+  vcfg_set_valu(vcfg_valu_target::imm0, (half)1.0f);
+  vcfg_set_valu(vcfg_valu_target::imm1, (half)1.0f);
+  vcfg_set_valu(vcfg_valu_target::imm2, (half)1.0f);
+  valuExecute(acc_abs, (half)0.0f, (half)0.0f, __ValuOpc::add);
+
+  auto reduce_abs_chunk = [&](__local__ f16v16 *src, short cnt) {
+    vcfg_set_valu(vcfg_valu_target::imm1, (half)-1.0f);
+    valuSetTsize(cnt, 1);
+    valuSetTstep0((short)1, (short)1, (short)1);
+    valuSetTstep1((short)0, (short)0, (short)0);
+    valuRepeat(tmp, src, src, __ValuOpc::max);
+    vcfg_set_valu(vcfg_valu_target::imm1, (half)1.0f);
+    vcfg_set_valu(vcfg_valu_target::acc_init_fp16, (half)0.0f);
+    valuSetTsize(cnt, 1);
+    valuSetTstep0((short)0, (short)1, (short)0);
+    valuRepeat(t0, tmp, (half)0.0f, __ValuOpc::max_pool);
+    valuExecute(acc_abs, acc_abs, t0, __ValuOpc::max);
+  };
+
+  auto quantize_and_store_chunk = [&](__local__ f16v16 *src, short cnt,
+                                      const fp8::RowScale &rs,
+                                      char *dst_c, half *dst_h) {
+    valuSetTsize(cnt, 1);
+    valuSetTstep0((short)1, (short)1, (short)0);
+    valuSetTstep1((short)0, (short)0, (short)0);
+    vcfg_set_valu(vcfg_valu_target::imm0, rs.p2);
+    valuRepeat(src, src, (half)0.0f, __ValuOpc::add);
+    vcfg_set_valu(vcfg_valu_target::imm0, rs.p1);
+    vcfg_set_valu(vcfg_valu_target::imm2, rs.inv_m);
+    valuRepeat(src, src, (half)0.0f, __ValuOpc::add);
+    vcfg_set_valu(vcfg_valu_target::imm0, (half)1.0f);
+    vcfg_set_valu(vcfg_valu_target::imm2, (half)1.0f);
+    valuRepeat(src, src, (half)fp8::kClampMax, __ValuOpc::min);
+    valuRepeat(src, src, (half)(-fp8::kClampMax), __ValuOpc::max);
+#pragma rpu_hwloop_ul
+    for (short i = 0; i < cnt; ++i)
+      valuExecute(q8 + i, src + i, (half)0.0f, __ValuOpc::add);
+
+    if (full_warp) {
+      if ((cnt & 1) == 0) {
+        fp8::vf16 *q32 = reinterpret_cast<fp8::vf16 *>(q8);
+        vstSetTsize32B((short)(cnt >> 1), 1);
+        vstSetTstep32B_0((short)1, (int)16);
+        vstSetTstep32B_1((short)0, (int)0);
+        vstRepeat_async(q32, dst_h, (short)0);
+      } else {
+        vstSetTsize16B(cnt, 1);
+        vstSetTstep16B_0((short)1, (int)16);
+        vstSetTstep16B_1((short)0, (int)0);
+        vstRepeat_async(q8, dst_c, (short)0);
+      }
+    } else {
+      for (short e = 0; e < live; ++e) {
+        if ((cnt & 1) == 0) {
+          fp8::vf16 *q32 = reinterpret_cast<fp8::vf16 *>(q8);
+          for (short i = 0; i < (short)(cnt >> 1); ++i)
+            vstExecute_async(q32 + i, dst_h, (short)(i * 16));
+        } else {
+          for (short i = 0; i < cnt; ++i)
+            vstExecute_async(q8 + i, dst_c, (short)(i * 16));
+        }
+      }
+    }
+  };
+
+  if (kc <= kMaxSingleKC) {
+    vldSetTsize32B(kc, 1);
+    vldSetTstep32B_0((short)1, (int)16);
+    vldSetTstep32B_1((short)0, (int)0);
+    vldRepeat(v, xr, (short)0);
+
+    for (short c = 0; c < kc; c += kAbsChunk) {
+      const short n = (kc - c) < kAbsChunk ? (short)(kc - c) : kAbsChunk;
+      reduce_abs_chunk(v + c, n);
+    }
+    const half amax = fp8::reduce_lanes_max(acc_abs, t0);
+    const fp8::RowScale rs = fp8::make_row_scale(amax, t0, t1);
+    quantize_and_store_chunk(v, kc, rs, qr, qr_h);
+    fp8::make_act_scale_vec(sv, amax);
+    fp8::reset_valu_fp16(t0);
+    for (short e = 0; e < live; ++e)
+      vstExecute_async(sv, sr, (short)0);
+    fenceVst((short)0);
+  } else {
+    for (short base = 0; base < kc; base += kMaxSingleKC) {
+      const short cnt = (kc - base) < kMaxSingleKC ? (short)(kc - base) : kMaxSingleKC;
+      vldSetTsize32B(cnt, 1);
+      vldSetTstep32B_0((short)1, (int)16);
+      vldSetTstep32B_1((short)0, (int)0);
+      vldRepeat(v, xr + (int)base * 16, (short)0);
+      for (short c = 0; c < cnt; c += kAbsChunk) {
+        const short n = (cnt - c) < kAbsChunk ? (short)(cnt - c) : kAbsChunk;
+        reduce_abs_chunk(v + c, n);
+      }
+    }
+    const half amax = fp8::reduce_lanes_max(acc_abs, t0);
+    const fp8::RowScale rs = fp8::make_row_scale(amax, t0, t1);
+    fp8::make_act_scale_vec(sv, amax);
+    for (short base = 0; base < kc; base += kMaxSingleKC) {
+      const short cnt = (kc - base) < kMaxSingleKC ? (short)(kc - base) : kMaxSingleKC;
+      vldSetTsize32B(cnt, 1);
+      vldSetTstep32B_0((short)1, (int)16);
+      vldSetTstep32B_1((short)0, (int)0);
+      vldRepeat(v, xr + (int)base * 16, (short)0);
+      quantize_and_store_chunk(v, cnt, rs, qr + (int)base * 16, qr_h + (int)base * 8);
+      fenceVst((short)0);
+    }
+    fp8::reset_valu_fp16(t0);
+    for (short e = 0; e < live; ++e)
+      vstExecute_async(sv, sr, (short)0);
+    fenceVst((short)0);
+  }
+}
