@@ -67,5 +67,5 @@ def test_wall_oss_1_0_nano_and_wall_oss_0_5_discover_independently():
     from xinfer.models.wall_oss_1_0_nano.rpu.model import WallOSS10NanoRPU
 
     assert WallOSS10NanoRPU.stage_graph.order[0].name == "vision"
-    with pytest.raises(ValueError, match="only FP16"):
+    with pytest.raises(ValueError, match="quantization must be one of"):
         wall_oss_1_0_nano.from_checkpoint("unused", device="rpu:0", quantization="mxfp8")

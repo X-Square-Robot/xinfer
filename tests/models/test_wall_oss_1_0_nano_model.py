@@ -13,7 +13,7 @@ from xinfer.models.wall_oss_1_0_nano.rpu.model import WallOSS10NanoRPU
 
 @pytest.mark.parametrize("options,error", [
     ({"device": "cpu"}, "requires device"),
-    ({"device": "rpu:0", "quantization": "bf16"}, "only FP16"),
+    ({"device": "rpu:0", "quantization": "bf16"}, "quantization must be one of"),
     ({"device": "rpu:0"}, "allow_candidate"),
     ({"device": "rpu:0", "allow_candidate": True, "max_cached_signatures": 9}, "signatures"),
     ({"device": "rpu:0", "allow_candidate": True, "unknown": True}, "unsupported"),

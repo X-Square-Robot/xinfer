@@ -99,14 +99,18 @@ class PlanContext:
     def prepare_weight(self, value, *, layout):
         return Buffer(self, value.shape, storage="ddr", distribution="shared", layout=layout, immutable=True)
 
-    def view(self, parent, shape, *, offset_bytes=0, distribution=None, shard_axis=-1):
+    def view(self, parent, shape, *, offset_bytes=0, dtype=None, distribution=None, shard_axis=-1):
+        view_dtype = parent.dtype if dtype is None else np.dtype(dtype)
         assert offset_bytes % 8 == 0
-        assert offset_bytes + math.prod(shape) * parent.dtype.itemsize <= parent.nbytes
+        assert offset_bytes + math.prod(shape) * view_dtype.itemsize <= parent.nbytes
         assert parent.state_kind == "none" and parent.layout == "row_major"
         return Buffer(self, shape, storage=parent.storage, layout=parent.layout,
                       distribution=parent.distribution if distribution is None else distribution,
-                      shard_axis=shard_axis, dtype=parent.dtype, immutable=parent.immutable,
+                      shard_axis=shard_axis, dtype=view_dtype, immutable=parent.immutable,
                       parent=parent, offset=offset_bytes)
+
+    def require_batch_fused(self):
+        return True
 
     def prepare_copy(self, source, target, *, mode):
         assert source.dtype == target.dtype
@@ -179,17 +183,61 @@ class PlanContext:
             outputs = [t[k] for k in (("q", "k", "v") if "_rope_" in name else ("out_q", "out_k", "out_v"))]
             assert all(disjoint(src, out) for out in outputs)
             assert all(disjoint(a, b) for index, a in enumerate(outputs) for b in outputs[index + 1:])
+        elif name == "fp8_quant_rows_f16":
+            assert t["q"].dtype == np.dtype("uint8") and t["a_scale"].dtype == np.dtype("float16")
+            assert t["x"].shape == t["q"].shape and t["a_scale"].shape == (t["x"].shape[0], 16)
+            assert disjoint(t["x"], t["q"]) and disjoint(t["x"], t["a_scale"]) and disjoint(t["q"], t["a_scale"])
+        elif name == "vision_all_reduce_layernorm_fp8":
+            assert t["x"].distribution == "sequence_shard" and t["x"].shard_axis == 0
+            assert t["q"].dtype == np.dtype("uint8") and t["q"].distribution == "replicated"
+            assert t["a_scale"].dtype == np.dtype("float16") and t["a_scale"].distribution == "replicated"
+            assert all(disjoint(t["x"], t[k]) for k in ("partial", "residual", "q", "a_scale"))
+            assert disjoint(t["partial"], t["residual"]) and disjoint(t["q"], t["a_scale"])
+            assert all(disjoint(t["q"], t[k]) and disjoint(t["a_scale"], t[k]) for k in ("partial", "residual"))
+        elif name == "lang_all_reduce_rmsnorm_fp8":
+            assert t["x"].distribution == "sequence_shard" and t["x"].shard_axis == 0
+            assert t["q"].dtype == np.dtype("uint8") and t["q"].distribution == "replicated"
+            assert t["a_scale"].dtype == np.dtype("float16") and t["a_scale"].distribution == "replicated"
+            assert all(disjoint(t["x"], t[k]) for k in ("partial", "residual", "q", "a_scale"))
+            assert disjoint(t["partial"], t["residual"]) and disjoint(t["q"], t["a_scale"])
+        elif name == "lang_silu_mul_fp8_k768":
+            assert t["q"].dtype == np.dtype("uint8") and t["a_scale"].dtype == np.dtype("float16")
+            assert all(disjoint(t["q"], t[k]) and disjoint(t["a_scale"], t[k]) for k in ("x", "y"))
+            assert disjoint(t["q"], t["a_scale"])
+        elif name in ("vision_qkv_rope_fp8_w8a8", "lang_qkv_fp8_w8a8", "lang_qkv_zba_fp8_w8a8",
+                      "lang_gateup_fp8_w8a8", "vision_up_gelu_fp8_w8a8", "vision_o_fp8_w8a8",
+                      "vision_down_fp8_w8a8", "merger_fc1_gelu_fp8_w8a8", "merger_fc2_fp8_w8a8",
+                      "lang_o_fp8_w8a8", "lang_down_fp8_w8a8"):
+            src = t.get("x", t.get("src"))
+            assert src.dtype == np.dtype("uint8") and t["a_scale"].dtype == np.dtype("float16")
+            assert t["weight"].dtype == np.dtype("uint8") and t["w_scale"].dtype == np.dtype("float16")
+            for key, buf in t.items():
+                if key in ("out", "q", "k", "v", "out_q", "out_k", "out_v", "out_qgate",
+                           "out_z", "out_b", "out_a", "out_gate", "out_up"):
+                    assert disjoint(src, buf) and disjoint(t["a_scale"], buf)
         assert name != "rmsnorm_gdn_f16", "device-produced GDR must use the validated fused boundary"
         result = Operation(name=name, tensors=t, integers=i, scalars=s)
         self.prepared.append(result)
         return result
 
+    _COLLECTIVES = frozenset((
+        "all_reduce_residual", "all_gather_f16", "all_reduce_residual_layernorm",
+        "vision_all_reduce_layernorm_fp8", "lang_all_reduce_rmsnorm_fp8",
+    ))
+
     def batch(self, operations):
         operations = tuple(operations)
-        count = sum(op.name in ("all_reduce_residual", "all_gather_f16", "all_reduce_residual_layernorm")
-                    for op in operations)
+        count = sum(op.name in self._COLLECTIVES for op in operations)
         assert 1 <= len(operations) <= 1024 and count <= 48
         result = SimpleNamespace(operations=operations, collectives=count)
+        self.batches.append(result)
+        return result
+
+    def batch_fused(self, operations):
+        operations = tuple(operations)
+        count = sum(op.name in self._COLLECTIVES for op in operations)
+        assert 1 <= len(operations) <= 1024
+        result = SimpleNamespace(operations=operations, collectives=count, fused=True)
         self.batches.append(result)
         return result
 
@@ -243,4 +291,42 @@ def text_weights(ctx):
             for name in ("dt", "neg_a"):
                 out[stem + name] = parameter(ctx, (8, 16))
             out[stem + "gdn_norm"] = parameter(ctx, (128,))
+    return out
+
+
+def _fp8_pair(ctx, shape, parallel):
+    layout = "tp8_fp8_col" if parallel == "column" else "tp8_fp8_row"
+    w = Buffer(ctx, shape, storage="ddr", layout=layout, distribution="shared", dtype="uint8")
+    ws = Buffer(ctx, (shape[1] // 16, 8, 16, 16), storage="ddr", layout=layout + "_scale",
+                distribution="shared", dtype="float16")
+    return w, ws
+
+
+def vision_fp8_weights(ctx):
+    out = vision_weights(ctx)
+    for layer in range(24):
+        stem = f"vision.{layer}."
+        for name, shape, par in (("qkv", (8, 384, 1024), "column"), ("o", (8, 1024, 128), "row"),
+                                 ("up", (8, 512, 1024), "column"), ("down", (8, 1024, 512), "row")):
+            out[stem + name], out[stem + name + "_scale"] = _fp8_pair(ctx, shape, par)
+    for name, shape, par in (("linear_fc1", (8, 512, 4096), "column"),
+                             ("linear_fc2", (8, 2048, 512), "row")):
+        out["vision.merger." + name], out["vision.merger." + name + "_scale"] = _fp8_pair(ctx, shape, par)
+    return out
+
+
+def text_fp8_weights(ctx):
+    from xinfer.models.wall_oss_1_0_nano.rpu.config import FULL_ATTENTION_LAYERS
+
+    out = text_weights(ctx)
+    for layer in range(24):
+        stem = f"text.{layer}."
+        out[stem + "gateup"], out[stem + "gateup_scale"] = _fp8_pair(ctx, (8, 1536, 2048), "column")
+        out[stem + "down"], out[stem + "down_scale"] = _fp8_pair(ctx, (8, 2048, 768), "row")
+        if layer in FULL_ATTENTION_LAYERS:
+            out[stem + "qkv"], out[stem + "qkv_scale"] = _fp8_pair(ctx, (8, 1024, 2048), "column")
+            out[stem + "o"], out[stem + "o_scale"] = _fp8_pair(ctx, (8, 2048, 256), "row")
+        else:
+            out[stem + "qkv_zba"], out[stem + "qkv_zba_scale"] = _fp8_pair(ctx, (8, 1056, 2048), "column")
+            out[stem + "gdn_out"], out[stem + "gdn_out_scale"] = _fp8_pair(ctx, (8, 2048, 256), "row")
     return out
