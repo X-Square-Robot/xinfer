@@ -114,7 +114,19 @@ class ResolvedConfig:
         """Return the value of setting ``name`` (``KeyError`` if there is none)."""
         return self.settings[name].value
 
-    def engine_config(self, cudagraph_config: CUDAGraphConfig | None = None) -> EngineConfig:
+    def engine_config(
+        self,
+        cudagraph_config: CUDAGraphConfig | None = None,
+        *,
+        scheduler: str = "fifo",
+        scheduler_config: str | None = None,
+        scheduler_profile: str | None = None,
+        default_budget_ms: float = 150.0,
+        schedule_trace_out: str | None = None,
+        scheduler_overrides: Mapping[str, Any] | None = None,
+        model_name: str | None = None,
+        quantization: str = "bf16",
+    ) -> EngineConfig:
         """Build the ``EngineConfig`` for these settings.
 
         Args:
@@ -134,6 +146,13 @@ class ResolvedConfig:
             max_queued_requests=value("max_queued_requests"),
             per_robot_inflight=value("per_robot_inflight"),
             cudagraphs=(cudagraph_config or CUDAGraphConfig()) if value("cudagraphs") else None,
+            scheduler=scheduler,
+            scheduler_config=scheduler_config if scheduler_config is not None else scheduler_profile,
+            default_budget_ms=float(default_budget_ms),
+            schedule_trace_out=schedule_trace_out,
+            scheduler_overrides=scheduler_overrides,
+            model_name=model_name,
+            quantization=quantization,
         )
 
     def rows(self) -> list[dict]:

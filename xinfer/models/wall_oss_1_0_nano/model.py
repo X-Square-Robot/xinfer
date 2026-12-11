@@ -87,6 +87,7 @@ class WallOSS10Nano(WallXQwen35):
     """
 
     config_class = WallOSS10NanoConfig
+    batch_axes = {"action_positions": 1}
 
     @classmethod
     def from_checkpoint(cls, path, *, device, ops=None, **options):
@@ -156,12 +157,18 @@ class WallOSS10Nano(WallXQwen35):
             self.config.max_seq_length - self.config.action_horizon)}
 
     def capabilities(self) -> Capabilities:
-        """One request per dispatch in every stage; ``config.num_steps`` Euler steps."""
+        """Optimized action supports B=1..4; vision/prefill take 1 request; ``config.num_steps`` Euler steps."""
         stage_ops = self.stage_ops
         if self.numerics == "optimized":
             stage_ops = dict(OPTIMIZED_STAGE_OPS, vision=self.vision.stage_ops, prefill=self.prefill_stack.stage_ops)
-        return Capabilities(batch_sizes={"vision": (1,), "prefill": (1,), "action": (1,)},
-                            num_steps=self.config.num_steps, stage_ops=stage_ops)
+        return Capabilities(
+            batch_sizes={
+                "vision": (1,), "prefill": (1,),
+                "action": (1, 2, 3, 4) if self.numerics == "optimized" else (1,),
+            },
+            num_steps=self.config.num_steps,
+            stage_ops=stage_ops,
+        )
 
     def action_outputs(self, batch):
         """``predict_action_norm`` ``[B, H, D]`` FP32, the actions in normalized units."""
@@ -196,8 +203,13 @@ class WallOSS10Nano(WallXQwen35):
         if self.numerics == "optimized":
             cos, sin = text_rope_tables(self.inv_freq, x["action_positions"], m.mrope_section)
             half = m.rotary_dim // 2
-            self.action(x, kv, cos[0, :, 0, :half].contiguous(), sin[0, :, 0, :half].contiguous(),
-                        batch.out["predict_action_norm"])
+            if batch.batch_size == 1:
+                c_arg = cos[0, :, 0, :half].contiguous()
+                s_arg = sin[0, :, 0, :half].contiguous()
+            else:
+                c_arg = cos[:, :, 0, :half].contiguous()
+                s_arg = sin[:, :, 0, :half].contiguous()
+            self.action(x, kv, c_arg, s_arg, batch.out["predict_action_norm"])
             return
         noise, dof = x["noise"].to(torch.float32), x["dof_mask"].to(torch.float32)
         times = torch.linspace(0.0, 1.0, c.num_steps + 1, device=noise.device, dtype=torch.float32)
