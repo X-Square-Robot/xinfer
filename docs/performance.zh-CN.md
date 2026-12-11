@@ -11,13 +11,15 @@
       <th scope="col" rowspan="2">精度与阶段</th>
       <th scope="col" rowspan="2">加速器</th>
       <th scope="col">单请求时延</th>
-      <th scope="col" colspan="3">闭环并发服务</th>
+      <th scope="col" colspan="3">闭环并发服务（FIFO）</th>
+      <th scope="col">实时调度器</th>
     </tr>
     <tr>
       <th scope="col">P50</th>
       <th scope="col">容量（台）</th>
       <th scope="col">容量点服务端 P50 / P95</th>
       <th scope="col">峰值吞吐</th>
+      <th scope="col">容量 · 服务端 P50 / P95 · 峰值吞吐</th>
     </tr>
   </thead>
   <tbody>
@@ -29,6 +31,7 @@
       <td>14</td>
       <td>85 / 107 ms</td>
       <td>81.3 req/s</td>
+      <td>15 · 102 / 124 ms · 87.5 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
@@ -38,6 +41,7 @@
       <td>25</td>
       <td>67 / 88 ms</td>
       <td>141.0 req/s</td>
+      <td>28 · 116 / 146 ms · 153.2 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
@@ -47,25 +51,26 @@
       <td>15</td>
       <td>129 / 163 ms</td>
       <td>83.9 req/s</td>
+      <td>—</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
       <td>BF16</td>
       <td>Jetson AGX Thor</td>
       <td>TBD</td>
-      <td colspan="3">TBD</td>
+      <td colspan="4">TBD</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
       <td>视觉和预填充 NVFP4</td>
       <td>RTX 5090</td>
       <td>TBD</td>
-      <td colspan="3">TBD</td>
+      <td colspan="4">TBD</td>
     </tr>
   </tbody>
 </table>
 
-容量和服务端 P50 / P95 对应同一个并发档位。峰值吞吐取所有实测并发档位和轮次中的最高稳态请求完成速率。
+容量和服务端 P50 / P95 对应同一个并发档位。峰值吞吐取所有实测并发档位和轮次中的最高稳态请求完成速率。**实时调度器**列（`--scheduler realtime`，对 `xinfer/ops/` 零修改）列出独占 RTX 5090 在 `benchmarks/robot_load.py` 180 ms 闭环 RTC 下的实测结果（同负载 25 台 MXFP8 服务端 P95 由 `183` 降至 `152 ms`；WALL-OSS-0.5 BF16 4 台达 `91 / 114 ms · 22.1 req/s` 且 `0.0%` 超期，对比 FIFO `11.9%`）；详见[实时调度器](realtime_scheduler.zh-CN.md)。
 
 ## 测试口径
 

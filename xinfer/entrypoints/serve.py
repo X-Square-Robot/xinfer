@@ -24,6 +24,7 @@ import signal
 import sys
 import threading
 import time
+from typing import Any
 import uuid
 
 logger = logging.getLogger("xinfer.serve")
@@ -129,6 +130,16 @@ def parse_args(argv=None):
                         "varlen_attention=flash_attn or rms_norm=cuda:kernels; pins win over --reference-ops")
     p.add_argument("--warmup", nargs="*", default=(),
                    help="request files run before serving (JSON or msgpack, each one request or a list)")
+    p.add_argument("--scheduler", choices=("realtime", "fifo"), default="realtime",
+                   help="scheduling policy: deterministic real-time scheduler (default) or legacy FIFO")
+    p.add_argument("--scheduler-config", "--scheduler-profile", dest="scheduler_config", default=None,
+                   help="optional YAML configuration path for the graph-theoretic RTOS scheduler")
+    p.add_argument("--default-budget-ms", type=float, default=150.0,
+                   help="default per-request deadline budget in ms when response_budget_ms is absent (default 150)")
+    p.add_argument("--schedule-trace-out", default=None,
+                   help="write JSONL scheduler trace events for theory-vs-actual timeline verification")
+    p.add_argument("--scheduler-overrides", default="{}",
+                   help="JSON overrides for RTOS PolicyConfig (e.g. ablation flags)")
     args = p.parse_args(argv)
     for name in ("hang_timeout", "request_timeout", "drain_timeout"):
         value = getattr(args, name)
@@ -136,6 +147,8 @@ def parse_args(argv=None):
             p.error(f"--{name.replace('_', '-')} must be finite and nonnegative")
     if args.capacity is not None and args.capacity < 1:
         p.error("--capacity must be positive")
+    if not 0 < args.default_budget_ms < float("inf"):
+        p.error("--default-budget-ms must be finite and positive")
     return args
 
 
@@ -274,7 +287,20 @@ def main(argv=None) -> None:
     if args.dry_run:
         print(resolved.report(), flush=True)
         return
-    engine = Engine(model, platform, resolved.engine_config())
+    sched_overrides = json.loads(args.scheduler_overrides) if args.scheduler_overrides else {}
+    engine = Engine(
+        model,
+        platform,
+        resolved.engine_config(
+            scheduler=args.scheduler,
+            scheduler_config=args.scheduler_config,
+            default_budget_ms=args.default_budget_ms,
+            schedule_trace_out=args.schedule_trace_out,
+            scheduler_overrides=sched_overrides,
+            model_name=args.model,
+            quantization=quantization if isinstance(quantization, str) else "bf16",
+        ),
+    )
     warmup = []
     if args.warmup:
         prepare, _, _ = model_cls.build_processors(args.checkpoint, **model_options)
@@ -304,6 +330,8 @@ def main(argv=None) -> None:
     options["metrics"] = engine_metrics is not None
     options["info"] = dict(_model_info(args, model, platform, quantization), capacity=args.capacity)
     options["request_timeout"] = args.request_timeout
+    options["scheduler"] = args.scheduler
+    options["default_budget_ms"] = args.default_budget_ms
     reader = ShmReader(register_cuda=platform.is_cuda)
     reader_lock = threading.Lock()
     ready = threading.Semaphore(0)
@@ -350,16 +378,34 @@ def main(argv=None) -> None:
 
         while True:
             try:
-                kind, request_id, robot, packed = pipe.recv()
+                item = pipe.recv()
             except (EOFError, OSError):
                 return
+            if len(item) == 5:
+                kind, request_id, robot, packed, meta = item
+            else:
+                kind, request_id, robot, packed = item
+                meta = None
             if kind == "ready":
                 ready.release()
+                continue
+            if kind == "disconnect":
+                disc_fn = getattr(engine, "disconnect_robot", None)
+                if callable(disc_fn):
+                    disc_s = meta.get("disconnected_at") if isinstance(meta, dict) else None
+                    disc_fn(robot, disconnected_at=disc_s)
                 continue
             try:
                 with reader_lock:
                     tensors = reader.unpack(packed)
-                future = engine.submit(PreparedRequest(tensors), robot=robot)
+                budget_ms = meta.get("budget_ms") if isinstance(meta, dict) else None
+                received_at = meta.get("received_at") if isinstance(meta, dict) else None
+                submit_kwargs: dict[str, Any] = {"robot": robot}
+                if budget_ms is not None:
+                    submit_kwargs["budget_ms"] = float(budget_ms)
+                if received_at is not None:
+                    submit_kwargs["arrival_s"] = float(received_at)
+                future = engine.submit(PreparedRequest(tensors), **submit_kwargs)
             except Exception as exc:  # noqa: BLE001
                 with send_lock:
                     pipe.send((request_id, INTERNAL_ERROR, repr(exc)))

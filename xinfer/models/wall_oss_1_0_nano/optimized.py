@@ -95,18 +95,25 @@ class OptimizedAction(nn.Module):
         self.modulations = mods[:, :, None].contiguous()
         self.host_steps = (times[1:] - times[:-1]).tolist()
         self.embed_weight = head.w1.weight[None].float().contiguous()
+        m = self.config.model
+        # Precompute zero-centered (1 + weight) RMSNorm scales for batched q/k norm without allocating inside capture.
+        self._q_norms_1 = {i: (self.layers[i].q_norm + 1.0).contiguous() for i in m.full_attention_layers}
+        self._k_norms_1 = {i: (self.layers[i].k_norm + 1.0).contiguous() for i in m.full_attention_layers}
         del self.projections
 
     def forward(self, x, prompt_kv, cos, sin, out):
-        """Euler flow over the action rows; writes ``out`` ``[1, H, D]`` FP32 (inputs as in ``WallOSS10Nano.denoise``).
+        """Euler flow over the action rows; writes ``out`` ``[B, H, D]`` FP32 (inputs as in ``WallOSS10Nano.denoise``).
 
         Args:
             x: The stage inputs.
-            prompt_kv: ``[full-attention layers, 2, 1, kv_heads, P, head_dim]`` BF16.
-            cos: FP32 ``[H, rotary_dim / 2]`` compact cosines of the action positions.
-            sin: FP32 ``[H, rotary_dim / 2]`` compact sines.
-            out: Output ``[1, H, D]`` FP32.
+            prompt_kv: ``[full-attention layers, 2, B, kv_heads, P, head_dim]`` BF16.
+            cos: FP32 ``[H, rotary_dim / 2]`` (B=1) or ``[B, H, rotary_dim / 2]`` (B>=2).
+            sin: FP32 ``[H, rotary_dim / 2]`` (B=1) or ``[B, H, rotary_dim / 2]`` (B>=2).
+            out: Output ``[B, H, D]`` FP32.
         """
+        if int(prompt_kv.shape[2]) > 1:
+            self._forward_batched(x, prompt_kv, cos, sin, out)
+            return
         c, ops, m = self.config, self.ops, self.config.model
         heads, kv_heads, d, eps = m.num_attention_heads, m.num_key_value_heads, m.head_dim, m.rms_norm_eps
         noise, dof = x["noise"].to(torch.float32), x["dof_mask"].to(torch.float32)
@@ -165,6 +172,95 @@ class OptimizedAction(nn.Module):
                     normed = branch
                 hidden = ops.gemm_glu_epilogue(normed[0], layer.gate_up)
                 branch = ops.gemm_epilogue(hidden, layer.down_t.t())[None]
+            normed, _, h = ops.gated_residual_modulated_rms_norm(h, branch, gate, eps=eps, **mod(mods, -1))
+            z = ops.flow_velocity_euler(z, normed, self.flow_head.action_proj_back.weight, self.host_steps[step],
+                                        dof_mask, padding, pinned, prefix)
+        out.copy_(z)
+
+    def _forward_batched(self, x, prompt_kv, cos, sin, out):
+        """Batched Euler flow (B >= 2) using zero-centered q/k norms and rope_full."""
+        c, ops, m = self.config, self.ops, self.config.model
+        heads, kv_heads, d, eps = m.num_attention_heads, m.num_key_value_heads, m.head_dim, m.rms_norm_eps
+        noise, dof = x["noise"].to(torch.float32), x["dof_mask"].to(torch.float32)
+        b, rows, p = int(prompt_kv.shape[2]), noise.shape[1], prompt_kv.shape[-2]
+        dof_mask = padding = pinned = prefix = None
+        if not x["dof_mask_all"]:
+            dof_mask, padding = dof, x["padding_action"].to(torch.float32) - noise
+        z = noise
+        if "rtc_actions" in x:
+            pinned = x["inference_delay"].reshape(b).to(torch.int32)
+            prefix = x["rtc_actions"].to(torch.float32)
+            row_idx = torch.arange(rows, device=noise.device)[None, :, None]
+            z = torch.where(row_idx < pinned[:, None, None], prefix, noise)
+        cache = torch.empty((*prompt_kv.shape[:-2], p + rows, prompt_kv.shape[-1]), dtype=prompt_kv.dtype,
+                            device=prompt_kv.device)
+        cache[..., :p, :].copy_(prompt_kv)
+        amask = x["action_mask"]
+        flash_mask = torch.cat([column_ranges(amask[bi : bi + 1]) for bi in range(b)], dim=0).contiguous()
+        start = torch.full((b,), p, dtype=torch.int32, device=noise.device)
+        full = m.full_attention_layers
+        mods_b = self.modulations.expand(-1, -1, b, -1).contiguous()
+        pinned_mods = mods_b[c.num_steps]
+        q_norms_1 = getattr(self, "_q_norms_1", None) or {
+            i: (self.layers[i].q_norm + 1.0).contiguous() for i in full
+        }
+        k_norms_1 = getattr(self, "_k_norms_1", None) or {
+            i: (self.layers[i].k_norm + 1.0).contiguous() for i in full
+        }
+
+        def mod(step_mods, j, name="modulation"):
+            if pinned is None:
+                return {name: step_mods[j]}
+            return {name: step_mods[j], f"pinned_{name}": pinned_mods[j], "pinned_rows": pinned}
+
+        for step in range(c.num_steps):
+            mods = mods_b[step]
+            h = ops.flow_input_embed(z, self.embed_weight, extra=dof)
+            branch = gate = None
+            for i, layer in enumerate(self.layers):
+                if i in full:
+                    if branch is None:
+                        normed, gate_in = ops.modulated_rms_norm(h, eps=eps, **mod(mods, 2 * i))
+                    else:
+                        normed, gate_in, h = ops.gated_residual_modulated_rms_norm(
+                            h, branch, gate, eps=eps, **mod(mods, 2 * i)
+                        )
+                    slot = full.index(i)
+                    keys, vals = cache[slot, 0], cache[slot, 1]
+                    qkv = ops.gemm_epilogue(normed.view(b * rows, -1), layer.qkv)
+                    q_raw, k_raw, v_raw, gate_raw = qkv.split(
+                        (heads * d, kv_heads * d, kv_heads * d, heads * d), dim=-1
+                    )
+                    q_normed = ops.rms_norm(q_raw.contiguous().view(b * rows * heads, d), q_norms_1[i], eps).view(
+                        b, rows, heads, d
+                    )
+                    k_normed = ops.rms_norm(k_raw.contiguous().view(b * rows * kv_heads, d), k_norms_1[i], eps).view(
+                        b, rows, kv_heads, d
+                    )
+                    q_rot, k_rot = ops.rope_full(q_normed, k_normed, cos, sin, m.rotary_dim)
+                    keys[:, :, p : p + rows, :].copy_(k_rot.transpose(1, 2))
+                    vals[:, :, p : p + rows, :].copy_(v_raw.view(b, rows, kv_heads, d).transpose(1, 2))
+                    o = ops.gated_kvcache_attention(
+                        q_rot, keys.transpose(1, 2), vals.transpose(1, 2), start, p,
+                        gate_raw.contiguous().view(b, rows, heads * d), flash_mask=flash_mask, scale=d ** -0.5,
+                    )
+                    mixed = ops.gemm_epilogue(o.reshape(b * rows, -1), layer.o_t.t()).view(b, rows, -1)
+                    normed, gate, h = ops.gated_residual_modulated_rms_norm(
+                        h, mixed, gate_in, eps=eps, **mod(mods, 2 * i + 1)
+                    )
+                elif branch is None:
+                    normed, gate_in = ops.modulated_rms_norm(h, eps=eps, **mod(mods, 2 * i))
+                    normed, gate, h = ops.gated_residual_modulated_rms_norm(
+                        h, normed, gate_in, eps=eps, **mod(mods, 2 * i + 1)
+                    )
+                else:
+                    gate = ops.identity_layer_norms_(
+                        h, branch, gate, eps=eps,
+                        **{**mod(mods, 2 * i, "input_modulation"), **mod(mods, 2 * i + 1, "post_modulation")},
+                    )
+                    normed = branch
+                hidden = ops.gemm_glu_epilogue(normed.view(b * rows, -1), layer.gate_up)
+                branch = ops.gemm_epilogue(hidden, layer.down_t.t()).view(b, rows, -1)
             normed, _, h = ops.gated_residual_modulated_rms_norm(h, branch, gate, eps=eps, **mod(mods, -1))
             z = ops.flow_velocity_euler(z, normed, self.flow_head.action_proj_back.weight, self.host_steps[step],
                                         dof_mask, padding, pinned, prefix)

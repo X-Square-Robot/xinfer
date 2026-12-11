@@ -33,9 +33,41 @@ class DeviceImageDecoder:
         ValueError: ``device`` has no device-image decoder.
     """
 
-    def __init__(self, device):
-        self._decode = jpeg_decoder_for(device)
+    def __init__(self, device, *, max_num_cpu_threads: int = 2):
+        self._decode = (jpeg_decoder_for(device, max_num_cpu_threads=max_num_cpu_threads)
+                        if max_num_cpu_threads != 2 else jpeg_decoder_for(device))
         self.device = self._decode.device
+
+    def decode_batch(self, inputs_list: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        """Decode and resize a batch of requests together in one platform JPEG submission."""
+        if len(inputs_list) <= 1:
+            return [self(inp) for inp in inputs_list]
+        per_req = [{k: v for k, v in inp.items() if isinstance(v, DeviceImage)} for inp in inputs_list]
+        jpeg_slots: list[tuple[int, str]] = []
+        jpeg_bufs: list[torch.Tensor] = []
+        for idx, imgs in enumerate(per_req):
+            for name, img in imgs.items():
+                if img.data.dim() == 1:
+                    jpeg_slots.append((idx, name))
+                    jpeg_bufs.append(img.data)
+        decoded = dict(zip(jpeg_slots, self._decode(jpeg_bufs))) if jpeg_bufs else {}
+        outs = [dict(inp) for inp in inputs_list]
+        groups: dict[tuple, list[tuple[int, str, torch.Tensor]]] = {}
+        for idx, imgs in enumerate(per_req):
+            for name, img in imgs.items():
+                view = (decoded[(idx, name)] if (idx, name) in decoded
+                        else _to_device(img.data, self.device).permute(2, 0, 1))
+                groups.setdefault((tuple(view.shape), view.dtype, img.sizes, img.resize), []).append((idx, name, view))
+        for items in groups.values():
+            img = per_req[items[0][0]][items[0][1]]
+            if len(items) == 1:
+                idx, name, view = items[0]
+                outs[idx][name] = _resize(view, img)
+            else:
+                resized = _resize(torch.stack([v for _, _, v in items], dim=0), img)
+                for (idx, name, _), out_view in zip(items, resized):
+                    outs[idx][name] = out_view
+        return outs
 
     def close(self) -> None:
         """Release the platform decoder's resources on its owning thread."""
@@ -60,10 +92,11 @@ class DeviceImageDecoder:
 
 
 def _resize(view: torch.Tensor, image: DeviceImage) -> torch.Tensor:
-    """``[3, H, W]`` uint8 → ``[h, w, 3]`` uint8 through ``image``'s resize steps."""
-    x = view.unsqueeze(0)
+    """``[3, H, W]`` (or ``[N, 3, H, W]``) uint8 → ``[h, w, 3]`` (or ``[N, h, w, 3]``) uint8."""
+    batched = view.dim() == 4
+    x = view if batched else view.unsqueeze(0)
     for (mode, antialias), size in zip(image.resize, image.sizes):
         if tuple(size) != tuple(x.shape[-2:]):
             x = F.interpolate(x.float(), size=tuple(size), mode=mode, antialias=antialias, align_corners=False)
             x = x.add_(0.5).floor_().clamp_(0, 255).to(torch.uint8)
-    return x[0].permute(1, 2, 0).contiguous()
+    return x.permute(0, 2, 3, 1).contiguous() if batched else x[0].permute(1, 2, 0).contiguous()
