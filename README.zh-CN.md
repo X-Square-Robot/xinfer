@@ -180,7 +180,7 @@ WALL-OSS-0.5 需要使用[内部 checkpoint 布局](docs/models/wall_oss_0_5.zh-
 | 任务 | 指南 |
 |---|---|
 | 部署 | [服务](docs/serving.zh-CN.md) · [配置](docs/configuration.zh-CN.md) · [监控指标](docs/metrics.zh-CN.md) |
-| 优化 | [算子](docs/kernels.zh-CN.md) · [RPU 算子](docs/rpu_ops.zh-CN.md) · [量化](docs/quantization.zh-CN.md) · [精度](docs/precision.zh-CN.md) · [性能剖析](docs/profiling.zh-CN.md) |
+| 优化 | [算子](docs/kernels.zh-CN.md) · [RPU 算子](docs/rpu_ops.zh-CN.md) · [量化](docs/quantization.zh-CN.md) · [精度](docs/precision.zh-CN.md) · [性能剖析](docs/profiling.zh-CN.md) · [实时调度器](docs/realtime_scheduler.zh-CN.md) |
 | 扩展 | [架构与设计](docs/design.zh-CN.md) · [模型接口](xinfer/models/interface.py) |
 
 ## 引用
