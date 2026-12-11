@@ -9,7 +9,7 @@ import pytest
 import torch
 import yaml
 
-from tests.unit.echo_model import EchoModel
+from echo_model import EchoModel
 from xinfer.engine.core import Engine, EngineConfig
 from xinfer.engine.scheduler import (
     ActiveDispatch,
