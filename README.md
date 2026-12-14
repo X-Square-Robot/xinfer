@@ -180,7 +180,7 @@ See the [benchmark guide](docs/benchmark.md) for commands and the [Nano validati
 | Task | Guides |
 |---|---|
 | Deploy | [Serving](docs/serving.md) · [Configuration](docs/configuration.md) · [Metrics](docs/metrics.md) |
-| Optimize | [Kernels](docs/kernels.md) · [RPU operators](docs/rpu_ops.md) · [Quantization](docs/quantization.md) · [Precision](docs/precision.md) · [Profiling](docs/profiling.md) |
+| Optimize | [Kernels](docs/kernels.md) · [RPU operators](docs/rpu_ops.md) · [Quantization](docs/quantization.md) · [Precision](docs/precision.md) · [Profiling](docs/profiling.md) · [Real-time scheduler](docs/realtime_scheduler.md) |
 | Extend | [Architecture and design](docs/design.md) · [Model interface](xinfer/models/interface.py) |
 
 ## Citation
