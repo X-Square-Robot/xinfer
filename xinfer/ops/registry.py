@@ -495,15 +495,29 @@ class OpRegistry:
                      for name, impls in self._impls.items()}
         selections = {}
         for name, spec in self._specs.items():
+            candidates = supported[name]
+            source_pinned = spec.fallback is not None and spec.fallback[0] in backends
+            if name not in backends and not source_pinned:
+                fallback_candidates = supported.get(spec.fallback[0], ()) if spec.fallback is not None else ()
+                if not candidates and not fallback_candidates:
+                    continue
+                if reference_only:
+                    selected = _pick(candidates, REFERENCE_BACKEND)
+                    if selected is None:
+                        raise RuntimeError(
+                            f"operator {name!r} has no reference implementation supporting {platform.name}"
+                        )
+                    selections[name] = selected
+                    continue
             pin = backends.get(name, REFERENCE_BACKEND if reference_only else None)
-            selected = _pick(supported[name], pin)
+            selected = _pick(candidates, pin)
             if spec.fallback is not None:
                 source, adapter = spec.fallback
                 inherited = name not in backends and source in backends
                 packed = _pick(supported.get(source, []), backends[source] if inherited else pin)
                 if packed is not None:
                     if inherited:
-                        selected = next((i for i in supported[name] if i.name == packed.name), None)
+                        selected = next((i for i in candidates if i.name == packed.name), None)
                     needs_fallback = selected is None or selected.backend == REFERENCE_BACKEND
                     if needs_fallback and packed.backend != REFERENCE_BACKEND:
                         selected = replace(packed, op=name, function=partial(adapter, packed.function))

@@ -359,3 +359,21 @@ def test_rpu_reference_exclusion_preserves_other_and_custom_platforms(device_typ
                              execution_model="explicit-completion"),
     )
     assert reg.build_table(explicit_rpu).report() == []
+
+
+def test_split_fallback_coexists_with_reference_free_and_rpu_platforms():
+    reg = OpRegistry()
+    reg.define(OpSpec("packed", "packed(x) -> x", lambda x: x))
+    reg.define(OpSpec("split", "split(x) -> (x, x)", lambda x: (x, x),
+                      fallback=("packed", lambda fn, x: (fn(x), fn(x)))))
+    reg.define(OpSpec("prepare", "prepare(ctx) -> ctx"))
+    reg.add("prepare", lambda ctx: ctx, backend="rpu", platforms=("rpu",),
+            contract=Contract(numerics="unqualified", graph_safe=False))
+    reg.add("packed", lambda x: x + 1, backend="cuda", library="kernels", platforms=("cuda",), contract=TOL)
+
+    rpu_table = reg.build_table(_platform("rpu", None, "rpu"))
+    assert [row["op"] for row in rpu_table.report()] == ["prepare"]
+    cuda_table = reg.build_table(_platform())
+    assert {row["op"] for row in cuda_table.report()} == {"packed", "split"}
+    assert cuda_table.selection("split").name == "cuda:kernels"
+    assert cuda_table.split(2) == (3, 3)

@@ -30,6 +30,7 @@ def isolated_backend(monkeypatch):
         registry.define(ops.registry.spec(name))
     package = ModuleType("kernels")
     monkeypatch.setattr(registry_module, "registry", registry)
+    monkeypatch.setattr(registry_module, "BUILTIN_MODULES", ())
     monkeypatch.setattr(_support, "xc", package)
     monkeypatch.setattr(_support, "bridge", lambda name: None)
 
