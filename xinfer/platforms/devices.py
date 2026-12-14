@@ -49,7 +49,7 @@ def graph_api_for(device):
     )
 
 
-def jpeg_decoder_for(device):
+def jpeg_decoder_for(device, *, max_num_cpu_threads: int = 2):
     """Create the selected platform's JPEG decoder, loading no other platform's codec.
 
     The decoder has a canonical, indexed ``device``, is called with a list of CPU uint8 JPEG tensors,
@@ -68,7 +68,8 @@ def jpeg_decoder_for(device):
     if device.type == "cuda":
         from xinfer.platforms.cuda import CudaJpegDecoder
 
-        return CudaJpegDecoder(device)
+        return (CudaJpegDecoder(device, max_num_cpu_threads=max_num_cpu_threads)
+                if max_num_cpu_threads != 2 else CudaJpegDecoder(device))
     from xinfer.platforms.npu import NpuJpegDecoder
 
     return NpuJpegDecoder(device)

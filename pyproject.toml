@@ -14,6 +14,7 @@ dependencies = [
     "numpy>=1.24",
     "torch>=2.4",
     "safetensors>=0.4",
+    "pyyaml>=6",
 ]
 
 [project.optional-dependencies]
@@ -73,7 +74,7 @@ license-files = ["LICENSE", "NOTICE"]
 "xinfer.ops.backends.rpu" = ["src/*", "src/**/*"]
 
 [tool.setuptools.package-data]
-xinfer = ["tuned/*/*.json", "ops/backends/cuda/xinfer_kernels.so"]
+xinfer = ["tuned/*/*.json", "config/realtime/*/*.yaml", "ops/backends/cuda/xinfer_kernels.so"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
