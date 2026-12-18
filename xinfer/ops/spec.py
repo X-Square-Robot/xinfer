@@ -51,8 +51,11 @@ class OpSpec:
         name: operator name; layers access the selected implementation as ``table.<name>``.
         signature: human-readable call signature with shapes and dtypes (documentation only, not parsed).
         reference: the reference implementation that defines the semantics, or None when no reference exists.
+        fallback: optional source operator and adapter. Binding the selected source callable to the
+            adapter's first argument implements this operator.
     """
 
     name: str
     signature: str
     reference: Callable | None = None
+    fallback: tuple[str, Callable] | None = None

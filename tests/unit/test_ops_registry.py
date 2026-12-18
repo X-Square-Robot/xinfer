@@ -74,8 +74,11 @@ def cuda_ops(tmp_path, monkeypatch):
     import sys
 
     reg = _registry()
-    monkeypatch.setattr(importlib.import_module("xinfer.ops.registry"), "registry", reg)
-    monkeypatch.setattr(importlib.import_module("xinfer.ops.registry"), "BUILTIN_MODULES", ())
+    registry_module = importlib.import_module("xinfer.ops.registry")
+    monkeypatch.setattr(registry_module, "registry", reg)
+    # This fixture defines only double/triple; real backend operators belong to
+    # the production registry, regardless of which tests imported them first.
+    monkeypatch.setattr(registry_module, "BUILTIN_MODULES", ())
     (tmp_path / "cuda_ops.py").write_text(BACKEND)
     monkeypatch.syspath_prepend(str(tmp_path))
     yield reg
@@ -135,6 +138,50 @@ def test_the_process_wide_registry_loads_the_plugins_before_it_selects(cuda_ops,
     monkeypatch.setattr(other, "load_plugins", lambda: loaded.append(False))
     other.build_table(_platform())
     assert loaded == [True]
+
+
+def test_legacy_attention_plugin_loads_before_cpu_platform_filter(tmp_path, monkeypatch):
+    import importlib
+    import importlib.metadata
+    import sys
+
+    module_name = "legacy_attention_plugin"
+    (tmp_path / f"{module_name}.py").write_text(
+        """from xinfer.ops import register
+
+@register("causal_attention", backend="legacy-attention", platforms=("cuda",))
+def causal_attention(q, k, v, *, scale=None):
+    return q
+
+@register("prefix_kvcache_attention", backend="legacy-attention", platforms=("cuda",))
+def prefix_kvcache_attention(q, k_cache, v_cache, prefix_len, new_pos, *, flash_mask=None, scale=None):
+    return q.flatten(-2)
+"""
+    )
+    distribution_path = tmp_path / "legacy_attention_plugin-1.0.dist-info"
+    distribution_path.mkdir()
+    (distribution_path / "entry_points.txt").write_text(f"[xinfer.ops]\nlegacy_attention_plugin = {module_name}\n")
+    distribution = importlib.metadata.Distribution.at(distribution_path)
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda group: distribution.entry_points.select(group=group))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delenv("XINFER_LEGACY_ATTENTION_PLUGIN", raising=False)
+
+    reg = OpRegistry()
+    names = ("causal_attention", "prefix_kvcache_attention")
+    for name in names:
+        reg.define(ops.registry.spec(name))
+    registry_module = importlib.import_module("xinfer.ops.registry")
+    monkeypatch.setattr(registry_module, "registry", reg)
+    monkeypatch.setattr(registry_module, "BUILTIN_MODULES", ())
+
+    try:
+        cpu = reg.build_table(_platform("cpu", None, "cpu"))
+        cuda = reg.build_table(_platform())
+        assert module_name in sys.modules
+        assert [cpu.selection(name).backend for name in names] == ["reference", "reference"]
+        assert [cuda.selection(name).backend for name in names] == ["legacy-attention", "legacy-attention"]
+    finally:
+        sys.modules.pop(module_name, None)
 
 
 def test_an_implementation_takes_the_parameters_of_its_reference():
@@ -312,3 +359,21 @@ def test_rpu_reference_exclusion_preserves_other_and_custom_platforms(device_typ
                              execution_model="explicit-completion"),
     )
     assert reg.build_table(explicit_rpu).report() == []
+
+
+def test_split_fallback_coexists_with_reference_free_and_rpu_platforms():
+    reg = OpRegistry()
+    reg.define(OpSpec("packed", "packed(x) -> x", lambda x: x))
+    reg.define(OpSpec("split", "split(x) -> (x, x)", lambda x: (x, x),
+                      fallback=("packed", lambda fn, x: (fn(x), fn(x)))))
+    reg.define(OpSpec("prepare", "prepare(ctx) -> ctx"))
+    reg.add("prepare", lambda ctx: ctx, backend="rpu", platforms=("rpu",),
+            contract=Contract(numerics="unqualified", graph_safe=False))
+    reg.add("packed", lambda x: x + 1, backend="cuda", library="kernels", platforms=("cuda",), contract=TOL)
+
+    rpu_table = reg.build_table(_platform("rpu", None, "rpu"))
+    assert [row["op"] for row in rpu_table.report()] == ["prepare"]
+    cuda_table = reg.build_table(_platform())
+    assert {row["op"] for row in cuda_table.report()} == {"packed", "split"}
+    assert cuda_table.selection("split").name == "cuda:kernels"
+    assert cuda_table.split(2) == (3, 3)

@@ -32,8 +32,9 @@ models = [
 gpu-image = [
     "nvidia-nvimgcodec-cu13>=0.10",
 ]
-# Native operator libraries use TVM-FFI. CUDA builds need CMake, the CUDA toolkit and CUTLASS (docs/kernels.md);
-# RPU runtime builds need the external Rhino Launch SDK (docs/rpu_ops.md).
+# Native operator libraries use TVM-FFI. CUDA and Ascend builds need CMake and their hardware toolchains
+# (docs/kernels.md, xinfer/ops/backends/ascend/src/README.md); RPU runtime builds need the external Rhino Launch SDK
+# (docs/rpu_ops.md).
 kernels = [
     "apache-tvm-ffi>=0.1",
 ]
@@ -73,7 +74,8 @@ license-files = ["LICENSE", "NOTICE"]
 "xinfer.ops.backends.rpu" = ["src/*", "src/**/*"]
 
 [tool.setuptools.package-data]
-xinfer = ["tuned/*/*.json", "ops/backends/cuda/xinfer_kernels.so"]
+xinfer = ["tuned/*/*.json", "ops/backends/cuda/xinfer_kernels.so", "ops/backends/ascend/xinfer_kernels_ascend.so",
+          "ops/backends/ascend/src/third_party/tilelang/LICENSE"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -86,6 +88,8 @@ markers = [
 [tool.ruff]
 line-length = 120
 target-version = "py310"
+# Keep the device generators and vendored native sources outside package linting.
+extend-exclude = ["xinfer/ops/backends/ascend/src"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W"]
@@ -93,3 +97,7 @@ select = ["E", "F", "W"]
 [tool.ruff.lint.per-file-ignores]
 # Markdown tables in the module docstrings
 "xinfer/ops/backends/cuda/attn.py" = ["E501"]
+# Preserve the existing CANN launch adapters' descriptor names and callable tables.
+"xinfer/ops/backends/ascend/_cann_primitives.py" = ["E741"]
+"xinfer/ops/backends/ascend/cann_projection.py" = ["E731"]
+"xinfer/ops/backends/ascend/core.py" = ["F841"]
