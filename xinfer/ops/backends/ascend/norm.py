@@ -244,9 +244,27 @@ add_zero_centered_rms_norm.bind = _bind_add_zero_centered_rms_norm
 
 
 def _modulated_supported(x, modulation, eps, pinned_modulation=None, pinned_rows=None):
-    """The check receives the operator's own parameter names, so a keyword call resolves here too."""
-    return (_npu_same_device(x, modulation) and modulation.shape[0] == x.shape[0]
-            and modulation.shape[-1] == 3 * x.shape[-1])
+    """Each action kernel processes one fixed tile per batch item, with no runtime strides."""
+    if (x.ndim != 3 or x.shape[0] == 0 or x.shape[1:] != (16, 1024)
+            or x.dtype != torch.bfloat16 or not x.is_contiguous()
+            or modulation.shape != (x.shape[0], 3072) or modulation.dtype != torch.float32
+            or not modulation.is_contiguous() or not _npu_same_device(x, modulation)):
+        return False
+    if pinned_rows is None:
+        return pinned_modulation is None
+    return (pinned_modulation is not None and _npu_same_device(x, pinned_modulation, pinned_rows)
+            and pinned_modulation.shape == modulation.shape and pinned_modulation.dtype == torch.float32
+            and pinned_modulation.is_contiguous() and pinned_rows.shape == (x.shape[0],)
+            and pinned_rows.dtype == torch.int32 and pinned_rows.is_contiguous())
+
+
+def _gated_supported(residual, branch, branch_gate, modulation, eps, pinned_modulation=None, pinned_rows=None):
+    # The unpinned kernel reads one shared gate. The pinned kernel reads a gate per token.
+    return (_modulated_supported(residual, modulation, eps, pinned_modulation, pinned_rows)
+            and _npu_same_device(residual, branch, branch_gate)
+            and branch.shape == residual.shape and branch.dtype == residual.dtype and branch.is_contiguous()
+            and branch_gate.shape == (residual.shape[0], 1 if pinned_rows is None else 16, 1024)
+            and branch_gate.dtype == residual.dtype and branch_gate.is_contiguous())
 
 
 _identity_operands = {}  # (device, pinned) -> (zero residual [1, 16, 1024], one branch gate)
@@ -281,11 +299,7 @@ def _modulated_identity_operands(x, pinned):
           version=VERSION)
 @partial(reference_modulated_rms_norm, check=_modulated_supported)
 def modulated_rms_norm(x, modulation, eps, pinned_modulation=None, pinned_rows=None):
-    if (x.dim() == 3 and modulation.dim() == 2
-            and x.shape[0] in (1, 2, 4) and tuple(x.shape[1:]) == (16, 1024)
-            and tuple(modulation.shape) == (x.shape[0], 3072)
-            and x.dtype == torch.bfloat16 and modulation.dtype == torch.float32
-            and x.is_contiguous() and modulation.is_contiguous()):
+    if x.dim() == 3 and x.shape[0] in (1, 2, 4):
         zeros, ones = _modulated_identity_operands(
             x, pinned_modulation is not None or pinned_rows is not None)
         out, gate, _ = _adarms(x, modulation, float(eps), True,
@@ -299,10 +313,7 @@ def modulated_rms_norm(x, modulation, eps, pinned_modulation=None, pinned_rows=N
 @register("gated_residual_modulated_rms_norm", backend="ascend", priority=PRIORITY, platforms=PLATFORMS,
           requires=xc if _adarms is not None else None,
           version=VERSION)
-@partial(reference_gated_residual_modulated_rms_norm,
-         check=lambda residual, branch, branch_gate, modulation, eps, pinned_modulation=None, pinned_rows=None:
-         _npu_same_device(residual, branch, branch_gate, modulation)
-         and modulation.shape[0] == residual.shape[0] and modulation.shape[-1] == 3 * residual.shape[-1])
+@partial(reference_gated_residual_modulated_rms_norm, check=_gated_supported)
 def gated_residual_modulated_rms_norm(residual, branch, branch_gate, modulation, eps,
                                       pinned_modulation=None, pinned_rows=None):
     # The same entry as modulated_rms_norm: with residual and branch_gate it normalizes the gated sum and returns
@@ -318,9 +329,8 @@ def gated_residual_modulated_rms_norm(residual, branch, branch_gate, modulation,
 @partial(reference_identity_layer_norms_,
          check=lambda residual, branch, branch_gate, input_modulation, post_modulation, eps,
          pinned_input_modulation=None, pinned_post_modulation=None, pinned_rows=None:
-         _npu_same_device(residual, branch, branch_gate, input_modulation, post_modulation)
-         and input_modulation.shape == post_modulation.shape
-         and input_modulation.shape[-1] == 3 * residual.shape[-1])
+         _gated_supported(residual, branch, branch_gate, input_modulation, eps, pinned_input_modulation, pinned_rows)
+         and _modulated_supported(residual, post_modulation, eps, pinned_post_modulation, pinned_rows))
 def identity_layer_norms_(residual, branch, branch_gate, input_modulation, post_modulation, eps,
                           pinned_input_modulation=None, pinned_post_modulation=None, pinned_rows=None):
     gate = torch.empty_like(branch_gate)

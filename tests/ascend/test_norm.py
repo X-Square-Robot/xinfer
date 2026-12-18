@@ -38,7 +38,8 @@ def test_identity_norm_keeps_inplace_rows_and_shared_scalar_options(monkeypatch,
     monkeypatch.setattr(_native, "core_library", lambda: object())
     calls = []
     monkeypatch.setattr(core, "_launch", lambda library, name, tensors, scalars: calls.append((name, tensors)))
-    residual, branch, gate, previous = (torch.ones(2, 16, 1024, dtype=torch.bfloat16) for _ in range(4))
+    residual, branch = (torch.ones(2, 16, 1024, dtype=torch.bfloat16) for _ in range(2))
+    gate, previous = (torch.ones(2, 1, 1024, dtype=torch.bfloat16) for _ in range(2))
     modulation = torch.ones(2, 3072)
     core.double_adarmsnorm_gated_residual_inplace(residual, branch, gate, previous,
                                                 modulation, modulation, 1e-6)
@@ -48,6 +49,28 @@ def test_identity_norm_keeps_inplace_rows_and_shared_scalar_options(monkeypatch,
         assert tensors[0].data_ptr() == tensors[3].data_ptr() == residual[index].data_ptr()
         assert tensors[1].data_ptr() == tensors[4].data_ptr() == branch[index].data_ptr()
         assert tensors[5].data_ptr() == gate[index].data_ptr()
+
+
+def test_action_norm_checks_gate_layout_and_pinned_operands(monkeypatch):
+    from xinfer.ops.backends.ascend import norm
+
+    monkeypatch.setattr(norm, "_npu_same_device", lambda first, *rest: all(t.device == first.device for t in rest))
+    x = torch.ones(2, 16, 1024, dtype=torch.bfloat16)
+    gate = torch.ones(2, 1, 1024, dtype=torch.bfloat16)
+    mod = torch.ones(2, 3072)
+    counts = torch.tensor([1, 3], dtype=torch.int32)
+    accepts = norm._gated_supported
+    assert accepts(x, x, gate, mod, 1e-6)
+    assert accepts(x, x, x, mod, 1e-6, mod, counts)
+    assert not accepts(x, x, x, mod, 1e-6)
+    assert not accepts(x, x, gate, mod, 1e-6, mod, counts)
+    assert not accepts(x, x, gate.float(), mod, 1e-6)
+    assert not accepts(x, x.transpose(1, 2).contiguous().transpose(1, 2), gate, mod, 1e-6)
+    assert not accepts(x, x, gate, mod.bfloat16(), 1e-6)
+    assert not accepts(x, x, x, mod, 1e-6, mod.bfloat16(), counts)
+    assert not accepts(x, x, x, mod, 1e-6, mod, counts.long())
+    assert not accepts(x, x, x, mod, 1e-6, mod, counts[:1])
+    assert not accepts(x, x, x, mod, 1e-6, None, counts)
 
 
 def test_ascend_norm_binding_preserves_the_layer_threshold(monkeypatch):

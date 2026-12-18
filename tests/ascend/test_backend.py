@@ -384,6 +384,39 @@ def test_the_2b_exports_receive_the_opspec_arguments_and_are_passed_through(isol
     assert seen["gated_delta_net"][6:10] == (16, 16, 128, 128)
 
 
+@pytest.mark.parametrize("rows,width,pinned", [(8, 1024, False), (32, 1024, True), (16, 512, True)])
+def test_action_norms_fall_back_before_launch_for_other_geometries(isolated_backend, monkeypatch, rows, width, pinned):
+    registry, package, load = isolated_backend
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a fixed 16 x 1024 kernel received a different layout")
+
+    package.Adarmsnorm = lambda: unexpected
+    package.double_adarmsnorm_gated_residual_inplace = unexpected
+    load()
+    from xinfer.ops.backends.ascend import norm
+
+    monkeypatch.setattr(norm, "_npu_same_device", lambda *args: True)
+    names = ("modulated_rms_norm", "gated_residual_modulated_rms_norm", "identity_layer_norms_")
+    table = registry.build_table(_platform(), backends={name: "ascend:kernels" for name in names})
+    residual = torch.ones(2, rows, width, dtype=torch.bfloat16)
+    branch = torch.full_like(residual, 2)
+    gate = torch.ones(2, rows if pinned else 1, width, dtype=torch.bfloat16)
+    mod = torch.zeros(2, 3 * width)
+    counts = torch.tensor([1, 3], dtype=torch.int32) if pinned else None
+    fixed = torch.ones_like(mod) if pinned else None
+    args = (residual, branch, gate, mod, 1e-6, fixed, counts)
+    torch.testing.assert_close(table.gated_residual_modulated_rms_norm(*args),
+                               ops.reference.gated_residual_modulated_rms_norm(*args))
+    plain = (residual, mod, 1e-6, fixed, counts)
+    torch.testing.assert_close(table.modulated_rms_norm(*plain), ops.reference.modulated_rms_norm(*plain))
+    expected_r, expected_b = residual.clone(), branch.clone()
+    double_args = (gate, mod, mod, 1e-6, fixed, fixed, counts)
+    expected_gate = ops.reference.identity_layer_norms_(expected_r, expected_b, *double_args)
+    actual_gate = table.identity_layer_norms_(residual, branch, *double_args)
+    torch.testing.assert_close((actual_gate, residual, branch), (expected_gate, expected_r, expected_b))
+
+
 def test_explicit_operator_exports_run_without_optional_cann_dependencies(isolated_backend, monkeypatch):
     from functools import wraps
 

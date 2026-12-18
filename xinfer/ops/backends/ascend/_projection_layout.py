@@ -55,7 +55,8 @@ def qkv_rope_split(x, weight, bias, cos, sin, num_heads, head_dim, projection):
 
 def gemm_split(x, weight, split_size, row_scale, projection):
     """The existing fused projection/row-mask/split route, or None for an unsupported call."""
-    if x.dim() != 2 or row_scale is None:
+    # Both ZBA kernels write 6144 and 2080 columns. Only the row count is passed at launch.
+    if x.dim() != 2 or row_scale is None or split_size != 6144:
         return None
     if finishbf16.enabled("zba"):
         split = finishbf16.zbasplit_bf16(x, weight, row_scale, split_size)

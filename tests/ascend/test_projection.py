@@ -61,6 +61,26 @@ def test_expanded_rotary_tables_are_shared_only_while_sources_are_valid():
     torch.testing.assert_close(second[0], torch.full((5, 8), 0.5), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("split_size", [4096, 7168])
+def test_other_split_points_bypass_both_fixed_width_kernels(monkeypatch, split_size):
+    from xinfer.ops.backends.ascend import _projection_layout as layout, gemm
+
+    def unexpected(*args):
+        pytest.fail("a fixed-width ZBA path was selected for a different split")
+
+    monkeypatch.setattr(layout.finishbf16, "enabled", lambda family: True)
+    monkeypatch.setattr(layout.finishbf16, "zbasplit_bf16", unexpected)
+    monkeypatch.setattr(layout.projection_norm_epilogue, "enabled", lambda family: True)
+    monkeypatch.setattr(gemm, "cann_projection", SimpleNamespace(accumulator=unexpected))
+    monkeypatch.setattr(gemm, "gemm_epilogue", reference.gemm_epilogue)
+    x = torch.tensor([[1.0], [2.0]], dtype=torch.bfloat16)
+    weight = torch.ones(8224, 1, dtype=x.dtype)
+    scale = torch.tensor([1.0, 0.0])
+    left, right = gemm.gemm_split(x, weight, split_size, row_scale=scale)
+    assert left.shape == (2, split_size) and right.shape == (2, 8224 - split_size)
+    torch.testing.assert_close(torch.cat((left, right), dim=1), reference.gemm_epilogue(x, weight, row_scale=scale))
+
+
 def test_fused_projection_execution_errors_do_not_fall_back(monkeypatch):
     from xinfer.ops.backends.ascend import _projection_layout as layout
 
@@ -71,7 +91,7 @@ def test_fused_projection_execution_errors_do_not_fall_back(monkeypatch):
 
     monkeypatch.setattr(layout.finishbf16, "zbasplit_bf16", fail)
     with pytest.raises(RuntimeError, match="launch failed"):
-        layout.gemm_split(torch.ones(5, 16), torch.ones(48, 16), 32, torch.ones(5), None)
+        layout.gemm_split(torch.ones(5, 16), torch.ones(8224, 16), 6144, torch.ones(5), None)
 
 
 def test_composite_projection_does_not_activate_previously_unselected_fusions(monkeypatch):
@@ -102,6 +122,63 @@ def test_untuned_qkv_layout_uses_reference():
     actual = gemm.qkv_norm_split(packed, q_weight, k_weight, 2, 1, 2, 1e-6)
     for result, reference_value in zip(actual, expected):
         torch.testing.assert_close(result, reference_value, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("typed", [True, False], ids=["tvm-ffi", "ctypes"])
+def test_qkv_split_with_fp32_weights_uses_separate_query_and_gate(monkeypatch, typed):
+    from xinfer.ops.backends.ascend import gemm
+
+    rows = 3
+    packed = torch.randn(1, rows, 5120, generator=torch.Generator().manual_seed(42)).bfloat16()
+    q_weight = torch.arange(256, dtype=torch.float32) / 256
+    k_weight = -q_weight
+    expected = reference.qkv_norm_split(packed, q_weight, k_weight, 8, 2, 256, 1e-6)
+    q_gate, key, value = packed[0].split((4096, 512, 512), dim=-1)
+    query, gate = q_gate.view(rows, 8, 2, 256).unbind(2)
+    accumulator = torch.cat((query.flatten(1), key, value, gate.flatten(1)), dim=1).float()
+    operands = []
+    calls = []
+
+    def write_outputs():
+        q, g, k, v = operands[:4]
+        for output, tokens in zip((q, k, v), expected[:3]):
+            assert output.is_contiguous() and output.shape == tokens.transpose(1, 2).shape
+            output.copy_(tokens.transpose(1, 2))
+        assert g.is_contiguous() and g.shape == expected[3].shape
+        g.copy_(expected[3])
+
+    def launch(name, tensors, scalars):
+        assert name == "gemm_qkv_2b_norm_gate_cache_bnsdq"
+        assert len(tensors) == 9 and scalars == (rows, rows, 0)
+        acc, q_factor, k_factor, cos, sin = tensors[4:]
+        torch.testing.assert_close(acc, accumulator, rtol=0, atol=0)
+        assert torch.equal(q_factor, q_weight + 1) and torch.equal(k_factor, k_weight + 1)
+        assert cos[:rows].eq(1).all() and sin[:rows].eq(0).all()
+        operands.extend(tensors)
+        if typed:
+            calls.append("typed")
+            write_outputs()
+        return typed
+
+    def raw(*args):
+        calls.append("raw")
+        assert [arg.value for arg in args[:9]] == [tensor.data_ptr() for tensor in operands]
+        assert [arg.value for arg in args[9:]] == [rows, rows, 0, 123]
+        write_outputs()
+        return 0
+
+    runtime = SimpleNamespace(is_current_stream_capturing=lambda: False,
+                              current_stream=lambda device: SimpleNamespace(npu_stream=123))
+    monkeypatch.setattr(torch, "npu", runtime, raising=False)
+    monkeypatch.setattr(_native, "launch_kernel", launch)
+    monkeypatch.setattr(gemm, "_qkv_2b_tail", (raw, None))
+    monkeypatch.setattr(gemm, "_qkv_2b_tables", {})
+    monkeypatch.setattr(gemm, "_qkv_2b_factors", {})
+    monkeypatch.setattr(gemm, "_qkv_2b_warmed", False)
+    actual = gemm.qkv_norm_split(packed, q_weight, k_weight, 8, 2, 256, 1e-6)
+    assert calls == (["typed"] if typed else ["raw"])
+    assert all(t.transpose(1, 2).is_contiguous() for t in actual[:3])
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("fused_first", [False, True], ids=["packed-first", "head-major-first"])

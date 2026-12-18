@@ -214,24 +214,17 @@ def _qkv_2b_identity_tables(device):
 
 
 def _qkv_2b_split(packed, q_weight, k_weight, tail):
-    """The WALL-OSS-1.0-Nano prefill split through the 2b-qkv fused tail (one AOT launch).
+    """Run the Nano prefill split through the fused QKV cache kernel.
 
-    The tail kernel takes its rows as a runtime parameter and fuses the per-head RMS
-    norm, the (1 + w) factors, the 64-dim partial rotary, the head-major K/V append and
-    the packed [Q | gate] return. The prefill chunk order -- each head's [q_h | gate_h]
-    side by side, then K, then V -- is permuted into the accumulator layout the kernel
-    reads, and identity rotation tables (cos = 1, sin = 0) neutralize its in-kernel
-    rotary: ``z * 1 - partner * 0`` is exact, so the split returns unrotated values for
-    the model's own ``rope_full``. Measured ~202us per call against ~516us for the
-    replace kernel, with the outputs a single rounding apart (2 flips of 1.19M).
+    Reorder interleaved Q/gate heads into the kernel's [Q | K | V | gate] accumulator.
+    Identity rotation leaves RoPE to the model. The kernel writes head-major Q/K/V
+    and a separate token-major gate, so only Q/K/V need a transpose.
     """
     global _qkv_2b_warmed
-    import ctypes
 
     rows = int(packed.shape[1])
     if not 0 < rows <= 2048:
         return None
-    call, get_error = tail
     if torch.npu.is_current_stream_capturing() and not _qkv_2b_warmed:
         raise RuntimeError("warm up the fused 2B QKV split on this stream before graph capture")
     ones, zeros = _qkv_2b_identity_tables(packed.device)
@@ -244,36 +237,17 @@ def _qkv_2b_split(packed, q_weight, k_weight, tail):
     head[:, 8:10] = source[:, 16:18]
     head[:, 10:12] = source[:, 18:20]
     head[:, 12:20] = source[:, 1:16:2]
-    q_out = torch.empty((rows, 4096), dtype=torch.bfloat16, device=packed.device)
-    k_cache = torch.empty((2, rows, 256), dtype=torch.bfloat16, device=packed.device)
-    v_cache = torch.empty((2, rows, 256), dtype=torch.bfloat16, device=packed.device)
-    # the single library's TVM-FFI face serves first (the unified launch boundary); the
-    # ctypes launcher of the family library is the fallback below
-    if _native.launch_kernel("gemm_qkv_2b_norm_gate_cache_bnsdq",
-                             (q_out, k_cache, v_cache, accumulator, q_factor, k_factor,
-                              ones, zeros), (rows, rows, 0)):
-        _qkv_2b_warmed = True
-        q = q_out[:, :2048].view(rows, 8, 256).unsqueeze(0)
-        k = k_cache.transpose(0, 1).unsqueeze(0).contiguous()
-        v = v_cache.transpose(0, 1).unsqueeze(0).contiguous()
-        gate = q_out[:, 2048:].reshape(1, rows, 2048)
-        return q, k, v, gate
-    stream = ctypes.c_void_p(torch.npu.current_stream(packed.device).npu_stream)
-    status = call(ctypes.c_void_p(q_out.data_ptr()), ctypes.c_void_p(k_cache.data_ptr()),
-                  ctypes.c_void_p(v_cache.data_ptr()), ctypes.c_void_p(accumulator.data_ptr()),
-                  ctypes.c_void_p(q_factor.data_ptr()), ctypes.c_void_p(k_factor.data_ptr()),
-                  ctypes.c_void_p(ones.data_ptr()), ctypes.c_void_p(zeros.data_ptr()),
-                  rows, rows, 0, stream)
+    q = packed.new_empty((1, 8, rows, 256))
+    gate = packed.new_empty((1, rows, 2048))
+    k = packed.new_empty((1, 2, rows, 256))
+    v = torch.empty_like(k)
+    tensors = (q, gate, k, v, accumulator, q_factor, k_factor, ones, zeros)
+    scalars = (rows, rows, 0)
+    if not _native.launch_kernel("gemm_qkv_2b_norm_gate_cache_bnsdq", tensors, scalars):
+        _native.launch(tail, tensors, scalars)
     _qkv_2b_warmed = True
-    if status != 0:
-        message = get_error()
-        detail = message.decode("utf-8", "replace") if message else "unknown failure"
-        raise RuntimeError(f"gemm_qkv_2b_norm_gate_cache: {detail}")
-    q = q_out[:, :2048].view(rows, 8, 256).unsqueeze(0)
-    k = k_cache.transpose(0, 1).unsqueeze(0).contiguous()
-    v = v_cache.transpose(0, 1).unsqueeze(0).contiguous()
-    gate = q_out[:, 2048:].reshape(1, rows, 2048)
-    return q, k, v, gate
+    # Keep the head-major storage for the following RoPE kernel.
+    return q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), gate
 
 
 def _ft_qkv_factor_pair(q_weight, k_weight):
