@@ -40,58 +40,30 @@ def rope_full(q, k, cos, sin, rotary_dim):
         from xinfer.ops.backends.ascend.rope_d64_bhsd import rope_d64_bhsd as _rope_bhsd
     except (ImportError, OSError):
         _rope_bhsd = None
-    # The public tensors are token-major views of the native head-major storage.
-    if (_rope_bhsd is not None
-            and int(rotary_dim) == 64
-            and q.ndim == 4 and k.ndim == 4
-            and q.shape[2] == 8 and q.shape[-1] == 256
-            and (q.shape[0] * q.shape[1]) % 8 == 0
-            and tuple(k.shape) == (q.shape[0], q.shape[1], 2, 256)
-            and q.dtype == k.dtype == torch.bfloat16
-            and q.device.type == "npu" and k.device == q.device
-            and q.transpose(1, 2).is_contiguous() and k.transpose(1, 2).is_contiguous()
-            and torch.is_tensor(cos) and cos.dtype == torch.float32
-            and cos.dim() == 3 and cos.shape[-1] == 32
-            and cos.shape[-2] == q.shape[0] * q.shape[1]
-            and cos.is_contiguous() and cos.device == q.device
-            and torch.is_tensor(sin) and sin.dtype == torch.float32
-            and sin.shape == cos.shape and sin.is_contiguous()):
+    # ``@partial`` already validated NPU residency, 4-D BF16 q/k, and FP32 cos/sin on ``q.device``.
+    b, seq = q.shape[0], q.shape[1]
+    is_2b_d64 = (
+        int(rotary_dim) == 64
+        and q.shape[2:] == (8, 256)
+        and k.shape == (b, seq, 2, 256)
+        and cos.dim() == 3 and cos.shape[-1] == 32 and sin.shape == cos.shape
+        and cos.is_contiguous() and sin.is_contiguous()
+    )
+    if (
+        _rope_bhsd is not None
+        and is_2b_d64
+        and (b * seq) > 0 and (b * seq) % 8 == 0
+        and cos.shape[-2] == b * seq
+        and q.transpose(1, 2).is_contiguous() and k.transpose(1, 2).is_contiguous()
+    ):
         rotated_q, rotated_k = _rope_bhsd(q.transpose(1, 2), k.transpose(1, 2), cos, sin)
         return rotated_q.transpose(1, 2), rotated_k.transpose(1, 2)
-    if (_rope_d64 is not None
-            and int(rotary_dim) == 64
-            and q.ndim == 4 and k.ndim == 4
-            and q.shape[0] * q.shape[1] > 0 and (q.shape[0] * q.shape[1]) % 4 == 0
-            and q.shape[2] == 8 and q.shape[-1] == 256
-            and tuple(k.shape) == (q.shape[0], q.shape[1], 2, 256)
-            and q.dtype == k.dtype == torch.bfloat16
-            and q.device.type == "npu" and k.device == q.device
-            and q.is_contiguous() and k.is_contiguous()
-            and torch.is_tensor(cos) and cos.dtype == torch.float32
-            and cos.dim() == 3 and cos.shape[-1] == 32
-            and cos.shape[-2] == q.shape[1] and cos.is_contiguous()
-            and cos.device == q.device
-            and torch.is_tensor(sin) and sin.dtype == torch.float32
-            and sin.shape == cos.shape and sin.is_contiguous()):
+    if (
+        _rope_d64 is not None
+        and is_2b_d64
+        and (b * seq) > 0 and (b * seq) % 4 == 0
+        and cos.shape[-2] == seq
+        and q.is_contiguous() and k.is_contiguous()
+    ):
         return _rope_d64(q, k, cos, sin)
-    # The 2B prefill heads are 256 wide with a 64-dim rotary prefix: the affine fast
-    # kernels take full rotations of 64/128-wide heads only, so this shape falls to the
-    # generic scalar pair program (~264us per call). Gather the rotary prefix into a
-    # contiguous head, rotate it with the affine kernel (its width equals the rotary
-    # dim there) and splice the pass-through suffix back: bit for bit the generic
-    # program's values at ~27us per call. Other shapes keep the direct entry.
-    if (q.ndim == 4 and k.ndim == 4 and rotary_dim in (64, 128)
-            and 0 < int(rotary_dim) < q.shape[-1] and q.shape[-1] == k.shape[-1]
-            and q.shape[:-2] == k.shape[:-2]
-            and q.dtype == torch.bfloat16 and k.dtype == torch.bfloat16
-            and cos.dtype == torch.float32 and sin.dtype == torch.float32
-            and cos.dim() == 3 and cos.shape[0] == 1 and sin.shape == cos.shape
-            and cos.is_contiguous() and sin.is_contiguous()
-            and cos.shape[-1] * 2 >= rotary_dim):
-        rot = int(rotary_dim)
-        prefix_q = q[..., :rot].contiguous()
-        prefix_k = k[..., :rot].contiguous()
-        rotated_q, rotated_k = _full(prefix_q, prefix_k, cos, sin, False, rot)
-        return (torch.cat((rotated_q, q[..., rot:]), dim=-1),
-                torch.cat((rotated_k, k[..., rot:]), dim=-1))
     return _full(q, k, cos, sin, False, rotary_dim)

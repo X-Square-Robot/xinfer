@@ -624,8 +624,11 @@ class _CarriedRope:
     and bhsd launchers ride the binding's own rope_full envelope)."""
 
     def full(self, q, k, cos, sin, interleave, rotary_dim):
+        from xinfer.ops.backends.ascend._rotary import has_npu_rotary, npu_rope_full
         from xinfer.ops.reference.rope import rope_full
 
+        if not interleave and has_npu_rotary() and q.device.type == "npu":
+            return npu_rope_full(q, k, cos, sin, rotary_dim)
         return rope_full(q, k, cos, sin, rotary_dim)
 
 
