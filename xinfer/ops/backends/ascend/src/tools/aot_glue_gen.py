@@ -60,10 +60,9 @@ _DIRECTORIES = {
         "add_rmsnorm_h1280_double_buffer_fp32_weight", "add_rmsnorm_h2048_double_buffer_fp32_weight", "rmsnorm_m16_h1024", "rmsnorm_m16_h1024_fp32_input", "rmsnorm_unified_buffer_h2048_fp32_weight",
         "qkv_split_vec_bhsd_h256", "rope_half_d64_bhsd"),
     "attn": (
-        "gated_attn_bnsd_pack_pow2", "split_kv_decode_scan_tile_per_block", "split_kv_decode_reduce_head_major", "split_kv_decode_reduce_token_major",
-        *(f"fia_fuse_scan_l{length}" for length in (432, 448, 464, 480)),
-        *(f"fia_fuse_reduce_l{length}" for length in (432, 448, 464, 480)),
-        *(f"fia_fuse_reduce_bnsd_l{length}" for length in (432, 448, 464, 480))),
+        "gated_attn_bnsd_pack_pow2",
+        "attention_kvcache_scan_h16_kv2_d128", "attention_kvcache_reduce_h16_kv2_d128",
+        "attention_kvcache_scan_h8_kv2_d256", "attention_kvcache_reduce_h8_kv2_d256"),
     "finish": (
         "bias_residual_cast_c1024", "glu_split_bf16_c6144", "zbasplit_bf16_c8224",
         "bias_add_cast_simd_rows8_c1280", "bias_add_cast_simd_rows4_c2048"),

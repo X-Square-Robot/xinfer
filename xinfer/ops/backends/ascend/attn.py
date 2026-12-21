@@ -3,18 +3,19 @@
 | Operator | Implementation |
 |---|---|
 | ``varlen_attention``, ``segment_attention`` | Variable-length attention on packed tokens |
-| ``causal_attention``, ``prefix_kvcache_attention`` | CANN attention over causal tokens or the active KV cache |
-| ``gated_causal_attention``, ``gated_kvcache_attention`` | Causal or cache attention with an output gate |
+| ``causal_attention``, ``prefix_kvcache_attention`` | CANN FIA or ``attention_kvcache`` over causal/cached tokens |
+| ``gated_causal_attention``, ``gated_kvcache_attention`` | Causal or ``attention_kvcache`` attention with output gate |
 | ``gated_delta_net`` | ``CannGatedDeltaNet`` |
 
 Unsupported layouts use the graph-safe Ascend Torch composition.
 """
 
 import math
+from numbers import Integral
 
 import torch
 
-from xinfer.ops.backends.ascend import _torch_attn
+from xinfer.ops.backends.ascend import _native, _torch_attn
 from xinfer.ops.backends.ascend._gated_pack import gated_pack
 from xinfer.ops.backends.ascend._support import (
     PLATFORMS,
@@ -23,16 +24,31 @@ from xinfer.ops.backends.ascend._support import (
     bridge,
     call_key,
     canonical,
-    entry,
     has_functions,
     partial,
     xc,
 )
-from xinfer.ops.registry import register
+from xinfer.ops.backends.ascend.attention_kvcache import (
+    attention_kvcache,
+    attention_kvcache_takes,
+    kvcache_layout_ok,
+)
 from xinfer.ops.reference import attn as reference
+from xinfer.ops.registry import register
+
+__all__ = [
+    "attention_kvcache",
+    "attention_kvcache_takes",
+    "causal_attention",
+    "gated_causal_attention",
+    "gated_delta_net",
+    "gated_kvcache_attention",
+    "prefix_kvcache_attention",
+    "segment_attention",
+    "varlen_attention",
+]
 
 _CACHE_HEADS = ((8, 1, 256), (8, 2, 256), (16, 2, 128))
-_CACHE_SYMBOLS = ("attention_kvcache_splitkv", "attention_kvcache_ascend")
 
 
 def _cache_supported(q, k, v, prefix, new_pos, mask, scale):
@@ -44,7 +60,8 @@ def _cache_supported(q, k, v, prefix, new_pos, mask, scale):
     length, kv = k.shape[1:3]
     if (h, kv, d) not in _CACHE_HEADS or k.shape[0] != b or k.shape[-1] != d or not b or not m:
         return False
-    if not (0 <= new_pos <= length - m and (scale is None or (math.isfinite(scale) and scale > 0))):
+    if (not isinstance(new_pos, Integral) or isinstance(new_pos, bool)
+            or not (0 <= new_pos <= length - m and (scale is None or (math.isfinite(scale) and scale > 0)))):
         return False
     if prefix.dtype != torch.int32 or prefix.shape != (b,) or prefix.device != q.device or not prefix.is_contiguous():
         return False
@@ -68,15 +85,18 @@ canonical_varlen = canonical("varlen_attention", reference.varlen_attention)
 canonical_causal = canonical("causal_attention", reference.causal_attention)
 canonical_cache = canonical("prefix_kvcache_attention", reference.prefix_kvcache_attention)
 attention = (_attention() if any(function is None for function in
-                                (canonical_varlen, canonical_causal, canonical_cache)) else None)
+                                 (canonical_varlen, canonical_causal, canonical_cache)) else None)
 native_varlen = canonical_varlen or _route(attention, "varlen_attention", "_tnd_launch", "_tnd_query",
-                                         ("cann_fia_vision_probe", "cann_fia_vision_probe_workspace_size"))
+                                           ("cann_fia_vision_probe", "cann_fia_vision_probe_workspace_size"))
 _BNSD_SYMBOLS = ("cann_fia_v5_probe", "cann_fia_v5_probe_workspace_size")
 native_causal = canonical_causal or _route(attention, "causal_attention", "_bnsd_launch", "_bnsd_query", _BNSD_SYMBOLS)
 native_cache_bnsd = _route(attention, "prefix_kvcache_attention", "_bnsd_launch", "_bnsd_query", _BNSD_SYMBOLS)
 native_cache = canonical_cache or native_cache_bnsd
-raw_cache = (entry("attention_kvcache") if native_cache is None
-             and any(has_functions(name) for name in _CACHE_SYMBOLS) else None)
+has_kvcache = (
+    xc is not None
+    and _native.lib is not None
+    and hasattr(_native.lib, "attention_kvcache_scan_h16_kv2_d128")
+)
 
 
 def _varlen_key(q, k, v, cu_seqlens, *, scale=None):
@@ -101,25 +121,33 @@ def causal_attention(q, k, v, *, scale=None):
 
 
 def _prefix_supported(q, k_cache, v_cache, prefix_len, new_pos, *, flash_mask=None, scale=None):
-    return callable(native_cache) or _cache_supported(q, k_cache, v_cache, prefix_len, new_pos, flash_mask, scale)
-
-
-def _packed_cache_attention(q, k_cache, v_cache, prefix_len, new_pos, flash_mask, scale):
-    if callable(native_cache):
-        return native_cache(q, k_cache, v_cache, prefix_len, new_pos, flash_mask=flash_mask, scale=scale)
-    return xc.attention_kvcache(q, k_cache, v_cache, prefix_len=prefix_len, new_pos=new_pos,
-                               flash_mask=flash_mask, softmax_scale=scale, backend="ascend_tilelang", pdl=False)
+    return (
+        kvcache_layout_ok(q, k_cache, v_cache, prefix_len, new_pos, flash_mask=flash_mask, softmax_scale=scale)
+        or callable(native_cache)
+        or _cache_supported(q, k_cache, v_cache, prefix_len, new_pos, flash_mask, scale)
+    )
 
 
 @register("prefix_kvcache_attention", backend="ascend", priority=PRIORITY,
-          requires=xc if callable(native_cache) else raw_cache,
+          requires=xc if (callable(native_cache) or has_kvcache) else None,
           version=VERSION, platforms=PLATFORMS)
 @partial(_torch_attn.prefix_kvcache_attention, check=_prefix_supported)
 def prefix_kvcache_attention(q, k_cache, v_cache, prefix_len, new_pos, *, flash_mask=None, scale=None):
     # The OpSpec contract is [B, M, HD]: a provider that returns [B, M, H, D] must be flattened here, and for a
     # provider that already returns [B, M, HD] this reshape is the identity. Never trust the provider's shape.
-    out = _packed_cache_attention(q, k_cache, v_cache, prefix_len, new_pos, flash_mask, scale)
-    return out.reshape(q.shape[0], q.shape[1], -1)
+    if canonical_cache is not None:
+        out = canonical_cache(q, k_cache, v_cache, prefix_len, new_pos, flash_mask=flash_mask, scale=scale)
+        return out.reshape(q.shape[0], q.shape[1], -1)
+    if kvcache_layout_ok(q, k_cache, v_cache, prefix_len, new_pos, flash_mask=flash_mask, softmax_scale=scale):
+        return attention_kvcache(
+            q, k_cache, v_cache, prefix_len=prefix_len, new_pos=new_pos, flash_mask=flash_mask, softmax_scale=scale,
+        )
+    if callable(native_cache):
+        out = native_cache(q, k_cache, v_cache, prefix_len, new_pos, flash_mask=flash_mask, scale=scale)
+        return out.reshape(q.shape[0], q.shape[1], -1)
+    return attention_kvcache(
+        q, k_cache, v_cache, prefix_len=prefix_len, new_pos=new_pos, flash_mask=flash_mask, softmax_scale=scale,
+    )
 
 
 # ---------------------------------------------------------------- WALL-OSS-1.0-Nano attention family
@@ -205,7 +233,7 @@ def _gqa_bhsd():
 
 
 def _gqa_causal_bnsd(q, k, v, scale):
-    """GQA-GLUE knife 1: dense causal FIA over head-major [H, L, D] GQA q/k/v.
+    """Dense causal FIA over head-major [H, L, D] GQA q/k/v.
 
     A byte-for-byte copy of the bridge's ``causal_attention`` with the
     single change that q/k/v are already head-major contiguous -- the three
@@ -254,38 +282,49 @@ def gated_causal_attention(q, k, v, gate, *, scale=None):
             and gate.device == q.device):
         out = _gqa_causal_bnsd(bq, bk, bv, scale)
         return out[0].flatten(1) * torch.sigmoid(gate)
-    # The entry expects one head count for queries and keys, as the reference's helper does: repeat the grouped
-    # keys and values up to the query heads. One sequence per call, so the segment length is the row count; the
-    # entry returns [T, H*D] with the gate applied, which is this operator's contract.
     groups = q.shape[1] // k.shape[1]
     if groups > 1:
         k = k.repeat_interleave(groups, dim=1)
         v = v.repeat_interleave(groups, dim=1)
     if _bridge_gated_causal is not None:
-        # The packed entry's white list has no head set for this prompt shape (8 x 256 on Ascend950); the CANN
-        # attention bridge's own gated causal composition serves every layout its probe takes, with the same
-        # two steps the reference performs.
         return _bridge_gated_causal(q, k, v, gate, scale=scale)
     return _attention_varlen(q, k, v, seg_len=q.shape[0], causal=True, softmax_scale=scale, out_gate=gate)
 
 
-@register("gated_kvcache_attention", backend="ascend", priority=PRIORITY,
-          requires=xc if callable(native_cache) or raw_cache is not None else None,
-          version=VERSION, platforms=PLATFORMS)
-@partial(_torch_attn.gated_kvcache_attention,
-         check=lambda q, k_cache, v_cache, prefix_len, new_pos, gate, *, flash_mask=None, scale=None:
-         _cache_supported(q, k_cache, v_cache, prefix_len, new_pos, flash_mask, scale)
-         and gate.dtype == torch.bfloat16 and gate.device == q.device
-         and gate.shape == (q.shape[0], q.shape[1], q.shape[2] * q.shape[3]))
-def gated_kvcache_attention(q, k_cache, v_cache, prefix_len, new_pos, gate, *, flash_mask=None, scale=None):
-    # FIA-FUSE (env XINFER_FIA_FUSE, default off): the 2B decode family takes the
-    # specialized scan+reduce pair that fuses the cache attention call and the
-    # gated pack tail; every other shape falls through unchanged.
-    from xinfer.ops.backends.ascend import fia_fuse_route
+def _gated_supported(q, k_cache, v_cache, prefix_len, new_pos, gate, *, flash_mask=None, scale=None):
+    return (
+        kvcache_layout_ok(
+            q, k_cache, v_cache, prefix_len, new_pos, gate=gate, flash_mask=flash_mask, softmax_scale=scale,
+        )
+        or (
+            _cache_supported(q, k_cache, v_cache, prefix_len, new_pos, flash_mask, scale)
+            and torch.is_tensor(gate)
+            and gate.dtype == torch.bfloat16
+            and gate.device == q.device
+            and gate.shape == (q.shape[0], q.shape[1], q.shape[2] * q.shape[3])
+            and gate.stride(-1) == 1
+        )
+    )
 
-    fused = fia_fuse_route.try_route(q, k_cache, v_cache, prefix_len, new_pos, gate, flash_mask, scale)
-    if fused is not None:
-        return fused
+
+@register("gated_kvcache_attention", backend="ascend", priority=PRIORITY,
+          requires=xc if (callable(native_cache) or has_kvcache) else None,
+          version=VERSION, platforms=PLATFORMS)
+@partial(_torch_attn.gated_kvcache_attention, check=_gated_supported)
+def gated_kvcache_attention(q, k_cache, v_cache, prefix_len, new_pos, gate, *, flash_mask=None, scale=None):
+    if kvcache_layout_ok(
+        q, k_cache, v_cache, prefix_len, new_pos, gate=gate, flash_mask=flash_mask, softmax_scale=scale,
+    ):
+        return attention_kvcache(
+            q,
+            k_cache,
+            v_cache,
+            prefix_len=prefix_len,
+            new_pos=new_pos,
+            flash_mask=flash_mask,
+            softmax_scale=scale,
+            gate=gate,
+        )
     if callable(native_cache_bnsd):
         out = native_cache_bnsd(q, k_cache, v_cache, prefix_len, new_pos, flash_mask=flash_mask, scale=scale,
                                 return_bnsd=True)
@@ -303,15 +342,6 @@ def gated_kvcache_attention(q, k_cache, v_cache, prefix_len, new_pos, gate, *, f
     return packed
 
 
-def _sigmoid_gate(out, gate):
-    """``bf16(bf16(out) * bf16(sigmoid(gate)))``: the two roundings ``gate_output`` performs."""
-    native = getattr(xc, "sigmoid_gate_mul_inplace", None) if xc is not None else None
-    if callable(native):
-        native(out, gate)
-        return out
-    return (out.to(gate.dtype) * torch.sigmoid(gate)).to(out.dtype)
-
-
 @register("gated_delta_net", backend="ascend", priority=PRIORITY, requires=xc if _gated_delta_net is not None else None,
           version=VERSION, platforms=PLATFORMS)
 @partial(_torch_attn.gated_delta_net,
@@ -322,7 +352,5 @@ def _sigmoid_gate(out, gate):
          and num_k_heads == 16 and num_v_heads in (16, 32) and (head_k_dim, head_v_dim) == (128, 128))
 def gated_delta_net(qkv, zba, conv_weight, A_log, dt_bias, norm_weight, num_k_heads, num_v_heads,
                     head_k_dim, head_v_dim, eps):
-    # The entry's parameters are this operator's parameters in order; it returns [1, T, Hv*Dv] BF16, the
-    # reference's [B, L, Hv*Dv] with B == 1.
     return _gated_delta_net(qkv, zba, conv_weight, A_log, dt_bias, norm_weight, num_k_heads, num_v_heads,
                             head_k_dim, head_v_dim, float(eps))

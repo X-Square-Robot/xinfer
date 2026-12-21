@@ -14,136 +14,48 @@ namespace xinfer::aot::attn_glue {
 using xinfer::aot::glue::TensorView;
 
 extern "C" {
-int32_t xinfer_aot_fia_fuse_reduce_bnsd_l432_call(void*, void*, void* stream);
-const char* xinfer_aot_fia_fuse_reduce_bnsd_l432_get_last_error();
+int32_t xinfer_aot_attention_kvcache_reduce_h16_kv2_d128_call(void*, void*, void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, void* stream);
+const char* xinfer_aot_attention_kvcache_reduce_h16_kv2_d128_get_last_error();
 }
 
-void fia_fuse_reduce_bnsd_l432(TensorView P, TensorView OUT) {
-  xinfer::aot::glue::Launch("fia_fuse_reduce_bnsd_l432", xinfer_aot_fia_fuse_reduce_bnsd_l432_call,
-                            xinfer_aot_fia_fuse_reduce_bnsd_l432_get_last_error, P, OUT);
+void attention_kvcache_reduce_h16_kv2_d128(TensorView P, TensorView OUT, TensorView GATE, int64_t batch, int64_t m_len, int64_t m_tiles, int64_t chunks, int64_t has_gate, int64_t g_total_rows, int64_t g_pitch, int64_t g_sb) {
+  xinfer::aot::glue::Launch("attention_kvcache_reduce_h16_kv2_d128", xinfer_aot_attention_kvcache_reduce_h16_kv2_d128_call,
+                            xinfer_aot_attention_kvcache_reduce_h16_kv2_d128_get_last_error, P, OUT, GATE, batch, m_len, m_tiles, chunks, has_gate, g_total_rows, g_pitch, g_sb);
 }
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(fia_fuse_reduce_bnsd_l432, xinfer::aot::attn_glue::fia_fuse_reduce_bnsd_l432);
-
-extern "C" {
-int32_t xinfer_aot_fia_fuse_reduce_bnsd_l448_call(void*, void*, void* stream);
-const char* xinfer_aot_fia_fuse_reduce_bnsd_l448_get_last_error();
-}
-
-void fia_fuse_reduce_bnsd_l448(TensorView P, TensorView OUT) {
-  xinfer::aot::glue::Launch("fia_fuse_reduce_bnsd_l448", xinfer_aot_fia_fuse_reduce_bnsd_l448_call,
-                            xinfer_aot_fia_fuse_reduce_bnsd_l448_get_last_error, P, OUT);
-}
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(fia_fuse_reduce_bnsd_l448, xinfer::aot::attn_glue::fia_fuse_reduce_bnsd_l448);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(attention_kvcache_reduce_h16_kv2_d128, xinfer::aot::attn_glue::attention_kvcache_reduce_h16_kv2_d128);
 
 extern "C" {
-int32_t xinfer_aot_fia_fuse_reduce_bnsd_l464_call(void*, void*, void* stream);
-const char* xinfer_aot_fia_fuse_reduce_bnsd_l464_get_last_error();
+int32_t xinfer_aot_attention_kvcache_reduce_h8_kv2_d256_call(void*, void*, void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, void* stream);
+const char* xinfer_aot_attention_kvcache_reduce_h8_kv2_d256_get_last_error();
 }
 
-void fia_fuse_reduce_bnsd_l464(TensorView P, TensorView OUT) {
-  xinfer::aot::glue::Launch("fia_fuse_reduce_bnsd_l464", xinfer_aot_fia_fuse_reduce_bnsd_l464_call,
-                            xinfer_aot_fia_fuse_reduce_bnsd_l464_get_last_error, P, OUT);
+void attention_kvcache_reduce_h8_kv2_d256(TensorView P, TensorView OUT, TensorView GATE, int64_t batch, int64_t m_len, int64_t m_tiles, int64_t chunks, int64_t has_gate, int64_t g_total_rows, int64_t g_pitch, int64_t g_sb) {
+  xinfer::aot::glue::Launch("attention_kvcache_reduce_h8_kv2_d256", xinfer_aot_attention_kvcache_reduce_h8_kv2_d256_call,
+                            xinfer_aot_attention_kvcache_reduce_h8_kv2_d256_get_last_error, P, OUT, GATE, batch, m_len, m_tiles, chunks, has_gate, g_total_rows, g_pitch, g_sb);
 }
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(fia_fuse_reduce_bnsd_l464, xinfer::aot::attn_glue::fia_fuse_reduce_bnsd_l464);
-
-extern "C" {
-int32_t xinfer_aot_fia_fuse_reduce_bnsd_l480_call(void*, void*, void* stream);
-const char* xinfer_aot_fia_fuse_reduce_bnsd_l480_get_last_error();
-}
-
-void fia_fuse_reduce_bnsd_l480(TensorView P, TensorView OUT) {
-  xinfer::aot::glue::Launch("fia_fuse_reduce_bnsd_l480", xinfer_aot_fia_fuse_reduce_bnsd_l480_call,
-                            xinfer_aot_fia_fuse_reduce_bnsd_l480_get_last_error, P, OUT);
-}
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(fia_fuse_reduce_bnsd_l480, xinfer::aot::attn_glue::fia_fuse_reduce_bnsd_l480);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(attention_kvcache_reduce_h8_kv2_d256, xinfer::aot::attn_glue::attention_kvcache_reduce_h8_kv2_d256);
 
 extern "C" {
-int32_t xinfer_aot_fia_fuse_reduce_l432_call(void*, void*, void*, int64_t, void* stream);
-const char* xinfer_aot_fia_fuse_reduce_l432_get_last_error();
+int32_t xinfer_aot_attention_kvcache_scan_h16_kv2_d128_call(void*, void*, void*, void*, void*, void*, void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, void* stream);
+const char* xinfer_aot_attention_kvcache_scan_h16_kv2_d128_get_last_error();
 }
 
-void fia_fuse_reduce_l432(TensorView P, TensorView OUT, TensorView GATE, int64_t pitch) {
-  xinfer::aot::glue::Launch("fia_fuse_reduce_l432", xinfer_aot_fia_fuse_reduce_l432_call,
-                            xinfer_aot_fia_fuse_reduce_l432_get_last_error, P, OUT, GATE, pitch);
+void attention_kvcache_scan_h16_kv2_d128(TensorView Q, TensorView Q_HM, TensorView K, TensorView V, TensorView FM, TensorView PL, TensorView P, int64_t batch, int64_t m_len, int64_t m_tiles, int64_t keys, int64_t chunks, int64_t new_pos, int64_t q_total_rows, int64_t q_pitch, int64_t q_sb, int64_t q_hm_total_rows, int64_t q_is_bnsd, int64_t has_mask, int64_t fm_b_stride, int64_t fm_h_stride, int64_t scale_bits) {
+  xinfer::aot::glue::Launch("attention_kvcache_scan_h16_kv2_d128", xinfer_aot_attention_kvcache_scan_h16_kv2_d128_call,
+                            xinfer_aot_attention_kvcache_scan_h16_kv2_d128_get_last_error, Q, Q_HM, K, V, FM, PL, P, batch, m_len, m_tiles, keys, chunks, new_pos, q_total_rows, q_pitch, q_sb, q_hm_total_rows, q_is_bnsd, has_mask, fm_b_stride, fm_h_stride, scale_bits);
 }
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(fia_fuse_reduce_l432, xinfer::aot::attn_glue::fia_fuse_reduce_l432);
-
-extern "C" {
-int32_t xinfer_aot_fia_fuse_reduce_l448_call(void*, void*, void*, int64_t, void* stream);
-const char* xinfer_aot_fia_fuse_reduce_l448_get_last_error();
-}
-
-void fia_fuse_reduce_l448(TensorView P, TensorView OUT, TensorView GATE, int64_t pitch) {
-  xinfer::aot::glue::Launch("fia_fuse_reduce_l448", xinfer_aot_fia_fuse_reduce_l448_call,
-                            xinfer_aot_fia_fuse_reduce_l448_get_last_error, P, OUT, GATE, pitch);
-}
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(fia_fuse_reduce_l448, xinfer::aot::attn_glue::fia_fuse_reduce_l448);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(attention_kvcache_scan_h16_kv2_d128, xinfer::aot::attn_glue::attention_kvcache_scan_h16_kv2_d128);
 
 extern "C" {
-int32_t xinfer_aot_fia_fuse_reduce_l464_call(void*, void*, void*, int64_t, void* stream);
-const char* xinfer_aot_fia_fuse_reduce_l464_get_last_error();
+int32_t xinfer_aot_attention_kvcache_scan_h8_kv2_d256_call(void*, void*, void*, void*, void*, void*, void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, void* stream);
+const char* xinfer_aot_attention_kvcache_scan_h8_kv2_d256_get_last_error();
 }
 
-void fia_fuse_reduce_l464(TensorView P, TensorView OUT, TensorView GATE, int64_t pitch) {
-  xinfer::aot::glue::Launch("fia_fuse_reduce_l464", xinfer_aot_fia_fuse_reduce_l464_call,
-                            xinfer_aot_fia_fuse_reduce_l464_get_last_error, P, OUT, GATE, pitch);
+void attention_kvcache_scan_h8_kv2_d256(TensorView Q, TensorView Q_HM, TensorView K, TensorView V, TensorView FM, TensorView PL, TensorView P, int64_t batch, int64_t m_len, int64_t m_tiles, int64_t keys, int64_t chunks, int64_t new_pos, int64_t q_total_rows, int64_t q_pitch, int64_t q_sb, int64_t q_hm_total_rows, int64_t q_is_bnsd, int64_t has_mask, int64_t fm_b_stride, int64_t fm_h_stride, int64_t scale_bits) {
+  xinfer::aot::glue::Launch("attention_kvcache_scan_h8_kv2_d256", xinfer_aot_attention_kvcache_scan_h8_kv2_d256_call,
+                            xinfer_aot_attention_kvcache_scan_h8_kv2_d256_get_last_error, Q, Q_HM, K, V, FM, PL, P, batch, m_len, m_tiles, keys, chunks, new_pos, q_total_rows, q_pitch, q_sb, q_hm_total_rows, q_is_bnsd, has_mask, fm_b_stride, fm_h_stride, scale_bits);
 }
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(fia_fuse_reduce_l464, xinfer::aot::attn_glue::fia_fuse_reduce_l464);
-
-extern "C" {
-int32_t xinfer_aot_fia_fuse_reduce_l480_call(void*, void*, void*, int64_t, void* stream);
-const char* xinfer_aot_fia_fuse_reduce_l480_get_last_error();
-}
-
-void fia_fuse_reduce_l480(TensorView P, TensorView OUT, TensorView GATE, int64_t pitch) {
-  xinfer::aot::glue::Launch("fia_fuse_reduce_l480", xinfer_aot_fia_fuse_reduce_l480_call,
-                            xinfer_aot_fia_fuse_reduce_l480_get_last_error, P, OUT, GATE, pitch);
-}
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(fia_fuse_reduce_l480, xinfer::aot::attn_glue::fia_fuse_reduce_l480);
-
-extern "C" {
-int32_t xinfer_aot_fia_fuse_scan_l432_call(void*, void*, void*, void*, void*, void*, int64_t, int64_t, void* stream);
-const char* xinfer_aot_fia_fuse_scan_l432_get_last_error();
-}
-
-void fia_fuse_scan_l432(TensorView Q, TensorView K, TensorView V, TensorView FM, TensorView PL, TensorView P, int64_t new_pos, int64_t scale_bits) {
-  xinfer::aot::glue::Launch("fia_fuse_scan_l432", xinfer_aot_fia_fuse_scan_l432_call,
-                            xinfer_aot_fia_fuse_scan_l432_get_last_error, Q, K, V, FM, PL, P, new_pos, scale_bits);
-}
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(fia_fuse_scan_l432, xinfer::aot::attn_glue::fia_fuse_scan_l432);
-
-extern "C" {
-int32_t xinfer_aot_fia_fuse_scan_l448_call(void*, void*, void*, void*, void*, void*, int64_t, int64_t, void* stream);
-const char* xinfer_aot_fia_fuse_scan_l448_get_last_error();
-}
-
-void fia_fuse_scan_l448(TensorView Q, TensorView K, TensorView V, TensorView FM, TensorView PL, TensorView P, int64_t new_pos, int64_t scale_bits) {
-  xinfer::aot::glue::Launch("fia_fuse_scan_l448", xinfer_aot_fia_fuse_scan_l448_call,
-                            xinfer_aot_fia_fuse_scan_l448_get_last_error, Q, K, V, FM, PL, P, new_pos, scale_bits);
-}
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(fia_fuse_scan_l448, xinfer::aot::attn_glue::fia_fuse_scan_l448);
-
-extern "C" {
-int32_t xinfer_aot_fia_fuse_scan_l464_call(void*, void*, void*, void*, void*, void*, int64_t, int64_t, void* stream);
-const char* xinfer_aot_fia_fuse_scan_l464_get_last_error();
-}
-
-void fia_fuse_scan_l464(TensorView Q, TensorView K, TensorView V, TensorView FM, TensorView PL, TensorView P, int64_t new_pos, int64_t scale_bits) {
-  xinfer::aot::glue::Launch("fia_fuse_scan_l464", xinfer_aot_fia_fuse_scan_l464_call,
-                            xinfer_aot_fia_fuse_scan_l464_get_last_error, Q, K, V, FM, PL, P, new_pos, scale_bits);
-}
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(fia_fuse_scan_l464, xinfer::aot::attn_glue::fia_fuse_scan_l464);
-
-extern "C" {
-int32_t xinfer_aot_fia_fuse_scan_l480_call(void*, void*, void*, void*, void*, void*, int64_t, int64_t, void* stream);
-const char* xinfer_aot_fia_fuse_scan_l480_get_last_error();
-}
-
-void fia_fuse_scan_l480(TensorView Q, TensorView K, TensorView V, TensorView FM, TensorView PL, TensorView P, int64_t new_pos, int64_t scale_bits) {
-  xinfer::aot::glue::Launch("fia_fuse_scan_l480", xinfer_aot_fia_fuse_scan_l480_call,
-                            xinfer_aot_fia_fuse_scan_l480_get_last_error, Q, K, V, FM, PL, P, new_pos, scale_bits);
-}
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(fia_fuse_scan_l480, xinfer::aot::attn_glue::fia_fuse_scan_l480);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(attention_kvcache_scan_h8_kv2_d256, xinfer::aot::attn_glue::attention_kvcache_scan_h8_kv2_d256);
 
 extern "C" {
 int32_t xinfer_aot_gated_attn_bnsd_pack_pow2_call(void*, void*, void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, void* stream);
@@ -155,38 +67,5 @@ void gated_attn_bnsd_pack_pow2(TensorView res, TensorView out, TensorView gate, 
                             xinfer_aot_gated_attn_bnsd_pack_pow2_get_last_error, res, out, gate, count, gspan, hd, rows, d, pitch, offset);
 }
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(gated_attn_bnsd_pack_pow2, xinfer::aot::attn_glue::gated_attn_bnsd_pack_pow2);
-
-extern "C" {
-int32_t xinfer_aot_split_kv_decode_reduce_head_major_call(void*, void*, void* stream);
-const char* xinfer_aot_split_kv_decode_reduce_head_major_get_last_error();
-}
-
-void split_kv_decode_reduce_head_major(TensorView P, TensorView OUT) {
-  xinfer::aot::glue::Launch("split_kv_decode_reduce_head_major", xinfer_aot_split_kv_decode_reduce_head_major_call,
-                            xinfer_aot_split_kv_decode_reduce_head_major_get_last_error, P, OUT);
-}
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(split_kv_decode_reduce_head_major, xinfer::aot::attn_glue::split_kv_decode_reduce_head_major);
-
-extern "C" {
-int32_t xinfer_aot_split_kv_decode_reduce_token_major_call(void*, void*, void* stream);
-const char* xinfer_aot_split_kv_decode_reduce_token_major_get_last_error();
-}
-
-void split_kv_decode_reduce_token_major(TensorView P, TensorView OUT) {
-  xinfer::aot::glue::Launch("split_kv_decode_reduce_token_major", xinfer_aot_split_kv_decode_reduce_token_major_call,
-                            xinfer_aot_split_kv_decode_reduce_token_major_get_last_error, P, OUT);
-}
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(split_kv_decode_reduce_token_major, xinfer::aot::attn_glue::split_kv_decode_reduce_token_major);
-
-extern "C" {
-int32_t xinfer_aot_split_kv_decode_scan_tile_per_block_call(void*, void*, void*, void*, void*, void*, int64_t, int64_t, void* stream);
-const char* xinfer_aot_split_kv_decode_scan_tile_per_block_get_last_error();
-}
-
-void split_kv_decode_scan_tile_per_block(TensorView Q, TensorView K, TensorView V, TensorView FM, TensorView PL, TensorView P, int64_t new_pos, int64_t scale_bits) {
-  xinfer::aot::glue::Launch("split_kv_decode_scan_tile_per_block", xinfer_aot_split_kv_decode_scan_tile_per_block_call,
-                            xinfer_aot_split_kv_decode_scan_tile_per_block_get_last_error, Q, K, V, FM, PL, P, new_pos, scale_bits);
-}
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(split_kv_decode_scan_tile_per_block, xinfer::aot::attn_glue::split_kv_decode_scan_tile_per_block);
 
 }  // namespace xinfer::aot::attn_glue

@@ -10,10 +10,6 @@ from threading import Lock
 import torch
 from xinfer.ops.backends.ascend import _native
 from xinfer.ops.backends.ascend.core import CORE
-try:  # split-kv-decode: opt-in decode-family kernel pair (XINFER_ASCEND_SPLIT_KV_DECODE)
-    from xinfer.ops.backends.ascend import split_kv_decode as _split_kv_decode
-except Exception:  # pragma: no cover - the route stays off without the lib
-    _split_kv_decode = None
 try:  # layout-reuse integration flags (XINFER_ASCEND_LAYOUT_REUSE, default off)
     from xinfer.ops.backends.ascend.layout_reuse import enabled as _layout_reuse_enabled
 except Exception:  # pragma: no cover - optional mount
@@ -86,6 +82,11 @@ class CannAttention:
             self._bnsd_query, self._bnsd_launch = bnsd if bnsd else (None, None)
             self._tnd_query, self._tnd_launch = tnd if tnd else (None, None)
         self._bsnd_output = _native.BRIDGE.bnsd_pair(bsnd_output=True)
+        self._bsnd_pair = _native.BRIDGE.bsnd_pair()
+        if self._bsnd_pair is None:
+            from xinfer.ops.backends.ascend import _cann_primitives
+
+            self._bsnd_pair = _cann_primitives.bsnd_pair()
         self._buffers = {}
         self._lock = Lock()
 
@@ -116,8 +117,8 @@ class CannAttention:
 
     def _run_bnsd(self, q, k, v, key, drop_mask, scale, inner_precise, *, return_bnsd=False):
         batch, heads, rows, dim = q.shape
-        # Wall-OSS: keep Q/K/V dense BNSD and let FIA write the projection's token rows directly.
-        if not return_bnsd and self._bsnd_output is not None and (batch, heads, k.shape[1], dim) == (1, 16, 2, 128):
+        # Keep head-major Q/K/V dense BNSD and let FIA write token-major BSND output directly.
+        if not return_bnsd and self._bsnd_output is not None:
             out = q.new_empty((batch, rows, heads, dim))
             # The released CORE wrapper passes sparse_mode (0) to raw FIA as innerPrecise.
             return self._run(q, k, v, (*key, "BNSD_BSND"), (drop_mask, scale, 0, 0), *self._bsnd_output, out=out)
@@ -126,7 +127,7 @@ class CannAttention:
 
     def prefix_kvcache_attention(self, q, k_cache, v_cache, prefix_len, new_pos, *, flash_mask=None, scale=None,
                                 return_bnsd=False):
-        """Return packed [B,M,H*D], or the native buffer for the internal gated-attention store."""
+        """Return packed [B,M,H*D], or the native BNSD buffer for the internal gated-attention store."""
         _check_qkv(q, k_cache, v_cache, 4)
         batch, rows, heads, dim = q.shape
         length = k_cache.shape[1]
@@ -137,13 +138,6 @@ class CannAttention:
         if flash_mask is not None:
             _check_tensor(flash_mask, q, "flash_mask", (batch, 1, length, 2), torch.int32)
         scale = _scale(scale, dim)
-        if (
-            _split_kv_decode is not None
-            and _split_kv_decode.applies(q, k_cache, v_cache, prefix_len, new_pos, flash_mask, scale)
-        ):
-            return _split_kv_decode.prefix_kvcache_attention(
-                q, k_cache, v_cache, prefix_len, new_pos, flash_mask, scale, return_bnsd
-            )
         key = self._key("cache", q, k_cache, scale)
 
         def positions():
@@ -166,6 +160,12 @@ class CannAttention:
         # when two callers share it.
         with self._lock:
             drop_mask = make_drop_mask()
+            bsnd_pair = getattr(self, "_bsnd_pair", None)
+            if (not return_bnsd and bsnd_pair is not None
+                    and q.is_contiguous() and k_cache.is_contiguous() and v_cache.is_contiguous()):
+                out = q.new_empty((batch, rows, heads, dim))
+                out = self._run(q, k_cache, v_cache, (*key, "BSND"), (drop_mask, scale, 0, 0), *bsnd_pair, out=out)
+                return out.reshape(batch, rows, heads * dim)
             # Feed ACLNN's BNSD layout without per-call copies where the
             # operator takes it: the wall-style caches arrive as permuted
             # (B, L, KV, D) views of contiguous (B, KV, L, D) buffers, so the
@@ -200,12 +200,30 @@ class CannAttention:
     def causal_attention(self, q, k, v, *, scale=None):
         """Attend causally over sequence-major BF16 [B,L,H,D] queries and grouped K/V."""
         _check_qkv(q, k, v, 4)
-        batch, length, _, dim = q.shape
+        batch, length, heads, dim = q.shape
         if k.shape[:2] != (batch, length):
             raise ValueError("causal attention requires matching query and key batch and sequence lengths")
         scale = _scale(scale, dim)
         key = self._key("causal", q, k, scale)
-        query, keys, values = (t.transpose(1, 2).contiguous() for t in (q, k, v))
+        bsnd_pair = getattr(self, "_bsnd_pair", None)
+        if bsnd_pair is not None and q.is_contiguous() and k.is_contiguous() and v.is_contiguous():
+            # Native BSND FIA path: zero-copy input & output when Q/K/V all arrive contiguous BSND.
+            # When K/V arrive as head-major [KV, P, D] cache views (e.g. Wall-OSS-0.5 16Q:2KV prefill),
+            # transposing Q once into BNSD_BSND FIA measures faster on 950DT than copying K/V
+            # to BSND (138.8 us vs 156.6 us/layer at P=768, saving 0.61 ms across 34 layers).
+            with self._lock:
+                # CANN 9.1.1 rejected sparse causal modes for this GQA shape. Keep the dense causal mask.
+                drop_mask = self._warmed(
+                    ("mask", *key),
+                    lambda: torch.ones((batch, 1, length, length), dtype=torch.bool, device=q.device).triu(1),
+                )
+                out = q.new_empty((batch, length, heads, dim))
+                return self._run(q, k, v, (*key, "BSND"), (drop_mask, scale, 0, 0), *bsnd_pair, out=out)
+        def to_bnsd(tensor):
+            view = tensor.transpose(1, 2)
+            return view if view.is_contiguous() else view.contiguous()
+
+        query, keys, values = (to_bnsd(t) for t in (q, k, v))
         with self._lock:
             # CANN 9.1.1 rejected sparse causal modes for this GQA shape. Keep the dense causal mask.
             drop_mask = self._warmed(

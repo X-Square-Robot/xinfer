@@ -3,7 +3,6 @@
 from __future__ import annotations
 from xinfer.ops.backends.ascend import _native
 
-import atexit
 import os
 
 from contextlib import contextmanager
@@ -79,28 +78,6 @@ def _tiled_bias_routes(m, n):
         except Exception:  # noqa: BLE001 - any miss keeps the released chain
             _TILED_BIAS_ROUTES = lambda rows, cols: False
     return _TILED_BIAS_ROUTES(m, n)
-
-# Direct BF16 output (XINFER_GEMM_BF16DIRECT=on, default off): see the route below.
-_BF16DIRECT_ON = os.environ.get("XINFER_GEMM_BF16DIRECT", "") == "on"
-_BF16DIRECT_STATS = os.environ.get("XINFER_GEMM_BF16DIRECT_STATS")
-_BF16DIRECT_COUNT = {"routed": 0}
-
-
-def _bf16direct_dump():
-    if _BF16DIRECT_STATS:
-        import json
-
-        try:
-            with open(f"{_BF16DIRECT_STATS}-pid{os.getpid()}", "w") as fh:
-                fh.write(json.dumps(_BF16DIRECT_COUNT))
-        except Exception:  # noqa: BLE001 - a stats receipt must never break serving
-            pass
-
-
-
-atexit.register(_bf16direct_dump)
-
-
 
 def _geometry(x, weight):
     if (
@@ -394,6 +371,9 @@ class CannProjection:
         row_scale=None,
     ):
         """Project `[M,K]` by NK weights, apply the FP32 epilogue, and return BF16."""
+        if (torch.is_tensor(weight) and weight.ndim == 2
+                and weight.device.type == "npu" and weight.dtype == torch.bfloat16):
+            weight = self._stable_contiguous(weight)
         # TORCH_DOWN/DOWN, disjoint from MX8/SMALLM shapes.
         if ((G2112_FLAGS["DOWN"] or G2112_FLAGS["TORCH_DOWN"])
                 and bias is None and activation is None and residual is None
@@ -452,22 +432,15 @@ class CannProjection:
 
             return square_cast.finplain(x, self._stable_contiguous(weight).t())
         if (
-            _BF16DIRECT_ON
-            and bias is None and activation is None and residual is None
+            bias is None and activation is None and residual is None
             and residual_gate is None and row_class is None and row_scale is None
             and x.ndim == 2 and weight.ndim == 2
             and x.dtype == weight.dtype == torch.bfloat16
             and x.device.type == "npu" and weight.device == x.device
-            and x.is_contiguous()
-            and tuple(x.shape) == (464, 2048)
+            and x.is_contiguous() and 1 <= x.shape[0] <= 8192 and x.shape[1] == 2048
             and tuple(weight.shape) in ((2048, 2048), (5120, 2048))
         ):
-            # trivial-epilogue prefill shapes route to one
-            # aclnnMatmul BF16 store (FP32 accumulate, single RNE, bitwise vs
-            # the Mm FP32 accumulator + Cast pair on both audited shapes; iso
-            # v2 card 5: -2.7/-5.3 us per call, hot==rot4).
-            _BF16DIRECT_COUNT["routed"] += 1
-            return torch.matmul(x, self._stable_contiguous(weight).t())
+            return torch.matmul(x, weight.t())
         # FINISH-BF16 (XINFER_FINISHBF16, default off): the vision bias+
         # residual (finres) and bias+gelu_tanh (gelu) finishes read one
         # aclnnMatmul BF16 store (FP32 accumulate, single RNE -- bitwise the
