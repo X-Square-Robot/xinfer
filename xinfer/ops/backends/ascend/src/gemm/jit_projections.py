@@ -15,40 +15,35 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Blocked Cube projections and vector SwiGLU for the 2112-row vision workload
-and selected prefill QKV shapes. FP32 accumulation visits K in sequential
-128-wide tiles; the epilogue controls where bias, SiLU and BF16 rounding occur.
-The first eager use compiles and warms each selected route before graph capture."""
+"""In-tree TileLang JIT blocked Cube projections and SIMD SwiGLU for Ascend 950DT.
 
-import os
+FP32 accumulation visits K in sequential 128-wide tiles; vector SwiGLU computes
+``g / (1 + exp(-g)) * u`` in FP32 with a single RNE BF16 store. The first eager
+use compiles and warms each route before NPU graph capture; hosts without the
+TileLang compiler disable JIT routes cleanly at import time.
+"""
+
 from contextlib import contextmanager
 
 import torch
 
 KSTEP = 128
+CORES = 64
+LANES = 64
 
-# (bm, bn, stages) per route -- the proto sweep winners (proto-g2112.json,
-# proto_silu_mul results); (64, 384) divides both 2112 rows and 3456 cols.
-GLU_CFG = (192, 128, 2)
 VITQKV_CFG = (192, 256, 2)
-DOWN_CFG = (192, 256, 2)
 PREFQKV_CFG = (256, 256, 2)
 SILU_MUL_TILE = (64, 384)
 
-_FLAG_NAMES = ("GLU", "VITQKV", "DOWN", "PREFQKV", "TORCH_GLU", "TORCH_DOWN")
-G2112_FLAGS = {name: os.environ.get(f"XINFER_G2112_{name}", "") not in ("", "0", "off")
-               for name in _FLAG_NAMES}
-
-# The torch-stream exchange must be installed BEFORE the delivery library's
-# first NPUGraph capture: a later install is swallowed by the stream provider
-# the FFI capture path registers, and every TileLang launch then misses the
-# capture (dbg-exch6/7, 2026-11-13). Engine startup imports this module well
-# before any device work, so arming it here is early enough; flags-off (base)
-# imports nothing.
-if any(G2112_FLAGS.values()):
+# Install the TorchNPU stream exchange before any NPU graph capture; hosts
+# without TileLang installed leave JIT routes disabled cleanly.
+try:
     from tilelang.ascend.torch_exchange import install_torch_npu_stream_exchange as _install_exchange
-
+except ImportError:
+    TILELANG_JIT_AVAILABLE = False
+else:
     _install_exchange()
+    TILELANG_JIT_AVAILABLE = True
 
 
 def _store_rne_bf16(value):
@@ -87,71 +82,8 @@ def _blocked_mm(pad_m, n, k, bm, bn, stages, out_dtype):
     return main
 
 
-def _glu_fused(pad_m, n2, k, bm, bn, stages):
-    import tilelang.ascend.language as T
-
-    n = n2 // 2
-    steps = k // KSTEP
-
-    @T.prim_func
-    def main(a_handle: T.handle, weight_handle: T.handle, bias_handle: T.handle, output_handle: T.handle):
-        A = T.match_buffer(a_handle, (pad_m, k), "bfloat16")
-        W = T.match_buffer(weight_handle, (n2, k), "bfloat16")
-        B = T.match_buffer(bias_handle, (n2,), "bfloat16")
-        OUT = T.match_buffer(output_handle, (pad_m, n), "bfloat16")
-        nblocks = n // bn
-        with T.Kernel((pad_m // bm) * nblocks) as block:
-            acc_g = T.alloc_l0c((bm, bn), "float32")
-            acc_u = T.alloc_l0c((bm, bn), "float32")
-            a_l1 = T.alloc_l1((bm, KSTEP), "bfloat16")
-            wg_l1 = T.alloc_l1((bn, KSTEP), "bfloat16")
-            wu_l1 = T.alloc_l1((bn, KSTEP), "bfloat16")
-            m0 = T.cast((block // nblocks) * bm, "int32")
-            n0 = T.cast((block % nblocks) * bn, "int32")
-            for kk in T.Pipelined(steps, num_stages=stages):
-                T.copy(A[m0 : m0 + bm, kk * KSTEP : (kk + 1) * KSTEP], a_l1)
-                T.copy(W[n0 : n0 + bn, kk * KSTEP : (kk + 1) * KSTEP], wg_l1)
-                T.copy(W[n + n0 : n + n0 + bn, kk * KSTEP : (kk + 1) * KSTEP], wu_l1)
-                T.gemm(a_l1, wg_l1, acc_g, transpose_B=True, clear_accum=kk == 0,
-                       unit_flag_ctrl=T.Select(kk == steps - 1, 3, 2))
-                T.gemm(a_l1, wu_l1, acc_u, transpose_B=True, clear_accum=kk == 0,
-                       unit_flag_ctrl=T.Select(kk == steps - 1, 3, 2))
-            ag_ub = T.alloc_shared((bm, bn // 2), "float32")
-            au_ub = T.alloc_shared((bm, bn // 2), "float32")
-            bg_ub = T.alloc_shared((bn // 2,), "bfloat16")
-            bu_ub = T.alloc_shared((bn // 2,), "bfloat16")
-            out_ub = T.alloc_shared((bm, bn // 2), "bfloat16")
-            T.dual_copy(acc_g, ag_ub, unit_flag_ctrl=3)
-            T.dual_copy(acc_u, au_ub, unit_flag_ctrl=3)
-            T.dual_copy(B[n0 : n0 + bn], bg_ub)
-            T.dual_copy(B[n + n0 : n + n0 + bn], bu_ub)
-            with T.SimtVF(threads=128):
-                for i, j in T.Parallel(bm, bn // 2):
-                    g = ag_ub[i, j] + T.cast(bg_ub[j], "float32")
-                    u = au_ub[i, j] + T.cast(bu_ub[j], "float32")
-                    out_ub[i, j] = _store_rne_bf16(g / (1.0 + T.exp(-g)) * u)
-            T.dual_copy(out_ub, OUT[m0 : m0 + bm, n0 : n0 + bn])
-
-    return main
-
-
-
-
-SIMD_SILU_MUL = os.environ.get("XINFER_ASCEND_SIMD_SILU_MUL", "") not in ("", "0", "off")
-CORES = 64
-LANES = 64
-
-
 def _silu_mul_simd(rows, cols, bm=2):
-    """GAP-WOSS-NONGE: rowpass CCE-vector silu*mul (production op order).
-
-    One contiguous bm x 2*cols GM->UB span, UNPK_B16 widen of gate and up,
-    vneg+vadd(1,.)+vexp+exact vdiv+vmul in FP32, one vcvt ROUND_R with a
-    PK_B32 store, one contiguous UB->GM span. Arithmetic order is the
-    production finish's ``g / (1 + exp(-g)) * u`` with the single final
-    round; the vector exp/div replace the scalar expf with the same FP32
-    semantics (measured: bitwise vs the torch FP32 chain on 7.3M cells).
-    """
+    """Row-tiled SIMD vector SwiGLU with exact FP32 division and single RNE BF16 store."""
     import tilelang.ascend.language as T
 
     @T.prim_func
@@ -200,8 +132,34 @@ def _silu_mul_simd(rows, cols, bm=2):
     return main
 
 
+def _silu_mul(rows, cols, bm, bi):
+    import tilelang.ascend.language as T
+
+    @T.prim_func
+    def main(g_handle: T.handle, out_handle: T.handle):
+        G = T.match_buffer(g_handle, (rows, 2 * cols), "bfloat16")
+        OUT = T.match_buffer(out_handle, (rows, cols), "bfloat16")
+        iblocks = cols // bi
+        with T.Kernel((rows // bm) * iblocks) as block:
+            g_bf = T.alloc_shared((bm, bi), "bfloat16")
+            u_bf = T.alloc_shared((bm, bi), "bfloat16")
+            o_bf = T.alloc_shared((bm, bi), "bfloat16")
+            m0 = T.cast((block // iblocks) * bm, "int32")
+            i0 = T.cast((block % iblocks) * bi, "int32")
+            T.copy(G[m0 : m0 + bm, i0 : i0 + bi], g_bf)
+            T.copy(G[m0 : m0 + bm, cols + i0 : cols + i0 + bi], u_bf)
+            with T.SimtVF(threads=128):
+                for i, j in T.Parallel(bm, bi):
+                    g = T.cast(g_bf[i, j], "float32")
+                    u = T.cast(u_bf[i, j], "float32")
+                    o_bf[i, j] = _store_rne_bf16(g / (1.0 + T.exp(-g)) * u)
+            T.copy(o_bf, OUT[m0 : m0 + bm, i0 : i0 + bi])
+
+    return main
+
+
 class _KernelStore:
-    """Lazy compile + per-stream warm tracking + route-owned FP32 buffers."""
+    """Lazy compile, per-stream warmup tracking, and route-owned FP32 buffers."""
 
     def __init__(self):
         self._kernels = {}
@@ -229,7 +187,7 @@ class _KernelStore:
     def gate(self, key, device):
         stream = torch.npu.current_stream(device).npu_stream
         if torch.npu.is_current_stream_capturing() and (stream, key) not in self._warmed:
-            raise RuntimeError(f"warm up the g2112 {key} route on this stream before graph capture")
+            raise RuntimeError(f"warm up the JIT projection {key} route on this stream before graph capture")
         return stream
 
     def mark(self, key, stream):
@@ -240,7 +198,7 @@ class _KernelStore:
         buf = self._buffers.get(buf_key)
         if buf is None:
             if torch.npu.is_current_stream_capturing():
-                raise RuntimeError(f"warm up the g2112 {key} route before graph capture")
+                raise RuntimeError(f"warm up the JIT projection {key} route before graph capture")
             buf = torch.empty(m, n, dtype=torch.float32, device=device)
             self._buffers[buf_key] = buf
         return buf
@@ -258,28 +216,11 @@ def _padded(x, pad):
     return ap
 
 
-def glu_route(x, weight, bias):
-    """[2112,1280] x [6912,1280] + BF16 bias -> [2112,3456] BF16, one launch."""
-    m, k = x.shape
-    n2 = weight.shape[0]
-    bm, bn, stages = GLU_CFG
-    pad = m if m % bm == 0 else (m + bm - 1) // bm * bm
-    key = ("glu", pad, n2, k, bm, bn, stages)
-    stream = _K.gate(key, x.device)
-    kernel = _K.kernel(key, lambda: _glu_fused(pad, n2, k, bm, bn, stages))
-    a = _padded(x, pad)
-    out = x.new_empty((pad, n2 // 2), dtype=torch.bfloat16)
-    kernel(a, weight, bias, out)
-    _K.mark(key, stream)
-    return out if pad == m else out[:m]
-
-
 def mm_fp32_route(x, weight, tag):
-    """The production FP32 [M,N] accumulator, produced by the Cube kernel."""
+    """Produce the FP32 ``[M, N]`` accumulator via a blocked Cube JIT kernel."""
     m, k = x.shape
     n = weight.shape[0]
-    cfg = {"vitqkv": VITQKV_CFG, "prefqkv": PREFQKV_CFG}[tag]
-    bm, bn, stages = cfg
+    bm, bn, stages = {"vitqkv": VITQKV_CFG, "prefqkv": PREFQKV_CFG}[tag]
     pad = m if m % bm == 0 else (m + bm - 1) // bm * bm
     key = (tag, pad, n, k, bm, bn, stages)
     stream = _K.gate(key, x.device)
@@ -293,60 +234,18 @@ def mm_fp32_route(x, weight, tag):
 
 @contextmanager
 def accumulator_route(x, weight, tag):
-    """The CannProjection.accumulator contract over the Cube kernel."""
+    """``CannProjection.accumulator`` context over ``mm_fp32_route``."""
     yield mm_fp32_route(x, weight, tag)
 
 
-def down_route(x, weight):
-    """[2112,3456] x [1280,3456] -> [2112,1280] BF16 (bitwise vs FP32+cast)."""
-    m, k = x.shape
-    n = weight.shape[0]
-    bm, bn, stages = DOWN_CFG
-    pad = m if m % bm == 0 else (m + bm - 1) // bm * bm
-    key = ("down", pad, n, k, bm, bn, stages)
-    stream = _K.gate(key, x.device)
-    kernel = _K.kernel(key, lambda: _blocked_mm(pad, n, k, bm, bn, stages, "bfloat16"))
-    a = _padded(x, pad)
-    out = x.new_empty((pad, n), dtype=torch.bfloat16)
-    kernel(a, weight, out)
-    _K.mark(key, stream)
-    return out if pad == m else out[:m]
-
-
-def _silu_mul(rows, cols, bm, bi):
-    import tilelang.ascend.language as T
-
-    @T.prim_func
-    def main(g_handle: T.handle, out_handle: T.handle):
-        G = T.match_buffer(g_handle, (rows, 2 * cols), "bfloat16")
-        OUT = T.match_buffer(out_handle, (rows, cols), "bfloat16")
-        iblocks = cols // bi
-        with T.Kernel((rows // bm) * iblocks) as block:
-            g_bf = T.alloc_shared((bm, bi), "bfloat16")
-            u_bf = T.alloc_shared((bm, bi), "bfloat16")
-            o_bf = T.alloc_shared((bm, bi), "bfloat16")
-            m0 = T.cast((block // iblocks) * bm, "int32")
-            i0 = T.cast((block % iblocks) * bi, "int32")
-            T.copy(G[m0 : m0 + bm, i0 : i0 + bi], g_bf)
-            T.copy(G[m0 : m0 + bm, cols + i0 : cols + i0 + bi], u_bf)
-            with T.SimtVF(threads=128):
-                for i, j in T.Parallel(bm, bi):
-                    g = T.cast(g_bf[i, j], "float32")
-                    u = T.cast(u_bf[i, j], "float32")
-                    o_bf[i, j] = _store_rne_bf16(g / (1.0 + T.exp(-g)) * u)
-            T.copy(o_bf, OUT[m0 : m0 + bm, i0 : i0 + bi])
-
-    return main
-
-
 def silu_mul_route(gate_up):
-    """Map [M, 2I] BF16 to [M, I] BF16 by computing SiLU(gate) * up in FP32 with one BF16 store."""
+    """Map ``[M, 2I]`` BF16 to ``[M, I]`` BF16 via FP32 ``SiLU(gate) * up`` and RNE BF16 store."""
     rows, twon = gate_up.shape
     cols = twon // 2
     bm, bi = SILU_MUL_TILE
     if rows % bm or cols % bi:
-        raise RuntimeError(f"samu route requires {bm}|rows and {bi}|cols, got {rows}x{cols}")
-    if SIMD_SILU_MUL and (rows, cols) == (2112, 3456) and gate_up.is_contiguous():
+        raise RuntimeError(f"silu_mul_route requires {bm}|rows and {bi}|cols, got {rows}x{cols}")
+    if (rows, cols) == (2112, 3456) and gate_up.is_contiguous():
         key = ("simd_silu_mul", rows, cols)
         stream = _K.gate(key, gate_up.device)
         kernel = _K.kernel(key, lambda: _silu_mul_simd(rows, cols))
@@ -354,7 +253,7 @@ def silu_mul_route(gate_up):
         kernel(gate_up.view(-1), out.view(-1))
         _K.mark(key, stream)
         return out
-    key = ("samu", rows, cols, bm, bi)
+    key = ("silu_mul", rows, cols, bm, bi)
     stream = _K.gate(key, gate_up.device)
     kernel = _K.kernel(key, lambda: _silu_mul(rows, cols, bm, bi))
     out = gate_up.new_empty((rows, cols), dtype=torch.bfloat16)

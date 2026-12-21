@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib
 import math
-import os
 from numbers import Integral, Real
 from threading import Lock
 
@@ -12,7 +10,6 @@ import torch
 import torch.nn.functional as F
 from xinfer.ops.backends.ascend import _native
 from xinfer.ops.backends.ascend.core import CORE
-from xinfer.ops.backends.ascend import action_gemm_m16
 
 
 _QKV_2B_CACHE_FINISH = None
@@ -44,7 +41,6 @@ def _qkv_2b_cache_finish_pair():
 
 _FLOAT_DTYPES = (torch.bfloat16, torch.float32)
 _INDEX_DTYPES = (torch.int32, torch.int64)
-_FP32_GLU_FINISH_ENV = "XINFER_ASCEND_ACTION_FP32_GLU_FINISH"
 
 
 def _check_tensor(tensor, name, device, shape, dtypes):
@@ -57,13 +53,6 @@ def _check_tensor(tensor, name, device, shape, dtypes):
         raise ValueError(
             f"{name} must have shape {shape}, dtype in {dtypes}, and device {device}"
         )
-
-
-def _finish_fp32_glu(projected):
-
-    output = torch.empty((projected.shape[0], 2560), dtype=torch.bfloat16, device=projected.device)
-    CORE.gemm_epilogue_glu(output, projected, 0, 2560)
-    return output
 
 
 class CannAction:
@@ -95,7 +84,6 @@ class CannAction:
             raise TypeError("accumulator must be a callable context manager factory")
         self._accumulator = accumulator
         self._precision = precision
-        self._use_fp32_glu_finish = os.environ.get(_FP32_GLU_FINISH_ENV) == "1"
         self._use_ada_rms = use_ada_rms
         self._use_qk_rms = use_qk_rms
         self._rms_norm = self._rotary = None
@@ -213,11 +201,6 @@ class CannAction:
         activation = self._matmul_input(x, weight, modulation, row_class, eps)
         with self._accumulator(activation, weight) as projected:
             y = self._finish_accumulation(projected, activation, x.shape[0], n)
-            if (self._use_fp32_glu_finish and self._precision == "bf16-round" and bias is None
-                    and x.shape in ((68, 1280), (76, 1280)) and weight.shape == (5120, 1280)
-                    and modulation.shape == (3, 3840) and row_class.dtype == torch.int32 and eps == 1e-6
-                    and y.is_contiguous() and y.data_ptr() % 32 == 0):
-                return _finish_fp32_glu(y)
             if bias is not None:
                 y = y + bias.float()
             gate, up = y.chunk(2, dim=1)
@@ -522,25 +505,13 @@ class CannAction:
             eps,
             allow_gate=True,
         )
-        # action-gemm-m16 qkv blade (XINFER_ASCEND_ACTION_GEMM_M16=qkv, default off): the m16
-        # action QKV projection rides the bitwise Cube kernel; the route is
-        # lock-free with no shared buffers (the WALLOSS-QKV capacity win).
-        if (action_gemm_m16.enabled("qkv")
-                and (m, n, x.shape[1]) == (16, 2560, 1024)
-                and x.dtype == weight.dtype == torch.bfloat16
-                and x.is_contiguous() and weight.is_contiguous()
-                and x.device.type == "npu"):
-            projected_ctx = contextlib.nullcontext(action_gemm_m16.qkv_fp32(x, weight))
-        else:
-            projected_ctx = self._accumulator(x, weight)
-        with projected_ctx as y:
+        with self._accumulator(x, weight) as y:
             _check_tensor(y, "accumulator result", x.device, (m, n), (torch.float32,))
             # One AOT kernel applies per-head normalization and partial RoPE, appends K/V,
             # and stores Q head-major alongside the packed gate.
             finish = _qkv_2b_cache_finish_pair()
             if (
                 finish is not None
-                and os.environ.get("XINFER_ASCEND_ACTION_QKV_NORM_ROPE_CACHE", "0") == "1"
                 and (m, n, x.shape[1], num_heads, num_kv_heads, head_dim)
                 == (16, 5120, 1024, 8, 2, 256)
                 and float(eps) == 1e-6

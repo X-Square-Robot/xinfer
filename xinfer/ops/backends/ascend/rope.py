@@ -16,12 +16,6 @@ _rope = getattr(xc, "Rope", None) if xc is not None else None
 _full = _rope().full if callable(_rope) else None
 
 
-def _gqa_bhsd():
-    import os
-
-    return "bhsd" in os.environ.get("XINFER_GQA_GLUE", "")
-
-
 @register("rope_full", backend="ascend", priority=PRIORITY, requires=xc if callable(_full) else None,
           version=VERSION, platforms=PLATFORMS)
 @partial(reference_rope_full,
@@ -47,7 +41,7 @@ def rope_full(q, k, cos, sin, rotary_dim):
     except (ImportError, OSError):
         _rope_bhsd = None
     # The public tensors are token-major views of the native head-major storage.
-    if (_rope_bhsd is not None and _gqa_bhsd()
+    if (_rope_bhsd is not None
             and int(rotary_dim) == 64
             and q.ndim == 4 and k.ndim == 4
             and q.shape[2] == 8 and q.shape[-1] == 256

@@ -10,12 +10,6 @@ from threading import Lock
 import torch
 from xinfer.ops.backends.ascend import _native
 from xinfer.ops.backends.ascend.core import CORE
-try:  # layout-reuse integration flags (XINFER_ASCEND_LAYOUT_REUSE, default off)
-    from xinfer.ops.backends.ascend.layout_reuse import enabled as _layout_reuse_enabled
-except Exception:  # pragma: no cover - optional mount
-
-    def _layout_reuse_enabled(_family):
-        return False
 
 _MAX_I32 = 2**31 - 1
 
@@ -176,14 +170,12 @@ class CannAttention:
 
             query = q.transpose(1, 2)
             if not query.is_contiguous():
-                if _layout_reuse_enabled("reuse_query_buffer"):
-                    def qbuf():
-                        return torch.empty((batch, heads, rows, dim), dtype=q.dtype, device=q.device)
-                    qbuf_v = self._warmed(("qbuf", *key), qbuf)
-                    qbuf_v.copy_(query)
-                    query = qbuf_v
-                else:
-                    query = query.contiguous()
+                qbuf_v = self._warmed(
+                    ("qbuf", *key),
+                    lambda: torch.empty((batch, heads, rows, dim), dtype=q.dtype, device=q.device),
+                )
+                qbuf_v.copy_(query)
+                query = qbuf_v
             keys, values = cache_bnsd(k_cache), cache_bnsd(v_cache)
             out = self._run_bnsd(query, keys, values, key, drop_mask, scale, 2, return_bnsd=return_bnsd)
         if return_bnsd:

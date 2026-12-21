@@ -19,8 +19,7 @@
 
 Residual-norm preparation writes a BF16 sum and its FP32 square; apply
 multiplies by the reciprocal RMS and zero-centered weight. Z/B/A splitting
-scales each row and packs its two outputs, and the SwiGLU epilogue multiplies
-the activated gate by the up projection. Vision QKV/RoPE writes directly
+scales each row and packs its two outputs. Vision QKV/RoPE writes directly
 in contiguous [3, rows, heads, dim] order."""
 
 import tilelang.ascend.language as T
@@ -183,42 +182,6 @@ def zbasplit(conv=6144, tail=2080, rows_per_tile=1, cores=CORES):
     return main
 
 
-def mulcast(half=6144, rows_per_tile=1, cores=CORES):
-    """out = rne(g * up) with g contiguous fp32 and up the high half of acc."""
-    width = 2 * half
-
-    @T.prim_func
-    def main(oh: T.handle, gh: T.handle, ah: T.handle, rows: T.int64):
-        out = T.match_buffer(oh, (rows * half,), "bfloat16")
-        g = T.match_buffer(gh, (rows * half,), "float32")
-        acc = T.match_buffer(ah, (rows * width,), "float32")
-        tiles = rows // rows_per_tile
-        with T.Kernel(cores) as core:
-            g_ub = T.alloc_shared((rows_per_tile * half,), "float32")
-            a_ub = T.alloc_shared((rows_per_tile * half,), "float32")
-            out_ub = T.alloc_shared((rows_per_tile * half,), "bfloat16")
-            T.annotate_buffer_versions({g_ub: 2, a_ub: 2, out_ub: 2})
-            for step in T.Pipelined(T.ceildiv(tiles, cores), num_stages=2):
-                tile = step * cores + core
-                if tile < tiles:
-                    gbase = T.cast(tile * rows_per_tile * half, "int32")
-                    abase = T.cast(tile * rows_per_tile * width + rows_per_tile * half, "int32")
-                    obase = T.cast(tile * rows_per_tile * half, "int32")
-                    T.copy(g[gbase : gbase + rows_per_tile * half], g_ub)
-                    T.copy(acc[abase : abase + rows_per_tile * half], a_ub)
-                    with T.SimdVF():
-                        m = T.simd.pset(32)
-                        for i in range(rows_per_tile * half // LANES):
-                            v = T.simd.vmul(T.simd.vld(g_ub[i * LANES]),
-                                            T.simd.vld(a_ub[i * LANES]), m)
-                            T.simd.vsts(out_ub[i * LANES],
-                                        T.simd.vcvt(v, "bfloat16", round="ROUND_R"),
-                                        dist="PK_B32")
-                    T.copy(out_ub, out[obase : obase + rows_per_tile * half])
-
-    return main
-
-
 def vision_qkv_rope_packed(heads=16, dim=64, half=32, rows_per_tile=2, cores=CORES):
     """Apply vision QKV bias and RoPE, storing contiguous [3,rows,heads,dim] output."""
     n = 3 * heads * dim
@@ -327,5 +290,4 @@ def build_programs():
     yield "normprep_c2048", normprep_c2048()
     yield "apply_rstd_c2048", apply_rstd_c2048()
     yield "zbasplit_c8224", zbasplit()
-    yield "mulcast_c6144", mulcast()
     yield "vision_qkv_rope_packed", vision_qkv_rope_packed()

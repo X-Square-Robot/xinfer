@@ -226,12 +226,6 @@ def segment_attention(q, k, v, cu_seqlens, *, scale=None):
 _bridge_gated_causal = getattr(attention, "gated_causal_attention", None) if attention is not None else None
 
 
-def _gqa_bhsd():
-    import os
-
-    return "bhsd" in os.environ.get("XINFER_GQA_GLUE", "")
-
-
 def _gqa_causal_bnsd(q, k, v, scale):
     """Dense causal FIA over head-major [H, L, D] GQA q/k/v.
 
@@ -268,18 +262,9 @@ def _gqa_causal_bnsd(q, k, v, scale):
          and (_bridge_gated_causal is not None
               or _varlen_accepts(q, k, v, seg_len=q.shape[0], causal=True, out_gate=gate)))
 def gated_causal_attention(q, k, v, gate, *, scale=None):
-    # Recover native head-major storage from the canonical token-major views.
+    # Recover native head-major storage from the canonical token-major views (``@partial`` validated layout).
     bq, bk, bv = q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1)
-    if (_gqa_bhsd()
-            and q.ndim == 3 and q.shape[1] == 8 and bq.is_contiguous()
-            and k.ndim == 3 and k.shape[1] == 2 and bk.is_contiguous()
-            and v.shape == k.shape and bv.is_contiguous()
-            and q.dtype == torch.bfloat16 and k.dtype == q.dtype
-            and v.dtype == q.dtype and q.device.type == "npu"
-            and k.shape[0] == q.shape[0]
-            and torch.is_tensor(gate) and gate.dtype == torch.bfloat16
-            and tuple(gate.shape) == (q.shape[0], q.shape[1] * q.shape[2])
-            and gate.device == q.device):
+    if q.shape[1] == 8 and k.shape[1] == 2 and bq.is_contiguous() and bk.is_contiguous() and bv.is_contiguous():
         out = _gqa_causal_bnsd(bq, bk, bv, scale)
         return out[0].flatten(1) * torch.sigmoid(gate)
     groups = q.shape[1] // k.shape[1]
@@ -298,7 +283,6 @@ def _gated_supported(q, k_cache, v_cache, prefix_len, new_pos, gate, *, flash_ma
         )
         or (
             _cache_supported(q, k_cache, v_cache, prefix_len, new_pos, flash_mask, scale)
-            and torch.is_tensor(gate)
             and gate.dtype == torch.bfloat16
             and gate.device == q.device
             and gate.shape == (q.shape[0], q.shape[1], q.shape[2] * q.shape[3])

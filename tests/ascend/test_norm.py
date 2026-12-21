@@ -74,10 +74,9 @@ def test_action_norm_checks_gate_layout_and_pinned_operands(monkeypatch):
 
 
 def test_ascend_norm_binding_preserves_the_layer_threshold(monkeypatch):
-    from xinfer.ops.backends.ascend import norm, fused_norm_reduction
+    from xinfer.ops.backends.ascend import fused_norm_reduction, norm
 
-    monkeypatch.setattr(fused_norm_reduction, "enabled", lambda family: family == "rmsfull")
-    monkeypatch.setattr(fused_norm_reduction, "from_layer", lambda: 8)
+    monkeypatch.setattr(fused_norm_reduction, "FROM_LAYER", 8)
     inputs = torch.ones(1, 3, 4), torch.ones(1, 3, 4), torch.zeros(4), 1e-6
     marker = torch.full((1, 3, 4), 7.0)
     monkeypatch.setattr(fused_norm_reduction, "rmsnorm_full", lambda *args: (marker, marker))

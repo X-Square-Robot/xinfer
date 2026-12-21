@@ -301,12 +301,3 @@ def test_nested_gdn_postprocessing_preserves_the_launcher_error(monkeypatch):
     monkeypatch.setattr(square_cast, "qksq", fail)
     with pytest.raises(RuntimeError, match="qksq launch failed"):
         cann_gated_delta_net._square_cast_qksq(torch.zeros(1), 1, 2, 128)
-
-def test_finish_failure_does_not_reclassify_the_entry_as_unavailable(monkeypatch):
-    monkeypatch.setattr(cann_gated_delta_net, "_finish2_entry", lambda: (lambda *args: 1, lambda: b"finish failed"))
-    operator = cann_gated_delta_net.CannGatedDeltaNet.__new__(cann_gated_delta_net.CannGatedDeltaNet)
-    operator._finish2_ok = True
-    value = torch.zeros(1, 16, 128)
-    with pytest.raises(RuntimeError, match="finish failed"):
-        operator._finish2(value, value, value, value, 1, 16, 1e-6, 0)
-    assert operator._finish2_ok

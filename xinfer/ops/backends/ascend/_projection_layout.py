@@ -1,16 +1,16 @@
-"""Split projection layouts, reusing the existing Ascend launchers unchanged."""
+"""Split projection layouts over the in-tree Ascend epilogue launchers."""
 
 import weakref
 
 import torch
 
-from xinfer.ops.backends.ascend import finishbf16, projection_norm_epilogue, fp32_accumulator_epilogue
+from xinfer.ops.backends.ascend import finishbf16, fp32_accumulator_epilogue, projection_norm_epilogue
 
 _rope_tables = {}
 
 
 def _expanded_rope(cos, sin):
-    """Expand the immutable tables once while their owners live, as CUDA caches its packed table."""
+    """Expand immutable half-width tables once while their owners live."""
     def key(tensor):
         version = None if tensor.is_inference() else tensor._version
         return tensor.device, tensor.data_ptr(), tuple(tensor.shape), tensor.stride(), version
@@ -27,42 +27,31 @@ def _expanded_rope(cos, sin):
 
 
 def qkv_rope_split(x, weight, bias, cos, sin, num_heads, head_dim, projection):
-    """Separate Q/K/V planes when one of the existing fused projections accepts the call."""
-    # The existing fused routes consume the full rotate-half table and are enabled together.
-    if head_dim != 64 or not fp32_accumulator_epilogue.enabled("vrope") or cos.dim() != 2:
+    """Produce separate Q/K/V planes when a fused vision QKV+RoPE route accepts the call."""
+    if head_dim != 64 or cos.dim() != 2:
         return None
     cos2, sin2 = _expanded_rope(cos, sin)
-    if x.dim() != 2 or cos2.shape[-1] != head_dim:
+    if x.dim() != 2 or cos2.shape[-1] != head_dim or projection is None:
         return None
-    if finishbf16.enabled("vrope"):
-        packed = finishbf16.vrope_bf16(x, weight, bias, cos2, sin2, num_heads, head_dim)
-        if packed is not None:
-            return packed.unbind(0)
-    if projection is None:
-        return None
-    if projection_norm_epilogue.enabled("vropepack"):
-        with projection.accumulator(x, weight) as acc:
-            packed = projection_norm_epilogue.vision_qkv_rope_packed(acc, bias, cos2, sin2, num_heads, head_dim)
-        if packed is not None:
-            return packed.unbind(0)
     with projection.accumulator(x, weight) as acc:
+        packed = projection_norm_epilogue.vision_qkv_rope_packed(acc, bias, cos2, sin2, num_heads, head_dim)
+        if packed is not None:
+            return packed.unbind(0)
         out = x.new_empty((x.shape[0], 3 * num_heads * head_dim), dtype=torch.bfloat16)
         fused = fp32_accumulator_epilogue.vision_qkv_rope(acc, bias, cos2, sin2, out, num_heads, head_dim)
-    if fused is not None:
-        return fused.view(x.shape[0], 3, num_heads, head_dim).unbind(1)
+        if fused is not None:
+            return fused.view(x.shape[0], 3, num_heads, head_dim).unbind(1)
     return None
 
 
 def gemm_split(x, weight, split_size, row_scale, projection):
-    """The existing fused projection/row-mask/split route, or None for an unsupported call."""
-    # Both ZBA kernels write 6144 and 2080 columns. Only the row count is passed at launch.
+    """Fused GDN ZBA projection + row-mask + ``(6144, 2080)`` split, or ``None``."""
     if x.dim() != 2 or row_scale is None or split_size != 6144:
         return None
-    if finishbf16.enabled("zba"):
-        split = finishbf16.zbasplit_bf16(x, weight, row_scale, split_size)
-        if split is not None:
-            return split
-    if projection_norm_epilogue.enabled("zbasplit") and projection is not None:
+    split = finishbf16.zbasplit_bf16(x, weight, row_scale, split_size)
+    if split is not None:
+        return split
+    if projection is not None:
         with projection.accumulator(x, weight) as acc:
             return projection_norm_epilogue.zbasplit(acc, row_scale, split_size)
     return None

@@ -13,8 +13,6 @@ The in-tree CANN adapters handle supported projections in eager execution and gr
 Stream-K reductions may differ at rounding level across runs.
 """
 
-import os
-
 import torch
 
 from xinfer.ops.backends.ascend import _native
@@ -39,12 +37,7 @@ def _action(projection):
     factory = getattr(bridge("cann_action"), "CannAction", None)
     if not callable(factory):
         return None
-    # The action-precision run knob (the retired backend flag, renamed with
-    # the XINFER_ prefix like its siblings): bf16-round is the single-RNE form
-    # the 20.62 stack ran; bf16-split2 (the default) splits the normalized
-    # activation into high/low BF16 halves for a compensated accumulator.
-    precision = os.environ.get("XINFER_ASCEND_ACTION_PRECISION", "bf16-split2")
-    return factory(projection.accumulator, precision=precision)
+    return factory(projection.accumulator, precision="bf16-round")
 
 
 canonical_gemm = canonical("gemm_epilogue", reference.gemm_epilogue)
@@ -58,11 +51,6 @@ native_gemm = canonical_gemm or getattr(cann_projection, "gemm_epilogue", None)
 cann_glu = getattr(cann_projection, "gemm_glu_epilogue", None)
 native_qkv = canonical_qkv or getattr(cann_projection, "qkv_rope_epilogue", None)
 native_cache = canonical_cache or getattr(cann_action, "qkv_rope_kvcache", None)
-# The WALL-OSS-1.0-Nano action QKV takes the CANN action bridge first as well: its 2b-qkv tail-fused kernel (one
-# AOT launch for the per-head RMS norm, the (1 + w) factors, the 64-dim partial rotary, the head-major
-# K/V append and the packed [Q | gate] return) and its memoized torch chain for other shapes are the
-# lineage's fast paths - the raw [N, K] weight the unified projection entry would take runs its generic
-# route there. The unified entry stays the fallback for builds without the bridge.
 native_2b_cache = getattr(cann_action, "qkv_norm_rope_kvcache", None)
 
 
@@ -123,11 +111,7 @@ def qkv_rope_epilogue(x, weight, bias, cos, sin, num_heads, head_dim, *, qk_orde
 
 def _qkv_rope_split_fallback(x, weight, bias, cos, sin, num_heads, head_dim, *, qk_order="standard"):
     out = _qkv_rope_packed(x, weight, bias, cos, sin, num_heads, head_dim, qk_order=qk_order)
-    from xinfer.ops.backends.ascend.layout_reuse import enabled
-
-    if enabled("contiguous_qkv"):
-        return out.view(x.shape[0], 3, num_heads, head_dim).permute(1, 0, 2, 3).contiguous().unbind(0)
-    return out.view(x.shape[0], 3, num_heads, head_dim).unbind(1)
+    return out.view(x.shape[0], 3, num_heads, head_dim).permute(1, 0, 2, 3).contiguous().unbind(0)
 
 
 @register("qkv_rope_split", backend="ascend", priority=PRIORITY, platforms=PLATFORMS,
@@ -256,12 +240,6 @@ def _ft_qkv_factor_pair(q_weight, k_weight):
             _native.derived("qkv_norm_factor", k_weight, lambda: k_weight.float() + 1))
 
 
-def _gqa_bhsd():
-    import os
-
-    return "bhsd" in os.environ.get("XINFER_GQA_GLUE", "")
-
-
 @register("qkv_norm_split", backend="ascend", priority=PRIORITY, platforms=PLATFORMS,
           requires=xc if callable(_qkv_2b_pair) else None,
           version=VERSION)
@@ -280,12 +258,6 @@ def qkv_norm_split(packed, q_weight, k_weight, num_heads, num_kv_heads, head_dim
         split = _qkv_2b_split(packed, q_weight, k_weight, tail)
         if split is not None:
             return split
-    # 2B-COVERAGE: the vectorized split/apply kernel rides the AOT launcher (ctypes; the internal
-    # xinfer_aot_* launcher precedent) with the torch-chain FP32 statistics and the (weight + 1)
-    # factors mirrored verbatim from the reference's _zero_centered_heads chain — the library's
-    # scalar qkv_split_rstd measured slower than the reference tail at the prefill shapes (149 us
-    # per call at 464 rows), and this kernel is bitwise to the composition on identical statistics.
-    # The module is absent without the delivered package and the guard falls through below.
     try:
         from xinfer.ops.backends.ascend.qkv_split_vec import qkv_split_vec as _qkv_vec
     except (ImportError, OSError):
@@ -314,21 +286,12 @@ def qkv_norm_split(packed, q_weight, k_weight, num_heads, num_kv_heads, head_dim
         rq = torch.rsqrt(q32.pow(2).mean(-1, keepdim=True) + float(eps)).reshape(-1)
         rk = torch.rsqrt(k32.pow(2).mean(-1, keepdim=True) + float(eps)).reshape(-1)
         qf, kf = _ft_qkv_factor_pair(q_weight, k_weight)
-        if (_gqa_bhsd() and _qkv_bhsd is not None and (b * n) % 8 == 0):
-            # GQA-GLUE knife 1: head-major BHSD q/k/v direct
-            # production (bitwise-equal values; layout permutation).
+        if _qkv_bhsd is not None and (b * n) % 8 == 0:
+            # Direct head-major BHSD q/k/v production (bitwise-equal values; layout permutation).
             q, k, v, gate = _qkv_bhsd(packed, rq, rk, qf, kf)
             return q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), gate
         return _qkv_vec(packed, rq, rk, qf, kf)
     raise ValueError("QKV layout is not supported by the native projection")
-
-
-# ``qkv_norm_rope_kvcache`` is the unified projection entry with the norm, RoPE and cache writes as epilogues.
-# The recorded reason for keeping it on the reference (a workspace the caller had to size, so it could not be
-# captured) no longer holds: this build sizes its workspace per stream, the lineage binding of this same entry
-# runs captured, and the fused path is far ahead of the composition (about 60 us against more than 300 per call
-# at the action shape). The raw ``[N, K]`` weight takes the unified entry's generic route; prepacking at load
-# time is the model-side follow-up that would take the fast kernels.
 
 
 @register("qkv_norm_rope_kvcache", backend="ascend", priority=PRIORITY, platforms=PLATFORMS,

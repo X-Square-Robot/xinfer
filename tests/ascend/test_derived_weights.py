@@ -35,20 +35,15 @@ def test_transposed_parameter_views_hit_the_same_copy_in_inference_mode():
     assert owner() is None and copied() is None and not _native._derived
 
 
-@pytest.mark.parametrize("mode", ["prepack", "splitk"])
-def test_packed_projection_weights_do_not_keep_the_model_alive(monkeypatch, mode):
-    monkeypatch.setattr(cann_projection, "_MX8_DOWN_MODE", mode)
+def test_packed_projection_weights_do_not_keep_the_model_alive(monkeypatch):
     monkeypatch.setattr(cann_projection, "_MX8_DOWN_SPLITK", 4)
     projection = _projection()
     generator = torch.Generator().manual_seed(4)
     weight = torch.randn(6, 8, generator=generator)
     x = torch.randn(3, 8, generator=generator)
     owner = weakref.ref(weight)
-    if mode == "prepack":
-        expected = torch.mm(x, weight.t().contiguous())
-    else:
-        packed = weight.t().reshape(4, -1, 6).contiguous()
-        expected = torch.bmm(x.reshape(3, 4, -1).permute(1, 0, 2), packed).sum(0)
+    packed = weight.t().reshape(4, -1, 6).contiguous()
+    expected = torch.bmm(x.reshape(3, 4, -1).permute(1, 0, 2), packed).sum(0)
     with torch.no_grad():
         torch.testing.assert_close(projection._mx8_down(x, weight), expected, rtol=0, atol=0)
         entries = tuple(entry[1] for entry in _native._derived.values())
@@ -59,8 +54,7 @@ def test_packed_projection_weights_do_not_keep_the_model_alive(monkeypatch, mode
     assert owner() is None and not _native._derived
 
 
-def test_existing_kn_storage_is_not_retained_through_a_cached_alias(monkeypatch):
-    monkeypatch.setattr(cann_projection, "_MX8_DOWN_MODE", "prepack")
+def test_existing_kn_storage_is_not_retained_through_a_cached_alias():
     weight = torch.nn.Parameter(torch.ones(8, 6), requires_grad=False)
     owner = weakref.ref(weight)
     _projection()._mx8_down(torch.ones(3, 8), weight.t())
@@ -187,7 +181,7 @@ def test_gdn_gate_preparation_follows_weight_lifetime_and_version(monkeypatch):
 
 @pytest.mark.parametrize("helper", ["action", "bias", "fused_rmsnorm", "buffered_add_rmsnorm"])
 def test_norm_and_bias_forms_follow_owner_lifetime_and_inplace_updates(helper):
-    from xinfer.ops.backends.ascend import cann_action, fused_rmsnorm, buffered_add_rmsnorm
+    from xinfer.ops.backends.ascend import buffered_add_rmsnorm, cann_action, fused_rmsnorm
 
     action = cann_action.CannAction.__new__(cann_action.CannAction)
     convert = {"action": action._one_plus, "bias": cann_projection._bias_fp32,
@@ -207,7 +201,7 @@ def test_norm_and_bias_forms_follow_owner_lifetime_and_inplace_updates(helper):
 
 
 def test_existing_fp32_norm_and_bias_forms_are_not_cached_as_their_own_owner():
-    from xinfer.ops.backends.ascend import fused_rmsnorm, buffered_add_rmsnorm
+    from xinfer.ops.backends.ascend import buffered_add_rmsnorm, fused_rmsnorm
 
     weight = torch.ones(8)
     for convert in (cann_projection._bias_fp32, fused_rmsnorm._weight32, buffered_add_rmsnorm._weight32):

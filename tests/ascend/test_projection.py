@@ -68,9 +68,7 @@ def test_other_split_points_bypass_both_fixed_width_kernels(monkeypatch, split_s
     def unexpected(*args):
         pytest.fail("a fixed-width ZBA path was selected for a different split")
 
-    monkeypatch.setattr(layout.finishbf16, "enabled", lambda family: True)
     monkeypatch.setattr(layout.finishbf16, "zbasplit_bf16", unexpected)
-    monkeypatch.setattr(layout.projection_norm_epilogue, "enabled", lambda family: True)
     monkeypatch.setattr(gemm, "cann_projection", SimpleNamespace(accumulator=unexpected))
     monkeypatch.setattr(gemm, "gemm_epilogue", reference.gemm_epilogue)
     x = torch.tensor([[1.0], [2.0]], dtype=torch.bfloat16)
@@ -84,8 +82,6 @@ def test_other_split_points_bypass_both_fixed_width_kernels(monkeypatch, split_s
 def test_fused_projection_execution_errors_do_not_fall_back(monkeypatch):
     from xinfer.ops.backends.ascend import _projection_layout as layout
 
-    monkeypatch.setattr(layout.finishbf16, "enabled", lambda family: True)
-
     def fail(*args):
         raise RuntimeError("launch failed")
 
@@ -95,12 +91,11 @@ def test_fused_projection_execution_errors_do_not_fall_back(monkeypatch):
 
 
 def test_composite_projection_does_not_activate_previously_unselected_fusions(monkeypatch):
-    from xinfer.ops.backends.ascend import gemm, fused_rmsnorm
+    from xinfer.ops.backends.ascend import fused_rmsnorm, gemm
 
     def unselected(*args, **kwargs):
         pytest.fail("the composite operator activated an unselected fusion")
 
-    monkeypatch.setattr(fused_rmsnorm, "enabled", lambda family: True)
     monkeypatch.setattr(fused_rmsnorm, "gemm_add_rmsnorm", unselected)
     monkeypatch.setattr(gemm, "cann_projection", SimpleNamespace(
         _stable_contiguous=lambda weight: weight.contiguous(), gemm_add_rms_norm=unselected))

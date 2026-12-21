@@ -49,14 +49,14 @@ _DIRECTORIES = {
         "smallm_bnsd_o_proj_m32", "smallm_bnsd_o_proj_m64", "gemm_qkv_cache_bias_rope_m16",
         "gemm_qkv_cache_bias_rope_prefill", "gemm_qkv_vision_rope_finish",
         "gemm_glu_fp32_finish_split_2048", "gemm_glu_fp32_finish_split_11008", "gemm_glu_fp32_finish_split_6144",
-        "action_gemm_m16_o_proj", "action_gemm_m16_gateup_glu", "action_gemm_m16_down", "action_gemm_m16_qkv"),
+        "action_gemm_m16_gateup_glu", "action_gemm_m16_down"),
     "norm": (
         "rms_apply_rstd_h2048", "rms_consistent_ubv_h1280", "rms_consistent_generic_h1024_f32in",
         "rms_consistent_ub_h1280", "rms_consistent_generic_h1280", "rms_consistent_ub_h2048",
         "rms_consistent_generic_h1024", "adarmsnorm_action_double_bf16_f32",
         "adarmsnorm_action_gated_bf16_f32", "adarmsnorm_action_double_bf16_f32_pinned",
         "adarmsnorm_action_gated_bf16_f32_pinned", "rmsnorm_full_c2048", "normprep_c2048",
-        "apply_rstd_c2048", "zbasplit_c8224", "mulcast_c6144", "vision_qkv_rope_packed",
+        "apply_rstd_c2048", "zbasplit_c8224", "vision_qkv_rope_packed",
         "add_rmsnorm_h1280_double_buffer_fp32_weight", "add_rmsnorm_h2048_double_buffer_fp32_weight", "rmsnorm_m16_h1024", "rmsnorm_m16_h1024_fp32_input", "rmsnorm_unified_buffer_h2048_fp32_weight",
         "qkv_split_vec_bhsd_h256", "rope_half_d64_bhsd"),
     "attn": (
