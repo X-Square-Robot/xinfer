@@ -18,6 +18,7 @@ import torch
 from xinfer.ops.backends.ascend import _native
 from xinfer.ops.backends.ascend._support import PLATFORMS, PRIORITY, VERSION, bridge, canonical, partial, xc
 from xinfer.ops.backends.ascend.norm import add_rms_norm, norm_library
+from xinfer.ops.backends.ascend import _mxfp8
 from xinfer.ops.reference import gemm as reference
 from xinfer.ops.registry import register
 
@@ -310,3 +311,25 @@ def qkv_norm_rope_kvcache(x, weight, q_weight, k_weight, cos, sin, k_cache, v_ca
         extra_cols=weight.shape[0] - (num_heads + 2 * num_kv_heads) * head_dim,
         qk_norm=_qk_norm(q_weight, k_weight, float(eps), zero_centered=True),
         kv_cache=(k_cache, v_cache, int(start)), backend="auto")
+
+
+@register("mxfp8_quantize", backend="ascend", **_mxfp8.MXFP8)
+def mxfp8_quantize(x, *, share_scale_128=True):
+    return _mxfp8.quantize(x, share_scale_128=share_scale_128)
+
+
+@register("mxfp8_gemm_epilogue", backend="ascend", deterministic=False, **_mxfp8.MXFP8)
+def mxfp8_gemm_epilogue(x, weight, bias=None, *, activation=None, residual=None, row_mask=None, out_quant=False):
+    return _mxfp8.gemm_epilogue(
+        x, weight, bias, activation=activation, residual=residual, row_mask=row_mask, out_quant=out_quant
+    )
+
+
+@register("mxfp8_gemm_glu_quantize", backend="ascend", deterministic=False, **_mxfp8.MXFP8)
+def mxfp8_gemm_glu_quantize(x, weight):
+    return _mxfp8.gemm_glu_quantize(x, weight)
+
+
+@register("mxfp8_qkv_rope_epilogue", backend="ascend", deterministic=False, **_mxfp8.MXFP8)
+def mxfp8_qkv_rope_epilogue(x, weight, bias, cos, sin, num_heads, head_dim):
+    return _mxfp8.qkv_rope_epilogue(x, weight, bias, cos, sin, num_heads, head_dim)

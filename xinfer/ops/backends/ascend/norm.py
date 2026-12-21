@@ -16,6 +16,7 @@ import torch
 from xinfer.ops.backends.ascend._support import (
     PLATFORMS, PRIORITY, VERSION, canonical, entry, has_functions, partial, xc,
 )
+from xinfer.ops.backends.ascend import _mxfp8
 from xinfer.ops.reference.norm import (
     add_rms_norm as reference_add_rms_norm,
     add_zero_centered_rms_norm as reference_add_zero_centered_rms_norm,
@@ -287,3 +288,18 @@ def identity_layer_norms_(residual, branch, branch_gate, input_modulation, post_
                        pinned_input_modulation=pinned_input_modulation,
                        pinned_post_modulation=pinned_post_modulation, pinned_rows=pinned_rows)
     return gate
+
+
+@register("mxfp8_layer_norm_quantize", backend="ascend", **_mxfp8.MXFP8)
+def mxfp8_layer_norm_quantize(x, weight, bias, eps):
+    return _mxfp8.layer_norm_quantize(x, weight, bias, eps, layer_norm_cast)
+
+
+@register("mxfp8_zero_centered_rms_norm_quantize", backend="ascend", **_mxfp8.MXFP8)
+def mxfp8_zero_centered_rms_norm_quantize(x, weight, eps):
+    return _mxfp8.rmsnorm_quantize(x, weight, eps, zero_centered=True)
+
+
+@register("mxfp8_add_zero_centered_rms_norm_quantize", backend="ascend", **_mxfp8.MXFP8)
+def mxfp8_add_zero_centered_rms_norm_quantize(x, residual, weight, eps):
+    return _mxfp8.rmsnorm_quantize(x, weight, eps, residual=residual, zero_centered=True)
