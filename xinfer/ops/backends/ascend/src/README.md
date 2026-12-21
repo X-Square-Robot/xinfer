@@ -1,9 +1,9 @@
 # Ascend kernel library
 
-The Wall-OSS and Wall-X 2B AOT entries build into `xinfer_kernels_ascend.so`, next to
+The WALL-OSS-0.5 and WALL-OSS-1.0-Nano AOT entries build into `xinfer_kernels_ascend.so`, next to
 the Python backend. TVM-FFI and the C-ABI launch adapters use the same library.
 
-The in-tree JIT entries compile during warmup.
+Optional JIT projection entries (`gemm/jit_projections.py`) compile during warmup when the TileLang compiler is available in the runtime environment and fall back to AOT / CANN projections otherwise.
 
 ## Build
 
@@ -32,7 +32,7 @@ are needed. The TileLang compiler and standard Ascend SDK remain toolchain depen
 | Directory | Operations |
 |---|---|
 | `gemm` | projections and fused projection finishes |
-| `attn` | attention and gated activation |
+| `attn` | unified split-KV cache attention (`attention_kvcache`) and gated packing |
 | `gdn` | Gated DeltaNet preparation and convolution |
 | `norm` | normalization and rotary/split layouts |
 | `denoise` | flow input and output |

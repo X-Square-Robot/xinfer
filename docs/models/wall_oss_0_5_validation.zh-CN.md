@@ -4,7 +4,7 @@
 
 导航：[用法](wall_oss_0_5.zh-CN.md) · [设计](wall_oss_0_5_design.zh-CN.md)
 
-当前状态在 RTX 5090（功耗上限 575 W，flash-attn 2.8.3.post1）上使用一个内部 checkpoint 验证。eager BF16 参考、与它的对照以及 optimized 组合的结果来自 torch 2.10.0+cu130，其余结果来自 torch 2.9.1+cu130，但默认后端上参考组合的组批、填充和延迟结果来自 torch 2.10.0+cu130，其 action 阶段在 cuBLAS 上运行。
+下文涵盖使用同一内部 checkpoint 在 RTX 5090（功耗上限 575 W，flash-attn 2.8.3.post1）与[昇腾 950DT](#昇腾-950dt) 上的验证结果。在 RTX 5090 上，eager BF16 参考、与它的对照以及 optimized 组合的结果来自 torch 2.10.0+cu130，其余结果来自 torch 2.9.1+cu130，但默认后端上参考组合的组批、填充和延迟结果来自 torch 2.10.0+cu130，其 action 阶段在 cuBLAS 上运行。
 
 ## 摘要
 
@@ -165,3 +165,11 @@ RTX 5090（驱动 595.91.07，功率上限 575 W，运行结束时 SM 时钟 290
 - `image_preprocess_device="gpu"` 在离线检查之外的表现：闭环行为。
 - Thor（SM110）。
 - 闭环任务质量；本页涵盖数值等价性、离线精度检查和速度。
+
+## 昇腾 950DT
+
+在昇腾 950DT（`ascend950dt9582`，CANN 9.3.0、PyTorch 2.10.0、TorchNPU 与 `xinfer_kernels_ascend.so`）上使用 [wall_oss_0_5.env](../../examples/ascend/wall_oss_0_5.env) 测得。闭环容量测试采用 CPU 图像预处理，每档 8 轮、每台机器人 80 次请求（剔除前 20 次）。
+
+| 计算组合 | 视觉 | 预填充 | 动作 | 阶段合计 | DVPP P50 | CPU P50 | 容量（台） | 服务端 P50 / P95 | 峰值吞吐 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| BF16 | 13.17 ms | 15.66 ms | 7.33 ms | 36.17 ms | 40.0 ms | 41.6 ms | 5 | 113.3 / 131.5 ms | 30.7 req/s |

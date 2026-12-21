@@ -4,9 +4,9 @@ English | [简体中文](wall_oss_1_0_nano.zh-CN.md)
 
 Use the model ID `wall-oss-1.0-nano` to serve a BF16 WALL-OSS-1.0-Nano checkpoint on a CUDA GPU or on an Ascend 950DT NPU; the [Ascend guide](../ascend950dt.md) covers the build and device setup for the latter, and the commands below use `--device cuda`. The model takes three camera views, the state of a desktop dual-arm robot and a task instruction. Each call predicts 16 steps for both arms. Real-time chunking (RTC) can pin part of the previous action so consecutive predictions overlap.
 
-See the [validation results](wall_oss_1_0_nano_validation.md) for latency, single-GPU capacity and open-loop accuracy on the RTX 5090.
+See the [validation results](wall_oss_1_0_nano_validation.md) for latency, single-accelerator capacity and open-loop accuracy on the RTX 5090 and Ascend 950DT.
 
-For lower-precision inference on CUDA, add `--model-options '{"quantization":"mxfp8"}'` (or `"nvfp4"`) to the serving command below, or pass `quantization="mxfp8"` (or `"nvfp4"`) to `Policy`. This uses the same checkpoint and quantizes the vision blocks and prompt projections at load time. The action stage retains its BF16 composition. See the [model design](wall_oss_1_0_nano_design.md) ([MXFP8](wall_oss_1_0_nano_design.md#mxfp8), [NVFP4](wall_oss_1_0_nano_design.md#nvfp4)) for stage selection, operator requirements and validation.
+For lower-precision inference on CUDA or Ascend 950DT, add `--model-options '{"quantization":"mxfp8"}'` (or `"nvfp4"` on CUDA SM120) to the serving command below, or pass `quantization="mxfp8"` to `Policy`. This uses the same checkpoint and quantizes the vision blocks and prompt projections at load time. The action stage retains its BF16 composition. See the [model design](wall_oss_1_0_nano_design.md) ([MXFP8](wall_oss_1_0_nano_design.md#mxfp8), [NVFP4](wall_oss_1_0_nano_design.md#nvfp4)) for stage selection, operator requirements and validation.
 
 ## Checkpoint requirements
 

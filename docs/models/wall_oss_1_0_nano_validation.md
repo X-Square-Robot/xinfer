@@ -2,7 +2,7 @@
 
 English | [简体中文](wall_oss_1_0_nano_validation.zh-CN.md)
 
-These BF16 measurements used one WALL-OSS-1.0-Nano checkpoint on an NVIDIA GeForce RTX 5090. The November 13 benchmark measured single-request latency and serving capacity with this repository. The earlier upstream runs below measured individual stages and compared predicted actions with the checkpoint's BF16 sampler. See the [performance table](../performance.md) and [model guide](wall_oss_1_0_nano.md).
+The sections below report BF16 measurements on an NVIDIA GeForce RTX 5090 (the November 13 single-request latency and serving capacity run, and earlier per-stage and BF16-sampler accuracy checks), followed by BF16 and MXFP8 validation on [Ascend 950DT](#ascend-950dt). See the [performance table](../performance.md) and [model guide](wall_oss_1_0_nano.md).
 
 ## Single request and serving capacity
 
@@ -42,3 +42,14 @@ A separate check used the checkpoint's BF16 sampler as the baseline and exact pr
 The optimized composition preserved the pinned RTC prefix exactly. For the reference composition, prompt prefill matched the sampler's prompt-only pass bit for bit on four checked requests. Given the sampler's K/V cache, the action stage also matched bit for bit on four requests covering flow and RTC. End to end, the reference composition's mean absolute normalized-action differences were 0.0016 (flow), 0.0014 (RTC 3) and 0.0010 (RTC 6), each over 72 requests. A separate check comparing xcompute `7336b0d` with `0c48a46` found bitwise-identical optimized actions on all 216 requests.
 
 The full-checkpoint runs used separately held weights and captured observations. The repository includes [tiny-checkpoint tests](../../tests/models/test_wall_oss_1_0_nano_tiny.py) that exercise both compositions locally. Both compositions also pass the internal precision gate on recorded robot data.
+
+## Ascend 950DT
+
+Measured on Ascend 950DT (`ascend950dt9582`, CANN 9.3.0, PyTorch 2.10.0, TorchNPU and `xinfer_kernels_ascend.so`) with [wall_oss_1_0_nano.env](../../examples/ascend/wall_oss_1_0_nano.env) and [wall_oss_1_0_nano_mxfp8.env](../../examples/ascend/wall_oss_1_0_nano_mxfp8.env). Closed-loop capacity uses CPU image preprocessing and 8 rounds of 80 requests per robot (first 20 excluded).
+
+| Composition | Vision | Prefill | Action | Stage sum | DVPP P50 | CPU P50 | Capacity (robots) | Server P50 / P95 | Peak throughput |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| BF16 | 4.52 ms | 8.72 ms | 5.51 ms | 18.75 ms | 20.6 ms | 36.0 ms | 15 | 129.1 / 164.5 ms | 84.5 req/s |
+| MXFP8 (vision, prefill) | 3.78 ms | 7.33 ms | 5.50 ms | 16.61 ms | 18.6 ms | 33.2 ms | 19 | 116.8 / 150.9 ms | 104.5 req/s |
+
+On the precision gate against the BF16 reference composition, MXFP8 measured relative L2 differences of 0.032–0.072 with `all_deterministic=True` and zero graph captures after warmup.
