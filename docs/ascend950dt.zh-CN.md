@@ -2,7 +2,9 @@
 
 [English](ascend950dt.md) | 简体中文
 
-WALL-OSS-0.5 和 WALL-OSS-1.0-Nano 在昇腾 950DT（`ascend950dt9582`）上复用共享的算子注册表和引擎。仓内 TileLang AOT 算子与 CANN 桥接构建为 `xinfer_kernels_ascend.so`（`ascend:kernels`），涵盖统一的分块 KV 缓存注意力（`attention_kvcache`，支持无门控与双舍入精确 RNE 门控）、零拷贝 token-major `BSND` / `BNSD_BSND` QKV–注意力–投影流水线、融合 RMSNorm / AdaRMSNorm / Gated DeltaNet / 流匹配算子，以及在运行环境装有 TileLang 编译器时按需预热编译的 `jit_projections`。通用半切分 `rope_full` 与原生 MXFP8（`ascend:torch_npu`，硬件 1×32 E8M0 块缩放与 `_AscendMxScale` 零拷贝透传）直接基于 CANN / TorchNPU 原语执行。
+WALL-OSS-0.5 和 WALL-OSS-1.0-Nano 在昇腾 950DT（`ascend950dt9582`）上复用共享的算子注册表和引擎。仓内 TileLang AOT 算子与 CANN 桥接构建为 `xinfer_kernels_ascend.so`（`ascend:kernels`），涵盖统一的分块 KV 缓存注意力（`attention_kvcache`，支持无门控与双舍入精确 RNE 门控）、零拷贝 token-major `BSND` / `BNSD_BSND` QKV–注意力–投影流水线、融合 RMSNorm / AdaRMSNorm / Gated DeltaNet / 流匹配算子，以及在运行环境装有 TileLang 编译器时按需预热编译的 `jit_projections`。通用半切分 `rope_full` 在 FP32 下旋转，最后转回输入类型。
+
+MXFP8 默认每 128 列共享一个 E8M0 缩放因子，在 CANN 的四个 32 列槽位中重复存储。显式传入 `share_scale_128=False` 才使用独立的 32 列缩放。普通 BF16 输出使用 `npu_quant_matmul`。需要保留累加精度的旋转、激活和重新量化路径使用 FP32 投影，可能缓存反量化后的权重。比较性能时请同时记录预热后的显存和峰值显存。
 
 ## 运行环境
 
@@ -13,7 +15,7 @@ WALL-OSS-0.5 和 WALL-OSS-1.0-Nano 在昇腾 950DT（`ascend950dt9582`）上复�
 WALL-OSS-0.5 和 WALL-OSS-1.0-Nano 均沿用标准 checkpoint 和请求格式。`xinfer-serve` 默认使用 CPU 处理图像，通过 `--model-options` 传入 `"image_preprocess_device":"gpu"`（仓内 `examples/ascend/*.env` 配方已默认设置）即可启用设备侧图像处理；PyACL DVPP V2 可用时，`Policy` 默认走设备路径（`Policy(image_preprocess_device="gpu")`）。不要把该选项放入 `processing`。
 不支持的 JPEG 格式（包括渐进式 JPEG）会记录告警，再由主机解码、设备缩放。精度和性能结果应记录图像路径。
 
-JPEG 解码器位于各平台模块。`platforms.devices.jpeg_decoder_for(device)` 按需选择 `NpuJpegDecoder`（`xinfer/platforms/npu_jpeg.py`），接口为 `device`、`__call__(jpegs)` 和 `close()`。每波多路相机图像在按分辨率持久缓存的 DVPP VDEC 通道上并发解码，经流水化 DVPP VPC 硬件直接转为平面 CHW uint8 RGB（等待期间释放 Python GIL；奇数宽高或灰度图自动回退 `_rgb`），并通过 64 KiB 分桶的 DVPP 缓冲池配合流完成事件异步拷贝回收。引擎保留输入映射、上传原始帧，并对原始帧和解码后的图像应用相同的 resize 步骤。
+`platforms.devices.jpeg_decoder_for(device)` 按需选择 `NpuJpegDecoder`（`xinfer/platforms/npu/jpeg.py`）。解码器按分辨率复用最多 16 个 DVPP VDEC 通道。主机取帧并等待 VPC 转色完成，灰度图和不支持的转色组合回退到 `_rgb`。设备拷贝异步执行，流事件完成后才复用源缓冲区。VPC 等待失败时，在成功销毁通道后才回收相关缓冲区。引擎对原始帧和解码后的图片执行相同的缩放步骤。
 
 ## 编译
 
@@ -106,6 +108,12 @@ XINFER_ASCEND_KERNELS=0 pytest -q tests/ascend
 ```
 
 这些测试检查加载器、布局、workspace、生命周期和配方契约，不执行昇腾算子，也不能证明设备数值正确。在独占预留的 950DT 上，构建原生动态库并运行两个配方。使用相同的准备后输入和显式噪声比较 eager 与图执行，再通过 WebSocket 服务测试真实请求。检查无预热的冷请求和预热后的新形状能按需捕获，之后同形状请求能够回放。
+
+在装有 TorchNPU 的 950DT 上重新构建并启用原生动态库。以下测试覆盖 BF16 分块抵消、行缩放、MXFP8 分组和缩放更新，以及 DVPP 和图回放。请核对跳过原因，确保运行了预期的设备实现。
+
+```bash
+python -m pytest -q -rs tests/unit/test_npu_precision.py tests/unit/test_npu_device_images.py tests/unit/test_npu_runtime.py
+```
 
 运行[精度门禁](precision.zh-CN.md)和[基准测试](benchmark.zh-CN.md)，记录源码和动态库
 身份、计算组合、算子选择、图像路径、checkpoint 身份与图计数。加速器 trace 和实验保留在推理包之外。

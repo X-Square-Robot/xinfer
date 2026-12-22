@@ -297,9 +297,9 @@ def mxfp8_layer_norm_quantize(x, weight, bias, eps):
 
 @register("mxfp8_zero_centered_rms_norm_quantize", backend="ascend", **_mxfp8.MXFP8)
 def mxfp8_zero_centered_rms_norm_quantize(x, weight, eps):
-    return _mxfp8.rmsnorm_quantize(x, weight, eps, zero_centered=True)
+    return _mxfp8.rmsnorm_quantize(x, weight, eps)
 
 
 @register("mxfp8_add_zero_centered_rms_norm_quantize", backend="ascend", **_mxfp8.MXFP8)
 def mxfp8_add_zero_centered_rms_norm_quantize(x, residual, weight, eps):
-    return _mxfp8.rmsnorm_quantize(x, weight, eps, residual=residual, zero_centered=True)
+    return _mxfp8.rmsnorm_quantize(x, weight, eps, residual=residual)

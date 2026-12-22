@@ -2,7 +2,9 @@
 
 English | [简体中文](ascend950dt.zh-CN.md)
 
-WALL-OSS-0.5 and WALL-OSS-1.0-Nano use the shared operator registry and engine on Ascend 950DT (`ascend950dt9582`). In-tree TileLang AOT kernels and CANN bridges build into `xinfer_kernels_ascend.so` (`ascend:kernels`), covering unified split-KV cache attention (`attention_kvcache`, ungated and exact-RNE gated), zero-copy token-major `BSND` / `BNSD_BSND` QKV-attention-projection pipelines, fused RMSNorm / AdaRMSNorm / Gated DeltaNet / flow kernels, and optional `jit_projections` warmup compilation when the TileLang compiler is installed. General half-split `rope_full` and native MXFP8 (`ascend:torch_npu`, hardware 1×32 E8M0 block scaling with zero-copy `_AscendMxScale` passthrough) run on CANN / TorchNPU primitives.
+WALL-OSS-0.5 and WALL-OSS-1.0-Nano use the shared operator registry and engine on Ascend 950DT (`ascend950dt9582`). In-tree TileLang AOT kernels and CANN bridges build into `xinfer_kernels_ascend.so` (`ascend:kernels`), covering unified split-KV cache attention (`attention_kvcache`, ungated and exact-RNE gated), zero-copy token-major `BSND` / `BNSD_BSND` QKV-attention-projection pipelines, fused RMSNorm / AdaRMSNorm / Gated DeltaNet / flow kernels, and optional `jit_projections` warmup compilation when the TileLang compiler is installed. General half-split `rope_full` rotates in FP32 and casts back to the input dtype.
+
+MXFP8 shares one E8M0 scale across 128 columns by default and repeats it in four 32-column CANN slots. Explicit `share_scale_128=False` selects independent 32-column scales. Plain BF16 output uses `npu_quant_matmul`. Rotary, activation and requantization paths use FP32 projections to preserve accumulator precision and can cache dequantized weights. Record both steady-state and peak device memory when benchmarking.
 
 ## Runtime
 
@@ -14,7 +16,7 @@ WALL-OSS-0.5 and WALL-OSS-1.0-Nano use their standard checkpoint and request for
 Unsupported JPEG profiles, including progressive JPEGs, log a warning and use host decoding with device
 resize. Record the image path in precision and performance results.
 
-JPEG decoders live in the platform modules. `platforms.devices.jpeg_decoder_for(device)` lazily selects `NpuJpegDecoder` (`xinfer/platforms/npu_jpeg.py`), exposing `device`, `__call__(jpegs)` and `close()`. Each camera wave is decoded concurrently on persistent per-resolution DVPP VDEC channels, converted to planar CHW uint8 RGB in pipelined DVPP VPC hardware (waiting with the Python GIL released, or falling back to `_rgb` on odd dimensions and grayscale), and copied asynchronously from a 64 KiB-bucketed DVPP buffer pool behind stream completion events. The engine preserves the input mapping, uploads raw frames and applies the common resize steps to both raw and decoded images.
+`platforms.devices.jpeg_decoder_for(device)` lazily selects `NpuJpegDecoder` (`xinfer/platforms/npu/jpeg.py`). It reuses up to 16 DVPP VDEC channels by resolution. The host retrieves each frame and waits for VPC color conversion. Grayscale and unsupported conversions use `_rgb`. Device copies run asynchronously and stream events protect their source buffers. After a failed VPC wait, the decoder retains the buffers until channel teardown succeeds. The engine applies the same resize steps to raw frames and decoded images.
 
 ## Build
 
@@ -111,6 +113,12 @@ XINFER_ASCEND_KERNELS=0 pytest -q tests/ascend
 ```
 
 These tests check loader, layout, workspace, lifetime, and recipe contracts; they do not execute Ascend kernels or establish device numerics. On an exclusively reserved 950DT, build the native library and run both recipes. Compare fixed prepared inputs and explicit noise between eager and graph execution, then exercise real requests through the WebSocket service. Check lazy capture on a cold request without warmup and on a new shape after warmup, followed by replay of that shape.
+
+On a 950DT with TorchNPU, rebuild and enable the native library. Check the reported skips to confirm the expected providers ran. These tests cover BF16 cancellation and row scaling, MXFP8 scale groups and updates, DVPP, and graph replay.
+
+```bash
+python -m pytest -q -rs tests/unit/test_npu_precision.py tests/unit/test_npu_device_images.py tests/unit/test_npu_runtime.py
+```
 
 Run the [precision gate](precision.md) and [benchmarks](benchmark.md), recording source and library identity,
 composition, operator selection, image path, checkpoint identity and graph counters. Keep accelerator traces

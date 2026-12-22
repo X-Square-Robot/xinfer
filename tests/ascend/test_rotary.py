@@ -20,6 +20,18 @@ def _fake_npu_rotary_mul(x: torch.Tensor, c2: torch.Tensor, s2: torch.Tensor, ro
     return (xf * cf + rot_x * sf).to(x.dtype).contiguous()
 
 
+def test_rotary_preserves_fp32_angles_until_after_cancellation(monkeypatch):
+    monkeypatch.setattr(_rotary, "torch_npu", SimpleNamespace(npu_rotary_mul=_fake_npu_rotary_mul))
+    q = torch.full((1, 2, 1, 128), 16.0, dtype=torch.bfloat16)
+    theta = torch.full((1, 2, 64), torch.pi / 4 - 0.002)
+    cos, sin = theta.cos(), theta.sin()
+    assert torch.equal(cos.bfloat16(), sin.bfloat16())
+    expected, _ = reference_rope_full(q, q, cos, sin, 128)
+    assert expected[0, 0, 0, 0] > 0
+    rotated, _ = _rotary.npu_rope_full(q, q, cos, sin, 128)
+    assert torch.equal(rotated, expected)
+
+
 @pytest.mark.parametrize(
     ("b", "seq", "hq", "hkv", "dim", "rot", "cos_b", "split_qkv"),
     [
