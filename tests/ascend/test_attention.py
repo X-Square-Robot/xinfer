@@ -3,6 +3,7 @@
 from inspect import unwrap
 from threading import Lock
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -216,6 +217,35 @@ def test_admitted_attention_kvcache_launch_failure_propagates(monkeypatch):
     mask = torch.zeros(1, 1, 432, 2, dtype=torch.int32)
     with pytest.raises(RuntimeError, match="native execution failed"):
         unwrap(attn.gated_kvcache_attention)(q, cache, cache, prefix, 416, gate, flash_mask=mask, scale=256**-0.5)
+
+
+def test_attention_kvcache_warmup_can_bind_the_c_abi(monkeypatch):
+    # Fail immediately on recursive lock acquisition.
+    lock = Lock()
+
+    class CheckedLock:
+        def __enter__(self):
+            assert lock.acquire(blocking=False)
+
+        def __exit__(self, *args):
+            lock.release()
+
+    calls = []
+    monkeypatch.setattr(akv, "_LOCK", CheckedLock())
+    monkeypatch.setattr(akv, "_ENTRIES", {})
+    monkeypatch.setattr(akv, "_WARMED_DEVICES", set())
+    monkeypatch.setattr(akv, "torch", MagicMock())
+    monkeypatch.setattr(_native, "capturing", lambda device: False)
+    monkeypatch.setattr(_native, "launch_kernel", lambda *args: False)
+    monkeypatch.setattr(_native, "core_library", lambda: object())
+    monkeypatch.setattr(_native, "aot_entry", lambda lib, name, pointers, scalars: name)
+    monkeypatch.setattr(_native, "launch", lambda entry, tensors, scalars: calls.append(entry))
+    device = SimpleNamespace(type="npu", index=0)
+    akv._warmup_device(device)
+    warmed = calls.copy()
+    assert any("_scan_" in name for name in warmed) and any("_reduce_" in name for name in warmed)
+    akv._warmup_device(device)
+    assert calls == warmed
 
 
 def test_cold_attention_kvcache_capture_without_warmup_raises(monkeypatch):

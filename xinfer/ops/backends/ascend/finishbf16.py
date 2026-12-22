@@ -1,4 +1,4 @@
-"""Single-pass BF16 finishes over ``aclnnMatmul`` BF16 stores for prefill SwiGLU and GDN ZBA."""
+"""Single-pass BF16 finish over ``aclnnMatmul`` BF16 stores for prefill SwiGLU."""
 
 from __future__ import annotations
 
@@ -64,21 +64,3 @@ def glu_split_bf16(x, weight, half=6144):
     out = x.new_empty((rows, half), dtype=torch.bfloat16)
     _launch("glu_split_bf16_c6144", (out, acc16), (rows,))
     return out
-
-
-def zbasplit_bf16(x, weight, keep, conv=6144):
-    """``(rne(f32(a16) * keep), rne(f32(b16) * keep))`` over the ``[M, 8224]`` BF16 store."""
-    if not (_flat(x) and _flat(weight)
-            and x.dtype == weight.dtype == torch.bfloat16 and x.dim() == 2
-            and tuple(weight.shape) == (8224, 2048) and x.shape[1] == 2048
-            and weight.device == x.device
-            and _flat(keep) and keep.dtype == torch.float32
-            and tuple(keep.shape) == (x.shape[0],) and keep.device == x.device
-            and x.shape[0] > 0):
-        return None
-    rows = x.shape[0]
-    acc16 = _bf16_store(x, weight)
-    conv_buf = x.new_empty((rows, conv), dtype=torch.bfloat16)
-    zba_buf = x.new_empty((rows, 8224 - conv), dtype=torch.bfloat16)
-    _launch("zbasplit_bf16_c8224", (conv_buf, zba_buf, acc16, keep), (rows,))
-    return conv_buf, zba_buf

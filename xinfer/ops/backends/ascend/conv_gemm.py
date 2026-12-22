@@ -43,13 +43,12 @@ def _pad(device, dtype):
 
 
 def _weight_rows(conv_weight):
-    """``[C, 4]`` BF16 depthwise filters -> cached ``[4, C]`` tap-major copy attached to ``conv_weight``."""
-    got = getattr(conv_weight, "_conv_gemm_wt", None)
-    if (got is None or got.shape != (conv_weight.shape[1], conv_weight.shape[0])
-            or got.device != conv_weight.device):
-        got = conv_weight.t().contiguous()
-        conv_weight._conv_gemm_wt = got
-    return got
+    """Cache a tap-major copy for each version of the depthwise filters."""
+    def pack():
+        return conv_weight.detach().t().contiguous()
+
+    # Inference tensors have no version counter to detect in-place updates.
+    return pack() if conv_weight.is_inference() else _native.derived("conv_gemm_taps", conv_weight, pack)
 
 
 def _envelope(qkv, conv_weight):

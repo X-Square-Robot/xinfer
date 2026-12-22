@@ -142,7 +142,7 @@ def zbasplit(conv=6144, tail=2080, rows_per_tile=1, cores=CORES):
         keep = T.match_buffer(kh, (rows,), "float32")
         tiles = rows // rows_per_tile
         with T.Kernel(cores) as core:
-            acc_ub = T.alloc_shared((span,), "float32")
+            acc_ub = T.alloc_shared((span + tail_pad - tail,), "float32")
             keep_ub = T.alloc_shared((rows_per_tile,), "float32")
             o1_ub = T.alloc_shared((rows_per_tile * conv,), "bfloat16")
             o2_ub = T.alloc_shared((rows_per_tile * tail_pad,), "bfloat16")
@@ -152,7 +152,7 @@ def zbasplit(conv=6144, tail=2080, rows_per_tile=1, cores=CORES):
                 if tile < tiles:
                     base = T.cast(tile * span, "int32")
                     rbase = T.cast(tile * rows_per_tile, "int32")
-                    T.copy(acc[base : base + span], acc_ub)
+                    T.copy(acc[base : base + span], acc_ub[0:span])
                     T.copy(keep[rbase : rbase + rows_per_tile], keep_ub)
                     with T.SimdVF():
                         m = T.simd.pset(32)

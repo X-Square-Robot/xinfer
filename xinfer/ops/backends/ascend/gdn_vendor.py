@@ -38,9 +38,10 @@ def gdrprep(zba, A_log, dt_bias, tokens, hv, dv, dtype):
     if hv != 16 or dv != 128 or dtype != torch.bfloat16:
         return None
     premul = _native.derived("gdrprep_exp", A_log, lambda: -(A_log.float().exp()))
-    dtf = (
-        dt_bias if dt_bias.dtype == torch.float32 else _native.derived("gdrprep_dt", dt_bias, lambda: dt_bias.float())
-    )
+    if dt_bias.dtype == torch.float32:
+        dtf = dt_bias.contiguous()
+    else:
+        dtf = _native.derived("gdrprep_dt", dt_bias, lambda: dt_bias.float().contiguous())
     beta = torch.empty(tokens, hv, dtype=torch.bfloat16, device=zba.device)
     gpre = torch.empty(tokens, hv, dtype=torch.float32, device=zba.device)
     if not _launch("gdrprep_bf16", [zba, dtf, beta, gpre], [tokens]):

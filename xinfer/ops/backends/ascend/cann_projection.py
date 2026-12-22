@@ -40,7 +40,6 @@ _ACTIVATIONS = {
 }
 _FLOAT_DTYPES = (torch.bfloat16, torch.float32)
 _MAX_I32 = 2**31 - 1
-_MX8_DOWN_SPLITK = 4
 _PLAIN_GEMM_SHAPES = {(2048, 2048), (2048, 5120), (1024, 1536), (1024, 4096), (2048, 1024)}
 _TILED_BIAS_ROUTES = None
 
@@ -163,16 +162,6 @@ class CannProjection:
             return weight
         return _native.derived("cann_contiguous", weight, weight.contiguous)
 
-    def _mx8_down(self, x, weight):
-        """4-way split-K ``bmm`` reduction for ``[M, 11008] x [2048, 11008]`` down projections."""
-        x = x.contiguous()
-        split = weight.t().reshape(_MX8_DOWN_SPLITK, -1, weight.shape[0])
-        stacked = (split if split.is_contiguous() else
-                   _native.derived(("mx8_split", _MX8_DOWN_SPLITK), weight, split.contiguous))
-        rows = x.shape[0]
-        view = x.reshape(rows, _MX8_DOWN_SPLITK, -1).permute(1, 0, 2)
-        return torch.bmm(view, stacked).sum(0)
-
     @contextmanager
     def _project(self, x, weight, shape):
         m, n, k = shape
@@ -259,15 +248,14 @@ class CannProjection:
         """Project ``[M, K]`` by ``[N, K]`` weights, apply the FP32 epilogue, and return BF16."""
         shape = _geometry(x, weight)
         m, n, k = shape
-        weight = self._stable_contiguous(weight)
         trivial = (
             bias is None and activation is None and residual is None
             and residual_gate is None and row_class is None and row_scale is None
         )
-        if trivial and (m, n, k) == (2112, 1280, 3456):
+        # Round only the complete product. BF16 split-K partials can lose cancelling terms.
+        if trivial and ((m, n, k) == (2112, 1280, 3456) or (n, k) == (2048, 11008)):
             return torch.mm(x, weight.t())
-        if trivial and (n, k) == (2048, 11008):
-            return self._mx8_down(x, weight)
+        weight = self._stable_contiguous(weight)
         if trivial and x.is_contiguous():
             if (m, n, k) == (16, 1024, 2048):
                 if action_gemm_m16 is not None:

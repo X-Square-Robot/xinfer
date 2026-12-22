@@ -27,6 +27,7 @@ M_BLOCK = 16
 _ENTRIES: dict[str, tuple] = {}
 _WARMED_DEVICES: set[int | None] = set()
 _LOCK = Lock()
+_WARMUP_LOCK = Lock()  # Warmup may need to acquire the C-ABI entry lock.
 
 
 def _device_ok(q: torch.Tensor) -> bool:
@@ -144,7 +145,7 @@ def _warmup_device(device: torch.device) -> None:
         raise RuntimeError("attention_kvcache must run once eagerly before NPU graph capture")
     if device.type != "npu":
         return
-    with _LOCK:
+    with _WARMUP_LOCK:
         if idx in _WARMED_DEVICES:
             return
         with torch.npu.device(device):

@@ -4,7 +4,7 @@ import weakref
 
 import torch
 
-from xinfer.ops.backends.ascend import finishbf16, fp32_accumulator_epilogue, projection_norm_epilogue
+from xinfer.ops.backends.ascend import fp32_accumulator_epilogue, projection_norm_epilogue
 
 _rope_tables = {}
 
@@ -45,13 +45,10 @@ def qkv_rope_split(x, weight, bias, cos, sin, num_heads, head_dim, projection):
 
 
 def gemm_split(x, weight, split_size, row_scale, projection):
-    """Fused GDN ZBA projection + row-mask + ``(6144, 2080)`` split, or ``None``."""
-    if x.dim() != 2 or row_scale is None or split_size != 6144:
+    """Scale the FP32 GDN projection before rounding and splitting into ``(6144, 2080)``."""
+    if (projection is None or x.dim() != 2 or weight.shape != (8224, x.shape[1]) or split_size != 6144
+            or row_scale is None or row_scale.device != x.device or row_scale.dtype != torch.float32
+            or row_scale.shape != (x.shape[0],) or not row_scale.is_contiguous()):
         return None
-    split = finishbf16.zbasplit_bf16(x, weight, row_scale, split_size)
-    if split is not None:
-        return split
-    if projection is not None:
-        with projection.accumulator(x, weight) as acc:
-            return projection_norm_epilogue.zbasplit(acc, row_scale, split_size)
-    return None
+    with projection.accumulator(x, weight) as acc:
+        return projection_norm_epilogue.zbasplit(acc, row_scale, split_size)
