@@ -1,6 +1,6 @@
 """The Ascend device's platform: TorchNPU discovery and capability resolution.
 
-CANN DVPP V2 JPEG decoding lives in ``xinfer.platforms.npu_jpeg`` behind the shared
+CANN DVPP V2 JPEG decoding lives in ``xinfer.platforms.npu.jpeg`` behind the shared
 ``jpeg_decoder_for`` contract; ``npu_platform`` queries ``npu_device_images_available()``
 from that module while keeping TorchNPU device, graph, and stream-priority discovery here.
 """
@@ -13,7 +13,7 @@ import torch
 
 from xinfer.platforms.devices import device_module_for
 from xinfer.platforms.interface import Platform, PlatformCapabilities
-from xinfer.platforms.npu_jpeg import NpuJpegDecoder, load_npu_media, npu_device_images_available
+from xinfer.platforms.npu.jpeg import NpuJpegDecoder, load_npu_media, npu_device_images_available
 
 __all__ = [
     "NpuJpegDecoder",

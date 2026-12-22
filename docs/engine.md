@@ -120,13 +120,12 @@ stage, so no stage reads freed memory. If decoding raises, only that request
 fails (its tensors held until the thread's event); `shutdown` drains the
 thread and stops it. Warmup requests take the same path.
 
-The decoder (`xinfer.engine.device_images`) is created on the thread for the
-first request with device images, by `xinfer.platforms.devices.jpeg_decoder_for`:
-on CUDA, NVIDIA's nvImageCodec (`xinfer.platforms.cuda.CudaJpegDecoder`).
-Without a CUDA device or without nvImageCodec, every request with device
-images fails with that reason; under `xinfer serve --warmup` the warmup
-requests are prepared by the same processors, so the server then fails at
-startup.
+On the first request with device images, the image thread calls
+`xinfer.platforms.devices.jpeg_decoder_for`. CUDA uses nvImageCodec through
+`xinfer.platforms.cuda.jpeg.CudaJpegDecoder`. Ascend uses CANN DVPP through
+`xinfer.platforms.npu.jpeg.NpuJpegDecoder`. Both return RGB tensors for the
+engine's shared resize steps. If the platform lacks its decoder, image
+preparation fails. Warmup requests use the same path.
 
 nvImageCodec decodes the batch on the decoder's own stream with nvJPEG's
 hardware decoder, which runs on the GPU's JPEG engine (NVJPG, which the RTX

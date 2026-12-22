@@ -12,6 +12,30 @@ from xinfer.models.interface import DeviceImage
 from xinfer.platforms import cuda, devices
 
 
+def test_decoder_packages_preserve_platform_entry_points():
+    from xinfer.platforms import npu
+    from xinfer.platforms.cuda.jpeg import CudaJpegDecoder
+    from xinfer.platforms.npu.jpeg import NpuJpegDecoder
+
+    assert cuda.CudaJpegDecoder is CudaJpegDecoder
+    assert npu.NpuJpegDecoder is NpuJpegDecoder
+
+
+def test_cuda_event_query_failure_preserves_pending_images():
+    decoder = object.__new__(cuda.CudaJpegDecoder)
+    decoder._free = []
+
+    def fail():
+        raise RuntimeError("event query failed")
+
+    pending = [(SimpleNamespace(query=lambda: True), [object()]), (SimpleNamespace(query=fail), [object()])]
+    decoder._copying = list(pending)
+    with pytest.raises(RuntimeError, match="event query failed"):
+        decoder([])
+    assert not decoder._free
+    assert decoder._copying == pending
+
+
 @pytest.mark.parametrize(("requested", "index"), [("cuda", 4), (torch.device("cuda:2"), 2)])
 def test_jpeg_factory_normalizes_the_device_before_creating_its_decoder(monkeypatch, requested, index):
     created = []
