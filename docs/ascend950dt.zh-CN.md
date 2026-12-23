@@ -4,7 +4,7 @@
 
 WALL-OSS-0.5 和 WALL-OSS-1.0-Nano 在昇腾 950DT（`ascend950dt9582`）上复用共享的算子注册表和引擎。仓内 TileLang AOT 算子与 CANN 桥接构建为 `xinfer_kernels_ascend.so`（`ascend:kernels`），涵盖统一的分块 KV 缓存注意力（`attention_kvcache`，支持无门控与双舍入精确 RNE 门控）、零拷贝 token-major `BSND` / `BNSD_BSND` QKV–注意力–投影流水线、融合 RMSNorm / AdaRMSNorm / Gated DeltaNet / 流匹配算子，以及在运行环境装有 TileLang 编译器时按需预热编译的 `jit_projections`。通用半切分 `rope_full` 在 FP32 下旋转，最后转回输入类型。
 
-MXFP8 默认每 128 列共享一个 E8M0 缩放因子，在 CANN 的四个 32 列槽位中重复存储。显式传入 `share_scale_128=False` 才使用独立的 32 列缩放。普通 BF16 输出使用 `npu_quant_matmul`。需要保留累加精度的旋转、激活和重新量化路径使用 FP32 投影，可能缓存反量化后的权重。比较性能时请同时记录预热后的显存和峰值显存。
+MXFP8 默认每 128 列共享一个 E8M0 缩放因子，在 CANN 的四个 32 列槽位中重复存储。显式传入 `share_scale_128=False` 才使用独立的 32 列缩放。普通 BF16 输出使用 `npu_quant_matmul`。需要保留累加精度的尾处理（激活、SwiGLU、RMSNorm、QKV RoPE 和重新量化）在 MXFP8 输入上以 `output_dtype=torch.float32` 调用 `npu_quant_matmul` 得到 FP32 累加结果，再经融合尾处理或 CANN 旋转在 FP32 下计算后一次性舍入为 BF16；1×128 量化及融合激活/归一化量化使用 `src/mxfp8` 下的 TileLang AOT 算子。比较性能时请同时记录预热后的显存和峰值显存。
 
 ## 运行环境
 

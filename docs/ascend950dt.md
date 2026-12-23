@@ -4,7 +4,7 @@ English | [简体中文](ascend950dt.zh-CN.md)
 
 WALL-OSS-0.5 and WALL-OSS-1.0-Nano use the shared operator registry and engine on Ascend 950DT (`ascend950dt9582`). In-tree TileLang AOT kernels and CANN bridges build into `xinfer_kernels_ascend.so` (`ascend:kernels`), covering unified split-KV cache attention (`attention_kvcache`, ungated and exact-RNE gated), zero-copy token-major `BSND` / `BNSD_BSND` QKV-attention-projection pipelines, fused RMSNorm / AdaRMSNorm / Gated DeltaNet / flow kernels, and optional `jit_projections` warmup compilation when the TileLang compiler is installed. General half-split `rope_full` rotates in FP32 and casts back to the input dtype.
 
-MXFP8 shares one E8M0 scale across 128 columns by default and repeats it in four 32-column CANN slots. Explicit `share_scale_128=False` selects independent 32-column scales. Plain BF16 output uses `npu_quant_matmul`. Rotary, activation and requantization paths use FP32 projections to preserve accumulator precision and can cache dequantized weights. Record both steady-state and peak device memory when benchmarking.
+MXFP8 shares one E8M0 scale across 128 columns by default and repeats it in four 32-column CANN slots. Explicit `share_scale_128=False` selects independent 32-column scales. Plain BF16 output uses `npu_quant_matmul`. Epilogues that preserve accumulator precision (activation, SwiGLU, RMSNorm, QKV RoPE and requantization) run `npu_quant_matmul` with `output_dtype=torch.float32` on MXFP8 operands and apply fused epilogues or CANN rotary in FP32 before a single BF16 rounding; 1x128 quantization and fused activation/norm quantization use the TileLang AOT kernels in `src/mxfp8`. Record both steady-state and peak device memory when benchmarking.
 
 ## Runtime
 
