@@ -35,6 +35,11 @@ def _pack_swizzle(mx_scale: torch.Tensor, rows: int, k: int) -> torch.Tensor:
     )
 
 
+def _ver(tensor: torch.Tensor) -> int | None:
+    owner = tensor if tensor._base is None else tensor._base
+    return None if owner.is_inference() else owner._version
+
+
 class _AscendMxScale(torch.Tensor):
     """Zero-allocation 1-D ``SWIZZLE_32_4_4`` view over raw CANN ``[M, ceil(K / 64), 2]`` scales."""
 
@@ -53,10 +58,27 @@ class _AscendMxScale(torch.Tensor):
         self._rows = rows
         self._k = k
         self._packed: torch.Tensor | None = None
+        self._packed_self_ver: int | None = None
+        self._packed_raw_ver: int | None = None
+        self._packed_ver: int | None = None
 
     def materialize(self) -> torch.Tensor:
         if self._packed is None:
             self._packed = _pack_swizzle(self._raw, self._rows, self._k)
+            self._packed_self_ver = _ver(self)
+            self._packed_raw_ver = _ver(self._raw)
+            self._packed_ver = _ver(self._packed)
+            return self._packed
+        cur_self_ver = _ver(self)
+        cur_packed_ver = _ver(self._packed)
+        cur_raw_ver = _ver(self._raw)
+        if cur_self_ver != self._packed_self_ver or cur_packed_ver != self._packed_ver:
+            return self._packed
+        if cur_raw_ver != self._packed_raw_ver:
+            self._packed = _pack_swizzle(self._raw, self._rows, self._k)
+            self._packed_self_ver = cur_self_ver
+            self._packed_raw_ver = cur_raw_ver
+            self._packed_ver = _ver(self._packed)
         return self._packed
 
     __torch_function__ = torch._C._disabled_torch_function_impl
@@ -123,12 +145,35 @@ def _dequantize(q: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
 
 
 def _fp32_weight(q: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
-    """Reuse a dequantized weight only while both the values and private scale owner match."""
-    if isinstance(scales, _AscendMxScale) and scales._packed is None:
-        owner, weight = _native.derived("mxfp8_fp32", q, lambda: (weakref.ref(scales), _dequantize(q, scales)))
-        if owner() is scales:
-            return weight
-    return _dequantize(q, scales)
+    """Reuse a dequantized weight only while both the values and private scale source match."""
+    if not isinstance(scales, _AscendMxScale):
+        return _dequantize(q, scales)
+    cell = _native.derived("mxfp8_fp32", q, lambda: [None, None, None, None, None])
+    self_ver = _ver(scales)
+    packed = scales._packed
+    if packed is not None and (self_ver != scales._packed_self_ver or _ver(packed) != scales._packed_ver):
+        src = packed
+        src_ver = (self_ver, _ver(packed))
+    else:
+        src = scales._raw
+        src_ver = (self_ver, _ver(src))
+    src_owner = src if src._base is None else src._base
+    src_ptr = src.data_ptr()
+    with _native._derived_lock:
+        if (
+            cell[0] is not None
+            and cell[0]() is scales
+            and cell[1] is not None
+            and cell[1]() is src_owner
+            and cell[2] == src_ptr
+            and cell[3] == src_ver
+        ):
+            return cell[4]
+        if _native.capturing(q.device):
+            raise RuntimeError("the mxfp8_fp32 form of a weight must be refreshed before NPU graph capture")
+        w = _dequantize(q, scales)
+        cell[:] = [weakref.ref(scales), weakref.ref(src_owner), src_ptr, src_ver, w]
+        return w
 
 
 def _prepare_bias(bias: torch.Tensor | None) -> torch.Tensor | None:
