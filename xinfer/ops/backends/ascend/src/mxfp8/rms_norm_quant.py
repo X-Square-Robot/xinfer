@@ -45,6 +45,7 @@ CORES = 64
 GROUP = 128
 PACK_COLS = 256
 CHUNK = 256
+TILE_K = 4096
 MAX_K = 8192
 STAGES_NORM = 2
 
@@ -61,44 +62,6 @@ def _group_amax(v0, v1, m32):
     d1 = T.simd.vcgmax(mxu, m32)
     d2 = T.simd.vcgmax(d1, m32)
     return T.simd.vdupv(d2, m32)
-
-
-def _e8m0_ceil_bits(amax_u, m32):
-    """Biased E8M0 exponent from FP32 bit patterns (e8m0_ceil), as uint32 lanes."""
-    exp_v = T.simd.vand(T.simd.vshrs(amax_u, 23, m32), T.simd.vdup(0xFF, "uint32"), m32)
-    mant_v = T.simd.vand(amax_u, T.simd.vdup(0x7FFFFF, "uint32"), m32)
-    exp_i = T.reinterpret("int32x64", exp_v)
-    mant_i = T.reinterpret("int32x64", mant_v)
-    gt75 = T.simd.vcmp(mant_i, T.simd.vdup(0x600000, "int32"), m32, "gt")
-    is_inf = T.simd.vcmp(exp_i, T.simd.vdup(255, "int32"), m32, "eq")
-    b0 = T.simd.vadds(exp_i, -8, m32)
-    b1 = T.simd.vadds(b0, 1, m32)
-    biased = T.simd.vmaxs(T.simd.vmins(T.simd.vsel(b1, b0, gt75), 254, m32), 0, m32)
-    return T.reinterpret("uint32x64", T.simd.vsel(T.simd.vdup(255, "int32"), biased, is_inf))
-
-
-def _inv_and_post(e_u32, m32):
-    """Reciprocal scale factor and subnormal-safe post multiplier for 2^(127 - e)."""
-    ecl = T.simd.vmin(e_u32, T.simd.vdup(253, "uint32"), m32)
-    inv_f = T.reinterpret("float32x64", T.simd.vshls(T.simd.vsub(T.simd.vdup(254, "uint32"), ecl, m32), 23, m32))
-    post1 = T.simd.vsel(T.simd.vdup(0.5, "float32"), T.simd.vdup(1.0, "float32"),
-                        T.simd.vcmp(e_u32, T.simd.vdup(254, "uint32"), m32, "eq"))
-    post_f = T.simd.vsel(T.simd.vdup(0.25, "float32"), post1,
-                         T.simd.vcmp(e_u32, T.simd.vdup(255, "uint32"), m32, "eq"))
-    return inv_f, post_f
-
-
-def _erep_word(e_u32, m32):
-    """Replicate the E8M0 byte into all four bytes of a uint32 word."""
-    return T.simd.vmul(e_u32, T.simd.vdup(0x01010101, "uint32"), m32)
-
-
-def _scaled_clamp(v, inv, post, m32):
-    qv = T.simd.vmul(T.simd.vmul(v, inv, m32), post, m32)
-    isn = T.simd.vcmp(qv, qv, m32, "ne")
-    c = T.simd.vmax(T.simd.vmin(qv, T.simd.vdup(448.0, "float32"), m32),
-                    T.simd.vdup(-448.0, "float32"), m32)
-    return T.simd.vsel(qv, c, isn)
 
 
 def _pack_groups_bytes(s0, s1, s2, s3, m32, m8):
@@ -120,20 +83,6 @@ def _pack_groups_bytes(s0, s1, s2, s3, m32, m8):
     return T.simd.vor(o_0, o_1, m8)
 
 
-def _quant_two_groups(ra0, ra1, rb0, rb1, m32, m8):
-    """Quantize two 128-element groups; return (packed_256B_bytes, erep_a, erep_b)."""
-    ea = _e8m0_ceil_bits(_group_amax(ra0, ra1, m32), m32)
-    eb = _e8m0_ceil_bits(_group_amax(rb0, rb1, m32), m32)
-    inv_a, post_a = _inv_and_post(ea, m32)
-    inv_b, post_b = _inv_and_post(eb, m32)
-    q_bytes = _pack_groups_bytes(
-        _scaled_clamp(ra0, inv_a, post_a, m32), _scaled_clamp(ra1, inv_a, post_a, m32),
-        _scaled_clamp(rb0, inv_b, post_b, m32), _scaled_clamp(rb1, inv_b, post_b, m32),
-        m32, m8,
-    )
-    return q_bytes, _erep_word(ea, m32), _erep_word(eb, m32)
-
-
 def _norm_bf16_f32(a, inv_rms, w, m32, m16):
     """Scale by inv_rms and gamma, round once to BF16, then widen back to FP32 for quantization."""
     prod = T.simd.vmul(T.simd.vmul(a, inv_rms, m32), w, m32)
@@ -141,28 +90,30 @@ def _norm_bf16_f32(a, inv_rms, w, m32, m16):
     return T.simd.vcvt(n, "float32", m16, part=0)
 
 
-def _rms_inv_denom(acc, m32, v_invk, v_eps, v_one):
-    sm01 = T.simd.vadd(acc[0], acc[1], m32)
-    sm23 = T.simd.vadd(acc[2], acc[3], m32)
-    smsum = T.simd.vadd(sm01, sm23, m32)
-    total = T.simd.vdupv(T.simd.vcadd(smsum, m32), m32)
+def _rms_inv_denom_from_sum(total, m32, v_invk, v_eps, v_one):
     denom = T.simd.vadd(T.simd.vmul(total, v_invk, m32), v_eps, m32)
     sq = T.simd.vsqrt(denom, m32, precision="ftz_true")
     return T.simd.vdiv(v_one, sq, m32, precision="ftz_true")
 
 
-def zc_rmsnorm_mx_quant(k_max=MAX_K, cores=CORES, stages=STAGES_NORM):
+def _rms_inv_denom(acc, m32, v_invk, v_eps, v_one):
+    sm01 = T.simd.vadd(acc[0], acc[1], m32)
+    sm23 = T.simd.vadd(acc[2], acc[3], m32)
+    smsum = T.simd.vadd(sm01, sm23, m32)
+    total = T.simd.vdupv(T.simd.vcadd(smsum, m32), m32)
+    return _rms_inv_denom_from_sum(total, m32, v_invk, v_eps, v_one)
+
+
+def zc_rmsnorm_mx_quant(k_max=MAX_K, tile_k=TILE_K, cores=CORES, stages=STAGES_NORM):
     """Fused zero-centered (add-)RMSNorm + 1x128 MXFP8 quantization for ``32 <= k <= k_max``."""
-    ub_pad_bf16 = 128
-    n_chunks = k_max // CHUNK
-    s_max_words = k_max // GROUP
+    s_tile_words = tile_k // GROUP
 
     @T.prim_func
     def main(qh: T.handle, sh: T.handle, oh: T.handle, xh: T.handle, rh: T.handle, wh: T.handle,
              eps_bits: T.int64, inv_k_bits: T.int64, rows: T.int64, k: T.int64, ldx: T.int64,
              add_residual: T.int64):
         q = T.match_buffer(qh, (rows * k,), "uint8")
-        s = T.match_buffer(sh, (rows * (k // 32),), "uint32")
+        s = T.match_buffer(sh, (rows * T.ceildiv(k, GROUP),), "uint32")
         out_s = T.match_buffer(oh, (rows * k,), "bfloat16")
         x = T.match_buffer(xh, (rows * ldx,), "bfloat16")
         res = T.match_buffer(rh, (rows * ldx,), "bfloat16")
@@ -171,46 +122,39 @@ def zc_rmsnorm_mx_quant(k_max=MAX_K, cores=CORES, stages=STAGES_NORM):
         inv_k = T.reinterpret("float32", T.cast(inv_k_bits, "uint32"))
 
         with T.Kernel(cores) as core:
-            w_ub = T.alloc_shared((k_max + 64,), "float32")
-            # Preload gamma (1 + weight) once per core, zero-padding its tail past k.
-            for b in range(n_chunks):
-                if b * CHUNK < k:
-                    if b * CHUNK + CHUNK <= k:
-                        T.copy(gamma[b * CHUNK : b * CHUNK + CHUNK], w_ub[b * CHUNK : b * CHUNK + CHUNK])
-                    else:
-                        with T.SimdVF():
-                            wz_m32 = T.simd.pset(32, "PAT_ALL")
-                            wz_v = T.simd.vdup(0.0, "float32")
-                            for z in range(CHUNK // 64):
-                                T.simd.vsts(w_ub[b * CHUNK + z * 64], wz_v, wz_m32, dist="NORM_B32")
-                        for ws in range(CHUNK // 32):
-                            if b * CHUNK + ws * 32 < k:
-                                wg_off = b * CHUNK + ws * 32
-                                T.copy(gamma[wg_off : wg_off + 32], w_ub[wg_off : wg_off + 32])
+            # Unified single UB set: tile_k=4096 (stages=2) + v_ub(4096 f32, 1 stage) + gamma(8192 f32) -> ~107 KB.
+            x_ub = T.alloc_shared((tile_k,), "bfloat16")
+            r_ub = T.alloc_shared((tile_k,), "bfloat16")
+            os_ub = T.alloc_shared((tile_k,), "bfloat16")
+            w_ub = T.alloc_shared((k_max,), "float32")
+            v_ub = T.alloc_shared((tile_k,), "float32")
+            q_ub = T.alloc_shared((tile_k,), "uint8")
+            s_ub = T.alloc_shared((s_tile_words,), "uint32")
+            acc_ub = T.alloc_shared((64,), "float32")
+            T.annotate_buffer_versions({x_ub: stages, r_ub: stages, os_ub: stages, q_ub: stages, s_ub: stages, v_ub: 1})
+
+            # Preload gamma (1 + weight) full 256-chunks once per core; any <256 tail is handled in the general path.
+            w_full = k // CHUNK
+            for wb in T.serial(w_full):
+                w_off = wb * CHUNK
+                w_u = T.cast(wb, "int32") * CHUNK
+                T.copy(gamma[w_off : w_off + CHUNK], w_ub[w_u : w_u + CHUNK])
+            w_tail_base = w_full * CHUNK
 
             k_rem1024 = k - (k // 1024) * 1024
-            if k_rem1024 == 0:
-                # Fast path for k % 1024 == 0: straight-line pipelined loop with single-site
-                # inner T.serial T.copy chunks so AutoSchedule multi-buffers UB stages.
-                fx_ub = T.alloc_shared((k_max + ub_pad_bf16,), "bfloat16")
-                fr_ub = T.alloc_shared((k_max + ub_pad_bf16,), "bfloat16")
-                fos_ub = T.alloc_shared((k_max + ub_pad_bf16,), "bfloat16")
-                fq_ub = T.alloc_shared((k_max + 256,), "uint8")
-                fs_ub = T.alloc_shared((s_max_words + 64,), "uint32")
-                T.annotate_buffer_versions({fx_ub: stages, fr_ub: stages, fos_ub: stages, fq_ub: stages, fs_ub: stages})
-                n1024 = T.cast(k // 1024, "int32")
+            if k <= tile_k and k_rem1024 == 0 and add_residual != 0:
+                # Fast path for k <= 4096, k % 1024 == 0, add_residual != 0.
                 n_groups = k // GROUP
-                rscale = T.cast(add_residual, "float32")
                 for step in T.Pipelined(T.ceildiv(rows, cores), num_stages=stages):
                     row = step * cores + core
                     if row < rows:
                         row_x = row * ldx
                         row_o = row * k
-                        for db in T.serial(n1024):
-                            d_gm = T.cast(db, "int64") * 1024
-                            d_ub = db * 1024
-                            T.copy(x[row_x + d_gm : row_x + d_gm + 1024], fx_ub[d_ub : d_ub + 1024])
-                            T.copy(res[row_x + d_gm : row_x + d_gm + 1024], fr_ub[d_ub : d_ub + 1024])
+                        for db in T.serial(k // 1024):
+                            d_gm = row_x + db * 1024
+                            d_ub = T.cast(db, "int32") * 1024
+                            T.copy(x[d_gm : d_gm + 1024], x_ub[d_ub : d_ub + 1024])
+                            T.copy(res[d_gm : d_gm + 1024], r_ub[d_ub : d_ub + 1024])
                         with T.SimdVF():
                             m32 = T.simd.pset(32, "PAT_ALL")
                             m16 = T.simd.pset(16, "PAT_ALL")
@@ -219,8 +163,19 @@ def zc_rmsnorm_mx_quant(k_max=MAX_K, cores=CORES, stages=STAGES_NORM):
                             v_one = T.simd.vdup(1.0, "float32")
                             v_eps = T.simd.vdup(eps, "float32")
                             v_invk = T.simd.vdup(inv_k, "float32")
-                            v_rs = T.simd.vdup(rscale, "float32")
                             vzero_u = T.simd.vdup(0, "uint32")
+                            v_0xff = T.simd.vdup(0xFF, "uint32")
+                            v_0x7fffff = T.simd.vdup(0x7FFFFF, "uint32")
+                            v_0x600000 = T.simd.vdup(0x600000, "int32")
+                            v_255i = T.simd.vdup(255, "int32")
+                            v_255u = T.simd.vdup(255, "uint32")
+                            v_254u = T.simd.vdup(254, "uint32")
+                            v_253u = T.simd.vdup(253, "uint32")
+                            v_05f = T.simd.vdup(0.5, "float32")
+                            v_025f = T.simd.vdup(0.25, "float32")
+                            v_448 = T.simd.vdup(448.0, "float32")
+                            v_n448 = T.simd.vdup(-448.0, "float32")
+                            v_0101 = T.simd.vdup(0x01010101, "uint32")
                             acc = T.simd.alloc_local((4,), "float32")
                             acc[0] = T.simd.vdup(0.0, "float32")
                             acc[1] = T.simd.vdup(0.0, "float32")
@@ -229,26 +184,30 @@ def zc_rmsnorm_mx_quant(k_max=MAX_K, cores=CORES, stages=STAGES_NORM):
                             n_c = T.cast(k // CHUNK, "int32")
                             for c in T.serial(n_c):
                                 c_off = c * CHUNK
-                                x0 = _load_bf16_f32(fx_ub, c_off, m16)
-                                x1 = _load_bf16_f32(fx_ub, c_off + 64, m16)
-                                x2 = _load_bf16_f32(fx_ub, c_off + 128, m16)
-                                x3 = _load_bf16_f32(fx_ub, c_off + 192, m16)
-                                r0 = T.simd.vmul(_load_bf16_f32(fr_ub, c_off, m16), v_rs, m32)
-                                r1 = T.simd.vmul(_load_bf16_f32(fr_ub, c_off + 64, m16), v_rs, m32)
-                                r2 = T.simd.vmul(_load_bf16_f32(fr_ub, c_off + 128, m16), v_rs, m32)
-                                r3 = T.simd.vmul(_load_bf16_f32(fr_ub, c_off + 192, m16), v_rs, m32)
+                                x0 = _load_bf16_f32(x_ub, c_off, m16)
+                                x1 = _load_bf16_f32(x_ub, c_off + 64, m16)
+                                x2 = _load_bf16_f32(x_ub, c_off + 128, m16)
+                                x3 = _load_bf16_f32(x_ub, c_off + 192, m16)
+                                r0 = _load_bf16_f32(r_ub, c_off, m16)
+                                r1 = _load_bf16_f32(r_ub, c_off + 64, m16)
+                                r2 = _load_bf16_f32(r_ub, c_off + 128, m16)
+                                r3 = _load_bf16_f32(r_ub, c_off + 192, m16)
                                 v0 = T.simd.vadd(x0, r0, m32)
                                 v1 = T.simd.vadd(x1, r1, m32)
                                 v2 = T.simd.vadd(x2, r2, m32)
                                 v3 = T.simd.vadd(x3, r3, m32)
-                                T.simd.vsts(fos_ub[c_off], T.simd.vcvt(v0, "bfloat16", round="ROUND_R"),
+                                T.simd.vsts(os_ub[c_off], T.simd.vcvt(v0, "bfloat16", round="ROUND_R"),
                                             m16, dist="PK_B32")
-                                T.simd.vsts(fos_ub[c_off + 64], T.simd.vcvt(v1, "bfloat16", round="ROUND_R"),
+                                T.simd.vsts(os_ub[c_off + 64], T.simd.vcvt(v1, "bfloat16", round="ROUND_R"),
                                             m16, dist="PK_B32")
-                                T.simd.vsts(fos_ub[c_off + 128], T.simd.vcvt(v2, "bfloat16", round="ROUND_R"),
+                                T.simd.vsts(os_ub[c_off + 128], T.simd.vcvt(v2, "bfloat16", round="ROUND_R"),
                                             m16, dist="PK_B32")
-                                T.simd.vsts(fos_ub[c_off + 192], T.simd.vcvt(v3, "bfloat16", round="ROUND_R"),
+                                T.simd.vsts(os_ub[c_off + 192], T.simd.vcvt(v3, "bfloat16", round="ROUND_R"),
                                             m16, dist="PK_B32")
+                                T.simd.vsts(v_ub[c_off], v0, m32, dist="NORM_B32")
+                                T.simd.vsts(v_ub[c_off + 64], v1, m32, dist="NORM_B32")
+                                T.simd.vsts(v_ub[c_off + 128], v2, m32, dist="NORM_B32")
+                                T.simd.vsts(v_ub[c_off + 192], v3, m32, dist="NORM_B32")
                                 acc[0] = T.simd.vadd(acc[0], T.simd.vmul(v0, v0, m32), m32)
                                 acc[1] = T.simd.vadd(acc[1], T.simd.vmul(v1, v1, m32), m32)
                                 acc[2] = T.simd.vadd(acc[2], T.simd.vmul(v2, v2, m32), m32)
@@ -256,213 +215,416 @@ def zc_rmsnorm_mx_quant(k_max=MAX_K, cores=CORES, stages=STAGES_NORM):
                             inv_rms = _rms_inv_denom(acc, m32, v_invk, v_eps, v_one)
                             for g in T.serial(n_c):
                                 g_base = g * CHUNK
-                                gx0 = _load_bf16_f32(fx_ub, g_base, m16)
-                                gx1 = _load_bf16_f32(fx_ub, g_base + 64, m16)
-                                gx2 = _load_bf16_f32(fx_ub, g_base + 128, m16)
-                                gx3 = _load_bf16_f32(fx_ub, g_base + 192, m16)
-                                gr0 = T.simd.vmul(_load_bf16_f32(fr_ub, g_base, m16), v_rs, m32)
-                                gr1 = T.simd.vmul(_load_bf16_f32(fr_ub, g_base + 64, m16), v_rs, m32)
-                                gr2 = T.simd.vmul(_load_bf16_f32(fr_ub, g_base + 128, m16), v_rs, m32)
-                                gr3 = T.simd.vmul(_load_bf16_f32(fr_ub, g_base + 192, m16), v_rs, m32)
+                                a0 = T.simd.vld(v_ub[g_base])
+                                a1 = T.simd.vld(v_ub[g_base + 64])
+                                a2 = T.simd.vld(v_ub[g_base + 128])
+                                a3 = T.simd.vld(v_ub[g_base + 192])
                                 w0 = T.simd.vld(w_ub[g_base])
                                 w1 = T.simd.vld(w_ub[g_base + 64])
                                 w2 = T.simd.vld(w_ub[g_base + 128])
                                 w3 = T.simd.vld(w_ub[g_base + 192])
-                                a0 = T.simd.vadd(gx0, gr0, m32)
-                                a1 = T.simd.vadd(gx1, gr1, m32)
-                                a2 = T.simd.vadd(gx2, gr2, m32)
-                                a3 = T.simd.vadd(gx3, gr3, m32)
                                 ra0 = _norm_bf16_f32(a0, inv_rms, w0, m32, m16)
                                 ra1 = _norm_bf16_f32(a1, inv_rms, w1, m32, m16)
                                 rb0 = _norm_bf16_f32(a2, inv_rms, w2, m32, m16)
                                 rb1 = _norm_bf16_f32(a3, inv_rms, w3, m32, m16)
-                                q_bytes, ea, eb = _quant_two_groups(ra0, ra1, rb0, rb1, m32, m8)
-                                T.simd.vscatter(ea, fs_ub[g * 2], vzero_u, m_vl1)
-                                T.simd.vscatter(eb, fs_ub[g * 2 + 1], vzero_u, m_vl1)
-                                T.simd.vsts(fq_ub[g_base], q_bytes, m8, dist="NORM_B8")
-                        for ob in T.serial(n1024):
-                            o_off = T.cast(ob, "int64") * 1024
-                            o_ub = ob * 1024
-                            T.copy(fq_ub[o_ub : o_ub + 1024], q[row_o + o_off : row_o + o_off + 1024])
-                            T.copy(fos_ub[o_ub : o_ub + 1024], out_s[row_o + o_off : row_o + o_off + 1024])
-                            s_gm_w = row * n_groups + T.cast(ob, "int64") * 8
-                            s_ub_w = ob * 8
-                            T.copy(fs_ub[s_ub_w : s_ub_w + 8], s[s_gm_w : s_gm_w + 8])
+                                # Group A: bind SSA values inside PrimFunc to avoid expression duplication.
+                                amax_a = _group_amax(ra0, ra1, m32)
+                                exp_a_u = T.simd.vand(T.simd.vshrs(amax_a, 23, m32), v_0xff, m32)
+                                exp_a_i = T.reinterpret("int32x64", exp_a_u)
+                                mant_a_i = T.reinterpret("int32x64", T.simd.vand(amax_a, v_0x7fffff, m32))
+                                b0_a = T.simd.vadds(exp_a_i, -8, m32)
+                                ea = T.reinterpret("uint32x64", T.simd.vsel(
+                                    v_255i,
+                                    T.simd.vmaxs(T.simd.vmins(T.simd.vsel(
+                                        T.simd.vadds(b0_a, 1, m32), b0_a,
+                                        T.simd.vcmp(mant_a_i, v_0x600000, m32, "gt")), 254, m32), 0, m32),
+                                    T.simd.vcmp(exp_a_i, v_255i, m32, "eq")))
+                                inv_a = T.reinterpret("float32x64", T.simd.vshls(
+                                    T.simd.vsub(v_254u, T.simd.vmin(ea, v_253u, m32), m32), 23, m32))
+                                post_a1 = T.simd.vsel(v_05f, v_one, T.simd.vcmp(ea, v_254u, m32, "eq"))
+                                post_a = T.simd.vsel(v_025f, post_a1, T.simd.vcmp(ea, v_255u, m32, "eq"))
+                                qva0 = T.simd.vmul(T.simd.vmul(ra0, inv_a, m32), post_a, m32)
+                                s0 = T.simd.vsel(qva0, T.simd.vmax(T.simd.vmin(qva0, v_448, m32), v_n448, m32),
+                                                 T.simd.vcmp(qva0, qva0, m32, "ne"))
+                                qva1 = T.simd.vmul(T.simd.vmul(ra1, inv_a, m32), post_a, m32)
+                                s1 = T.simd.vsel(qva1, T.simd.vmax(T.simd.vmin(qva1, v_448, m32), v_n448, m32),
+                                                 T.simd.vcmp(qva1, qva1, m32, "ne"))
+                                # Group B
+                                amax_b = _group_amax(rb0, rb1, m32)
+                                exp_b_u = T.simd.vand(T.simd.vshrs(amax_b, 23, m32), v_0xff, m32)
+                                exp_b_i = T.reinterpret("int32x64", exp_b_u)
+                                mant_b_i = T.reinterpret("int32x64", T.simd.vand(amax_b, v_0x7fffff, m32))
+                                b0_b = T.simd.vadds(exp_b_i, -8, m32)
+                                eb = T.reinterpret("uint32x64", T.simd.vsel(
+                                    v_255i,
+                                    T.simd.vmaxs(T.simd.vmins(T.simd.vsel(
+                                        T.simd.vadds(b0_b, 1, m32), b0_b,
+                                        T.simd.vcmp(mant_b_i, v_0x600000, m32, "gt")), 254, m32), 0, m32),
+                                    T.simd.vcmp(exp_b_i, v_255i, m32, "eq")))
+                                inv_b = T.reinterpret("float32x64", T.simd.vshls(
+                                    T.simd.vsub(v_254u, T.simd.vmin(eb, v_253u, m32), m32), 23, m32))
+                                post_b1 = T.simd.vsel(v_05f, v_one, T.simd.vcmp(eb, v_254u, m32, "eq"))
+                                post_b = T.simd.vsel(v_025f, post_b1, T.simd.vcmp(eb, v_255u, m32, "eq"))
+                                qvb0 = T.simd.vmul(T.simd.vmul(rb0, inv_b, m32), post_b, m32)
+                                s2 = T.simd.vsel(qvb0, T.simd.vmax(T.simd.vmin(qvb0, v_448, m32), v_n448, m32),
+                                                 T.simd.vcmp(qvb0, qvb0, m32, "ne"))
+                                qvb1 = T.simd.vmul(T.simd.vmul(rb1, inv_b, m32), post_b, m32)
+                                s3 = T.simd.vsel(qvb1, T.simd.vmax(T.simd.vmin(qvb1, v_448, m32), v_n448, m32),
+                                                 T.simd.vcmp(qvb1, qvb1, m32, "ne"))
+                                q_bytes = _pack_groups_bytes(s0, s1, s2, s3, m32, m8)
+                                T.simd.vscatter(T.simd.vmul(ea, v_0101, m32), s_ub[g * 2], vzero_u, m_vl1)
+                                T.simd.vscatter(T.simd.vmul(eb, v_0101, m32), s_ub[g * 2 + 1], vzero_u, m_vl1)
+                                T.simd.vsts(q_ub[g_base], q_bytes, m8, dist="NORM_B8")
+                        for ob in T.serial(k // 1024):
+                            o_gm = row_o + ob * 1024
+                            o_ub = T.cast(ob, "int32") * 1024
+                            T.copy(q_ub[o_ub : o_ub + 1024], q[o_gm : o_gm + 1024])
+                            T.copy(os_ub[o_ub : o_ub + 1024], out_s[o_gm : o_gm + 1024])
+                            s_gm_w = row * n_groups + ob * 8
+                            s_ub_w = T.cast(ob, "int32") * 8
+                            T.copy(s_ub[s_ub_w : s_ub_w + 8], s[s_gm_w : s_gm_w + 8])
             else:
-                # General path for any k % 32 == 0 (partial 256 chunks and partial 128-groups).
-                x_ub = T.alloc_shared((k_max + ub_pad_bf16,), "bfloat16")
-                r_ub = T.alloc_shared((k_max + ub_pad_bf16,), "bfloat16")
-                os_ub = T.alloc_shared((k_max + ub_pad_bf16,), "bfloat16")
-                q_ub = T.alloc_shared((k_max + 256,), "uint8")
-                s_ub = T.alloc_shared((s_max_words + 64,), "uint32")
-                T.annotate_buffer_versions({x_ub: 1, r_ub: 1, os_ub: 1, q_ub: 1, s_ub: 1})
+                # General path: handles any k % 32 == 0 up to MAX_K (including 4096 < k <= 8192 and add_residual == 0).
+                if w_tail_base < k:
+                    with T.SimdVF():
+                        wz_m32 = T.simd.pset(32, "PAT_ALL")
+                        wz_v = T.simd.vdup(0.0, "float32")
+                        w_ub_base = T.cast(w_tail_base, "int32")
+                        for z in range(CHUNK // 64):
+                            T.simd.vsts(w_ub[w_ub_base + z * 64], wz_v, wz_m32, dist="NORM_B32")
+                    for ws in T.serial(T.ceildiv(k - w_tail_base, 32)):
+                        wg_off = w_tail_base + ws * 32
+                        wg_u = T.cast(wg_off, "int32")
+                        T.copy(gamma[wg_off : wg_off + 32], w_ub[wg_u : wg_u + 32])
                 n_groups = T.ceildiv(k, GROUP)
-                n_c = T.cast(T.ceildiv(k, CHUNK), "int32")
+                n_tiles = T.ceildiv(k, tile_k)
                 for step in T.Pipelined(T.ceildiv(rows, cores), num_stages=1):
                     row = step * cores + core
                     if row < rows:
                         x_gm = row * ldx
                         o_gm = row * k
                         s_gm_row = row * n_groups
-                        for b in range(n_chunks):
-                            if b * CHUNK < k:
-                                if b * CHUNK + CHUNK <= k:
-                                    T.copy(x[x_gm + b * CHUNK : x_gm + b * CHUNK + CHUNK],
-                                           x_ub[b * CHUNK : b * CHUNK + CHUNK])
+                        # Pass 1: tile over k, compute sum(v*v), store bf16(v) to out_s, finalize inv_rms in acc_ub.
+                        with T.SimdVF():
+                            z_m32 = T.simd.pset(32, "PAT_ALL")
+                            T.simd.vsts(acc_ub[0], T.simd.vdup(0.0, "float32"), z_m32, dist="NORM_B32")
+                        for ti in T.serial(n_tiles):
+                            t_off = ti * tile_k
+                            tile_len = T.min(tile_k, k - t_off)
+                            t_full = tile_len // CHUNK
+                            t_tail_base = t_full * CHUNK
+                            n_ct = T.cast(T.ceildiv(tile_len, CHUNK), "int32")
+                            for b in T.serial(t_full):
+                                b_gm = x_gm + t_off + b * CHUNK
+                                b_ub = T.cast(b, "int32") * CHUNK
+                                T.copy(x[b_gm : b_gm + CHUNK], x_ub[b_ub : b_ub + CHUNK])
+                                if add_residual != 0:
+                                    T.copy(res[b_gm : b_gm + CHUNK], r_ub[b_ub : b_ub + CHUNK])
+                            if t_tail_base < tile_len:
+                                with T.SimdVF():
+                                    tz16 = T.simd.pset(16, "PAT_ALL")
+                                    tzv = T.simd.vcvt(T.simd.vdup(0.0, "float32"), "bfloat16", round="ROUND_R")
+                                    z_base = T.cast(t_tail_base, "int32")
+                                    for zb in range(CHUNK // 64):
+                                        T.simd.vsts(x_ub[z_base + zb * 64], tzv, tz16, dist="PK_B32")
+                                        if add_residual != 0:
+                                            T.simd.vsts(r_ub[z_base + zb * 64], tzv, tz16, dist="PK_B32")
+                                for sub in T.serial(T.ceildiv(tile_len - t_tail_base, 32)):
+                                    sub_off = t_tail_base + sub * 32
+                                    sub_ub = T.cast(sub_off, "int32")
+                                    T.copy(x[x_gm + t_off + sub_off : x_gm + t_off + sub_off + 32],
+                                           x_ub[sub_ub : sub_ub + 32])
                                     if add_residual != 0:
-                                        T.copy(res[x_gm + b * CHUNK : x_gm + b * CHUNK + CHUNK],
-                                               r_ub[b * CHUNK : b * CHUNK + CHUNK])
+                                        T.copy(res[x_gm + t_off + sub_off : x_gm + t_off + sub_off + 32],
+                                               r_ub[sub_ub : sub_ub + 32])
+                            with T.SimdVF():
+                                m32 = T.simd.pset(32, "PAT_ALL")
+                                m16 = T.simd.pset(16, "PAT_ALL")
+                                v_one = T.simd.vdup(1.0, "float32")
+                                v_eps = T.simd.vdup(eps, "float32")
+                                v_invk = T.simd.vdup(inv_k, "float32")
+                                acc_t = T.simd.alloc_local((4,), "float32")
+                                acc_t[0] = T.simd.vdup(0.0, "float32")
+                                acc_t[1] = T.simd.vdup(0.0, "float32")
+                                acc_t[2] = T.simd.vdup(0.0, "float32")
+                                acc_t[3] = T.simd.vdup(0.0, "float32")
+                                if add_residual != 0:
+                                    for ct in T.serial(n_ct):
+                                        ct_off = ct * CHUNK
+                                        xt0 = _load_bf16_f32(x_ub, ct_off, m16)
+                                        xt1 = _load_bf16_f32(x_ub, ct_off + 64, m16)
+                                        xt2 = _load_bf16_f32(x_ub, ct_off + 128, m16)
+                                        xt3 = _load_bf16_f32(x_ub, ct_off + 192, m16)
+                                        rt0 = _load_bf16_f32(r_ub, ct_off, m16)
+                                        rt1 = _load_bf16_f32(r_ub, ct_off + 64, m16)
+                                        rt2 = _load_bf16_f32(r_ub, ct_off + 128, m16)
+                                        rt3 = _load_bf16_f32(r_ub, ct_off + 192, m16)
+                                        vt0 = T.simd.vadd(xt0, rt0, m32)
+                                        vt1 = T.simd.vadd(xt1, rt1, m32)
+                                        vt2 = T.simd.vadd(xt2, rt2, m32)
+                                        vt3 = T.simd.vadd(xt3, rt3, m32)
+                                        T.simd.vsts(os_ub[ct_off], T.simd.vcvt(vt0, "bfloat16", round="ROUND_R"),
+                                                    m16, dist="PK_B32")
+                                        T.simd.vsts(os_ub[ct_off + 64], T.simd.vcvt(vt1, "bfloat16", round="ROUND_R"),
+                                                    m16, dist="PK_B32")
+                                        T.simd.vsts(os_ub[ct_off + 128], T.simd.vcvt(vt2, "bfloat16", round="ROUND_R"),
+                                                    m16, dist="PK_B32")
+                                        T.simd.vsts(os_ub[ct_off + 192], T.simd.vcvt(vt3, "bfloat16", round="ROUND_R"),
+                                                    m16, dist="PK_B32")
+                                        acc_t[0] = T.simd.vadd(acc_t[0], T.simd.vmul(vt0, vt0, m32), m32)
+                                        acc_t[1] = T.simd.vadd(acc_t[1], T.simd.vmul(vt1, vt1, m32), m32)
+                                        acc_t[2] = T.simd.vadd(acc_t[2], T.simd.vmul(vt2, vt2, m32), m32)
+                                        acc_t[3] = T.simd.vadd(acc_t[3], T.simd.vmul(vt3, vt3, m32), m32)
                                 else:
+                                    for ct in T.serial(n_ct):
+                                        ct_off = ct * CHUNK
+                                        xt0 = _load_bf16_f32(x_ub, ct_off, m16)
+                                        xt1 = _load_bf16_f32(x_ub, ct_off + 64, m16)
+                                        xt2 = _load_bf16_f32(x_ub, ct_off + 128, m16)
+                                        xt3 = _load_bf16_f32(x_ub, ct_off + 192, m16)
+                                        T.simd.vsts(os_ub[ct_off], T.simd.vcvt(xt0, "bfloat16", round="ROUND_R"),
+                                                    m16, dist="PK_B32")
+                                        T.simd.vsts(os_ub[ct_off + 64], T.simd.vcvt(xt1, "bfloat16", round="ROUND_R"),
+                                                    m16, dist="PK_B32")
+                                        T.simd.vsts(os_ub[ct_off + 128], T.simd.vcvt(xt2, "bfloat16", round="ROUND_R"),
+                                                    m16, dist="PK_B32")
+                                        T.simd.vsts(os_ub[ct_off + 192], T.simd.vcvt(xt3, "bfloat16", round="ROUND_R"),
+                                                    m16, dist="PK_B32")
+                                        acc_t[0] = T.simd.vadd(acc_t[0], T.simd.vmul(xt0, xt0, m32), m32)
+                                        acc_t[1] = T.simd.vadd(acc_t[1], T.simd.vmul(xt1, xt1, m32), m32)
+                                        acc_t[2] = T.simd.vadd(acc_t[2], T.simd.vmul(xt2, xt2, m32), m32)
+                                        acc_t[3] = T.simd.vadd(acc_t[3], T.simd.vmul(xt3, xt3, m32), m32)
+                                sm01 = T.simd.vadd(acc_t[0], acc_t[1], m32)
+                                sm23 = T.simd.vadd(acc_t[2], acc_t[3], m32)
+                                smsum = T.simd.vadd(sm01, sm23, m32)
+                                tile_sum = T.simd.vdupv(T.simd.vcadd(smsum, m32), m32)
+                                prev_sum = T.simd.vld(acc_ub[0])
+                                tot_sum = T.simd.vadd(prev_sum, tile_sum, m32)
+                                if ti + 1 == n_tiles:
+                                    T.simd.vsts(acc_ub[0], _rms_inv_denom_from_sum(tot_sum, m32, v_invk, v_eps, v_one),
+                                                m32, dist="NORM_B32")
+                                else:
+                                    T.simd.vsts(acc_ub[0], tot_sum, m32, dist="NORM_B32")
+                            for b in T.serial(t_full):
+                                b_gm = o_gm + t_off + b * CHUNK
+                                b_ub = T.cast(b, "int32") * CHUNK
+                                T.copy(os_ub[b_ub : b_ub + CHUNK], out_s[b_gm : b_gm + CHUNK])
+                            if t_tail_base < tile_len:
+                                for ob in T.serial(T.ceildiv(tile_len - t_tail_base, 32)):
+                                    oo = t_tail_base + ob * 32
+                                    oo_ub = T.cast(oo, "int32")
+                                    T.copy(os_ub[oo_ub : oo_ub + 32], out_s[o_gm + t_off + oo : o_gm + t_off + oo + 32])
+
+                        # Pass 2: normalize and quantize each tile using inv_rms in acc_ub.
+                        for ti in T.serial(n_tiles):
+                            t_off = ti * tile_k
+                            tile_len = T.min(tile_k, k - t_off)
+                            t_full = tile_len // CHUNK
+                            t_tail_base = t_full * CHUNK
+                            n_ct = T.cast(T.ceildiv(tile_len, CHUNK), "int32")
+                            w_base = T.cast(t_off, "int32")
+                            tile_groups = T.ceildiv(tile_len, GROUP)
+                            s_tile_gm = s_gm_row + ti * s_tile_words
+                            if n_tiles > 1:
+                                for b in T.serial(t_full):
+                                    b_gm = x_gm + t_off + b * CHUNK
+                                    b_ub = T.cast(b, "int32") * CHUNK
+                                    T.copy(x[b_gm : b_gm + CHUNK], x_ub[b_ub : b_ub + CHUNK])
+                                    if add_residual != 0:
+                                        T.copy(res[b_gm : b_gm + CHUNK], r_ub[b_ub : b_ub + CHUNK])
+                                if t_tail_base < tile_len:
                                     with T.SimdVF():
                                         tz16 = T.simd.pset(16, "PAT_ALL")
                                         tzv = T.simd.vcvt(T.simd.vdup(0.0, "float32"), "bfloat16", round="ROUND_R")
+                                        z_base = T.cast(t_tail_base, "int32")
                                         for zb in range(CHUNK // 64):
-                                            zo = b * CHUNK + zb * 64
-                                            T.simd.vsts(x_ub[zo], tzv, tz16, dist="PK_B32")
+                                            T.simd.vsts(x_ub[z_base + zb * 64], tzv, tz16, dist="PK_B32")
                                             if add_residual != 0:
-                                                T.simd.vsts(r_ub[zo], tzv, tz16, dist="PK_B32")
-                                    for sub in range(CHUNK // 32):
-                                        if b * CHUNK + sub * 32 < k:
-                                            sub_off = b * CHUNK + sub * 32
-                                            T.copy(x[x_gm + sub_off : x_gm + sub_off + 32],
-                                                   x_ub[sub_off : sub_off + 32])
-                                            if add_residual != 0:
-                                                T.copy(res[x_gm + sub_off : x_gm + sub_off + 32],
-                                                       r_ub[sub_off : sub_off + 32])
-
-                        with T.SimdVF():
-                            m32 = T.simd.pset(32, "PAT_ALL")
-                            m16 = T.simd.pset(16, "PAT_ALL")
-                            m8 = T.simd.pset(8, "PAT_ALL")
-                            m_vl1 = T.simd.pset(32, "PAT_VL1")
-                            v_one = T.simd.vdup(1.0, "float32")
-                            v_eps = T.simd.vdup(eps, "float32")
-                            v_invk = T.simd.vdup(inv_k, "float32")
-                            vzero_u = T.simd.vdup(0, "uint32")
-                            if add_residual != 0:
-                                acc_r = T.simd.alloc_local((4,), "float32")
-                                acc_r[0] = T.simd.vdup(0.0, "float32")
-                                acc_r[1] = T.simd.vdup(0.0, "float32")
-                                acc_r[2] = T.simd.vdup(0.0, "float32")
-                                acc_r[3] = T.simd.vdup(0.0, "float32")
-                                for cr in T.serial(n_c):
-                                    cr_off = cr * 256
-                                    xr0 = _load_bf16_f32(x_ub, cr_off, m16)
-                                    xr1 = _load_bf16_f32(x_ub, cr_off + 64, m16)
-                                    xr2 = _load_bf16_f32(x_ub, cr_off + 128, m16)
-                                    xr3 = _load_bf16_f32(x_ub, cr_off + 192, m16)
-                                    rr0 = _load_bf16_f32(r_ub, cr_off, m16)
-                                    rr1 = _load_bf16_f32(r_ub, cr_off + 64, m16)
-                                    rr2 = _load_bf16_f32(r_ub, cr_off + 128, m16)
-                                    rr3 = _load_bf16_f32(r_ub, cr_off + 192, m16)
-                                    vr0 = T.simd.vadd(xr0, rr0, m32)
-                                    vr1 = T.simd.vadd(xr1, rr1, m32)
-                                    vr2 = T.simd.vadd(xr2, rr2, m32)
-                                    vr3 = T.simd.vadd(xr3, rr3, m32)
-                                    T.simd.vsts(os_ub[cr_off], T.simd.vcvt(vr0, "bfloat16", round="ROUND_R"),
-                                                m16, dist="PK_B32")
-                                    T.simd.vsts(os_ub[cr_off + 64], T.simd.vcvt(vr1, "bfloat16", round="ROUND_R"),
-                                                m16, dist="PK_B32")
-                                    T.simd.vsts(os_ub[cr_off + 128], T.simd.vcvt(vr2, "bfloat16", round="ROUND_R"),
-                                                m16, dist="PK_B32")
-                                    T.simd.vsts(os_ub[cr_off + 192], T.simd.vcvt(vr3, "bfloat16", round="ROUND_R"),
-                                                m16, dist="PK_B32")
-                                    acc_r[0] = T.simd.vadd(acc_r[0], T.simd.vmul(vr0, vr0, m32), m32)
-                                    acc_r[1] = T.simd.vadd(acc_r[1], T.simd.vmul(vr1, vr1, m32), m32)
-                                    acc_r[2] = T.simd.vadd(acc_r[2], T.simd.vmul(vr2, vr2, m32), m32)
-                                    acc_r[3] = T.simd.vadd(acc_r[3], T.simd.vmul(vr3, vr3, m32), m32)
-                                inv_rms_r = _rms_inv_denom(acc_r, m32, v_invk, v_eps, v_one)
-                                for gr in T.serial(n_c):
-                                    gr_base = gr * 256
-                                    gxr0 = _load_bf16_f32(x_ub, gr_base, m16)
-                                    gxr1 = _load_bf16_f32(x_ub, gr_base + 64, m16)
-                                    gxr2 = _load_bf16_f32(x_ub, gr_base + 128, m16)
-                                    gxr3 = _load_bf16_f32(x_ub, gr_base + 192, m16)
-                                    grr0 = _load_bf16_f32(r_ub, gr_base, m16)
-                                    grr1 = _load_bf16_f32(r_ub, gr_base + 64, m16)
-                                    grr2 = _load_bf16_f32(r_ub, gr_base + 128, m16)
-                                    grr3 = _load_bf16_f32(r_ub, gr_base + 192, m16)
-                                    gw0 = T.simd.vld(w_ub[gr_base])
-                                    gw1 = T.simd.vld(w_ub[gr_base + 64])
-                                    gw2 = T.simd.vld(w_ub[gr_base + 128])
-                                    gw3 = T.simd.vld(w_ub[gr_base + 192])
-                                    va0 = T.simd.vadd(gxr0, grr0, m32)
-                                    va1 = T.simd.vadd(gxr1, grr1, m32)
-                                    va2 = T.simd.vadd(gxr2, grr2, m32)
-                                    va3 = T.simd.vadd(gxr3, grr3, m32)
-                                    rra0 = _norm_bf16_f32(va0, inv_rms_r, gw0, m32, m16)
-                                    rra1 = _norm_bf16_f32(va1, inv_rms_r, gw1, m32, m16)
-                                    rrb0 = _norm_bf16_f32(va2, inv_rms_r, gw2, m32, m16)
-                                    rrb1 = _norm_bf16_f32(va3, inv_rms_r, gw3, m32, m16)
-                                    qbr, ear, ebr = _quant_two_groups(rra0, rra1, rrb0, rrb1, m32, m8)
-                                    T.simd.vscatter(ear, s_ub[gr * 2], vzero_u, m_vl1)
-                                    T.simd.vscatter(ebr, s_ub[gr * 2 + 1], vzero_u, m_vl1)
-                                    T.simd.vsts(q_ub[gr_base], qbr, m8, dist="NORM_B8")
-                            else:
-                                acc_n = T.simd.alloc_local((4,), "float32")
-                                acc_n[0] = T.simd.vdup(0.0, "float32")
-                                acc_n[1] = T.simd.vdup(0.0, "float32")
-                                acc_n[2] = T.simd.vdup(0.0, "float32")
-                                acc_n[3] = T.simd.vdup(0.0, "float32")
-                                for cn in T.serial(n_c):
-                                    cn_off = cn * 256
-                                    xn0 = _load_bf16_f32(x_ub, cn_off, m16)
-                                    xn1 = _load_bf16_f32(x_ub, cn_off + 64, m16)
-                                    xn2 = _load_bf16_f32(x_ub, cn_off + 128, m16)
-                                    xn3 = _load_bf16_f32(x_ub, cn_off + 192, m16)
-                                    T.simd.vsts(os_ub[cn_off], T.simd.vcvt(xn0, "bfloat16", round="ROUND_R"),
-                                                m16, dist="PK_B32")
-                                    T.simd.vsts(os_ub[cn_off + 64], T.simd.vcvt(xn1, "bfloat16", round="ROUND_R"),
-                                                m16, dist="PK_B32")
-                                    T.simd.vsts(os_ub[cn_off + 128], T.simd.vcvt(xn2, "bfloat16", round="ROUND_R"),
-                                                m16, dist="PK_B32")
-                                    T.simd.vsts(os_ub[cn_off + 192], T.simd.vcvt(xn3, "bfloat16", round="ROUND_R"),
-                                                m16, dist="PK_B32")
-                                    acc_n[0] = T.simd.vadd(acc_n[0], T.simd.vmul(xn0, xn0, m32), m32)
-                                    acc_n[1] = T.simd.vadd(acc_n[1], T.simd.vmul(xn1, xn1, m32), m32)
-                                    acc_n[2] = T.simd.vadd(acc_n[2], T.simd.vmul(xn2, xn2, m32), m32)
-                                    acc_n[3] = T.simd.vadd(acc_n[3], T.simd.vmul(xn3, xn3, m32), m32)
-                                inv_rms_n = _rms_inv_denom(acc_n, m32, v_invk, v_eps, v_one)
-                                for gn in T.serial(n_c):
-                                    gn_base = gn * 256
-                                    gxn0 = _load_bf16_f32(x_ub, gn_base, m16)
-                                    gxn1 = _load_bf16_f32(x_ub, gn_base + 64, m16)
-                                    gxn2 = _load_bf16_f32(x_ub, gn_base + 128, m16)
-                                    gxn3 = _load_bf16_f32(x_ub, gn_base + 192, m16)
-                                    gwn0 = T.simd.vld(w_ub[gn_base])
-                                    gwn1 = T.simd.vld(w_ub[gn_base + 64])
-                                    gwn2 = T.simd.vld(w_ub[gn_base + 128])
-                                    gwn3 = T.simd.vld(w_ub[gn_base + 192])
-                                    rn0 = _norm_bf16_f32(gxn0, inv_rms_n, gwn0, m32, m16)
-                                    rn1 = _norm_bf16_f32(gxn1, inv_rms_n, gwn1, m32, m16)
-                                    rn2 = _norm_bf16_f32(gxn2, inv_rms_n, gwn2, m32, m16)
-                                    rn3 = _norm_bf16_f32(gxn3, inv_rms_n, gwn3, m32, m16)
-                                    qbn, ean, ebn = _quant_two_groups(rn0, rn1, rn2, rn3, m32, m8)
-                                    T.simd.vscatter(ean, s_ub[gn * 2], vzero_u, m_vl1)
-                                    T.simd.vscatter(ebn, s_ub[gn * 2 + 1], vzero_u, m_vl1)
-                                    T.simd.vsts(q_ub[gn_base], qbn, m8, dist="NORM_B8")
-
-                        for b in range(n_chunks):
-                            if b * CHUNK < k:
-                                if b * CHUNK + CHUNK <= k:
-                                    T.copy(os_ub[b * CHUNK : b * CHUNK + CHUNK],
-                                           out_s[o_gm + b * CHUNK : o_gm + b * CHUNK + CHUNK])
-                                    T.copy(q_ub[b * CHUNK : b * CHUNK + CHUNK],
-                                           q[o_gm + b * CHUNK : o_gm + b * CHUNK + CHUNK])
+                                                T.simd.vsts(r_ub[z_base + zb * 64], tzv, tz16, dist="PK_B32")
+                                    for sub in T.serial(T.ceildiv(tile_len - t_tail_base, 32)):
+                                        sub_off = t_tail_base + sub * 32
+                                        sub_ub = T.cast(sub_off, "int32")
+                                        T.copy(x[x_gm + t_off + sub_off : x_gm + t_off + sub_off + 32],
+                                               x_ub[sub_ub : sub_ub + 32])
+                                        if add_residual != 0:
+                                            T.copy(res[x_gm + t_off + sub_off : x_gm + t_off + sub_off + 32],
+                                                   r_ub[sub_ub : sub_ub + 32])
+                            with T.SimdVF():
+                                m32 = T.simd.pset(32, "PAT_ALL")
+                                m16 = T.simd.pset(16, "PAT_ALL")
+                                m8 = T.simd.pset(8, "PAT_ALL")
+                                m_vl1 = T.simd.pset(32, "PAT_VL1")
+                                vzero_u = T.simd.vdup(0, "uint32")
+                                v_one_t = T.simd.vdup(1.0, "float32")
+                                v_0xff_t = T.simd.vdup(0xFF, "uint32")
+                                v_0x7fffff_t = T.simd.vdup(0x7FFFFF, "uint32")
+                                v_0x600000_t = T.simd.vdup(0x600000, "int32")
+                                v_255i_t = T.simd.vdup(255, "int32")
+                                v_255u_t = T.simd.vdup(255, "uint32")
+                                v_254u_t = T.simd.vdup(254, "uint32")
+                                v_253u_t = T.simd.vdup(253, "uint32")
+                                v_05f_t = T.simd.vdup(0.5, "float32")
+                                v_025f_t = T.simd.vdup(0.25, "float32")
+                                v_448_t = T.simd.vdup(448.0, "float32")
+                                v_n448_t = T.simd.vdup(-448.0, "float32")
+                                v_0101_t = T.simd.vdup(0x01010101, "uint32")
+                                inv_rms_t = T.simd.vld(acc_ub[0])
+                                if add_residual != 0:
+                                    for gt in T.serial(n_ct):
+                                        gt_base = gt * CHUNK
+                                        gx0 = _load_bf16_f32(x_ub, gt_base, m16)
+                                        gx1 = _load_bf16_f32(x_ub, gt_base + 64, m16)
+                                        gx2 = _load_bf16_f32(x_ub, gt_base + 128, m16)
+                                        gx3 = _load_bf16_f32(x_ub, gt_base + 192, m16)
+                                        gr0 = _load_bf16_f32(r_ub, gt_base, m16)
+                                        gr1 = _load_bf16_f32(r_ub, gt_base + 64, m16)
+                                        gr2 = _load_bf16_f32(r_ub, gt_base + 128, m16)
+                                        gr3 = _load_bf16_f32(r_ub, gt_base + 192, m16)
+                                        a0 = T.simd.vadd(gx0, gr0, m32)
+                                        a1 = T.simd.vadd(gx1, gr1, m32)
+                                        a2 = T.simd.vadd(gx2, gr2, m32)
+                                        a3 = T.simd.vadd(gx3, gr3, m32)
+                                        w0 = T.simd.vld(w_ub[w_base + gt_base])
+                                        w1 = T.simd.vld(w_ub[w_base + gt_base + 64])
+                                        w2 = T.simd.vld(w_ub[w_base + gt_base + 128])
+                                        w3 = T.simd.vld(w_ub[w_base + gt_base + 192])
+                                        ra0 = _norm_bf16_f32(a0, inv_rms_t, w0, m32, m16)
+                                        ra1 = _norm_bf16_f32(a1, inv_rms_t, w1, m32, m16)
+                                        rb0 = _norm_bf16_f32(a2, inv_rms_t, w2, m32, m16)
+                                        rb1 = _norm_bf16_f32(a3, inv_rms_t, w3, m32, m16)
+                                        amax_ar = _group_amax(ra0, ra1, m32)
+                                        exp_ar_u = T.simd.vand(T.simd.vshrs(amax_ar, 23, m32), v_0xff_t, m32)
+                                        exp_ar_i = T.reinterpret("int32x64", exp_ar_u)
+                                        mant_ar_i = T.reinterpret("int32x64", T.simd.vand(amax_ar, v_0x7fffff_t, m32))
+                                        b0_ar = T.simd.vadds(exp_ar_i, -8, m32)
+                                        ear = T.reinterpret("uint32x64", T.simd.vsel(
+                                            v_255i_t,
+                                            T.simd.vmaxs(T.simd.vmins(T.simd.vsel(
+                                                T.simd.vadds(b0_ar, 1, m32), b0_ar,
+                                                T.simd.vcmp(mant_ar_i, v_0x600000_t, m32, "gt")),
+                                                254, m32), 0, m32),
+                                            T.simd.vcmp(exp_ar_i, v_255i_t, m32, "eq")))
+                                        inv_ar = T.reinterpret("float32x64", T.simd.vshls(
+                                            T.simd.vsub(v_254u_t, T.simd.vmin(ear, v_253u_t, m32), m32), 23, m32))
+                                        post_ar1 = T.simd.vsel(v_05f_t, v_one_t, T.simd.vcmp(ear, v_254u_t, m32, "eq"))
+                                        post_ar = T.simd.vsel(v_025f_t, post_ar1, T.simd.vcmp(ear, v_255u_t, m32, "eq"))
+                                        qvar0 = T.simd.vmul(T.simd.vmul(ra0, inv_ar, m32), post_ar, m32)
+                                        clamp_ar0 = T.simd.vmax(T.simd.vmin(qvar0, v_448_t, m32), v_n448_t, m32)
+                                        sr0 = T.simd.vsel(qvar0, clamp_ar0, T.simd.vcmp(qvar0, qvar0, m32, "ne"))
+                                        qvar1 = T.simd.vmul(T.simd.vmul(ra1, inv_ar, m32), post_ar, m32)
+                                        clamp_ar1 = T.simd.vmax(T.simd.vmin(qvar1, v_448_t, m32), v_n448_t, m32)
+                                        sr1 = T.simd.vsel(qvar1, clamp_ar1, T.simd.vcmp(qvar1, qvar1, m32, "ne"))
+                                        amax_br = _group_amax(rb0, rb1, m32)
+                                        exp_br_u = T.simd.vand(T.simd.vshrs(amax_br, 23, m32), v_0xff_t, m32)
+                                        exp_br_i = T.reinterpret("int32x64", exp_br_u)
+                                        mant_br_i = T.reinterpret("int32x64", T.simd.vand(amax_br, v_0x7fffff_t, m32))
+                                        b0_br = T.simd.vadds(exp_br_i, -8, m32)
+                                        ebr = T.reinterpret("uint32x64", T.simd.vsel(
+                                            v_255i_t,
+                                            T.simd.vmaxs(T.simd.vmins(T.simd.vsel(
+                                                T.simd.vadds(b0_br, 1, m32), b0_br,
+                                                T.simd.vcmp(mant_br_i, v_0x600000_t, m32, "gt")),
+                                                254, m32), 0, m32),
+                                            T.simd.vcmp(exp_br_i, v_255i_t, m32, "eq")))
+                                        inv_br = T.reinterpret("float32x64", T.simd.vshls(
+                                            T.simd.vsub(v_254u_t, T.simd.vmin(ebr, v_253u_t, m32), m32), 23, m32))
+                                        post_br1 = T.simd.vsel(v_05f_t, v_one_t, T.simd.vcmp(ebr, v_254u_t, m32, "eq"))
+                                        post_br = T.simd.vsel(v_025f_t, post_br1, T.simd.vcmp(ebr, v_255u_t, m32, "eq"))
+                                        qvbr0 = T.simd.vmul(T.simd.vmul(rb0, inv_br, m32), post_br, m32)
+                                        clamp_br0 = T.simd.vmax(T.simd.vmin(qvbr0, v_448_t, m32), v_n448_t, m32)
+                                        sr2 = T.simd.vsel(qvbr0, clamp_br0, T.simd.vcmp(qvbr0, qvbr0, m32, "ne"))
+                                        qvbr1 = T.simd.vmul(T.simd.vmul(rb1, inv_br, m32), post_br, m32)
+                                        clamp_br1 = T.simd.vmax(T.simd.vmin(qvbr1, v_448_t, m32), v_n448_t, m32)
+                                        sr3 = T.simd.vsel(qvbr1, clamp_br1, T.simd.vcmp(qvbr1, qvbr1, m32, "ne"))
+                                        qbr = _pack_groups_bytes(sr0, sr1, sr2, sr3, m32, m8)
+                                        T.simd.vscatter(T.simd.vmul(ear, v_0101_t, m32), s_ub[gt * 2], vzero_u, m_vl1)
+                                        T.simd.vscatter(
+                                            T.simd.vmul(ebr, v_0101_t, m32), s_ub[gt * 2 + 1], vzero_u, m_vl1
+                                        )
+                                        T.simd.vsts(q_ub[gt_base], qbr, m8, dist="NORM_B8")
                                 else:
-                                    for ob in range(CHUNK // 32):
-                                        if b * CHUNK + ob * 32 < k:
-                                            oo = b * CHUNK + ob * 32
-                                            T.copy(os_ub[oo : oo + 32], out_s[o_gm + oo : o_gm + oo + 32])
-                                            T.copy(q_ub[oo : oo + 32], q[o_gm + oo : o_gm + oo + 32])
-                        for wb in range(k_max // 1024):
-                            if wb * 8 < n_groups:
-                                if wb * 8 + 8 <= n_groups:
-                                    T.copy(s_ub[wb * 8 : wb * 8 + 8], s[s_gm_row + wb * 8 : s_gm_row + wb * 8 + 8])
-                                else:
-                                    for sw in range(8):
-                                        if wb * 8 + sw < n_groups:
-                                            s[s_gm_row + wb * 8 + sw] = s_ub[wb * 8 + sw]
+                                    for gt in T.serial(n_ct):
+                                        gt_base = gt * CHUNK
+                                        gx0 = _load_bf16_f32(x_ub, gt_base, m16)
+                                        gx1 = _load_bf16_f32(x_ub, gt_base + 64, m16)
+                                        gx2 = _load_bf16_f32(x_ub, gt_base + 128, m16)
+                                        gx3 = _load_bf16_f32(x_ub, gt_base + 192, m16)
+                                        w0 = T.simd.vld(w_ub[w_base + gt_base])
+                                        w1 = T.simd.vld(w_ub[w_base + gt_base + 64])
+                                        w2 = T.simd.vld(w_ub[w_base + gt_base + 128])
+                                        w3 = T.simd.vld(w_ub[w_base + gt_base + 192])
+                                        ra0 = _norm_bf16_f32(gx0, inv_rms_t, w0, m32, m16)
+                                        ra1 = _norm_bf16_f32(gx1, inv_rms_t, w1, m32, m16)
+                                        rb0 = _norm_bf16_f32(gx2, inv_rms_t, w2, m32, m16)
+                                        rb1 = _norm_bf16_f32(gx3, inv_rms_t, w3, m32, m16)
+                                        amax_an = _group_amax(ra0, ra1, m32)
+                                        exp_an_u = T.simd.vand(T.simd.vshrs(amax_an, 23, m32), v_0xff_t, m32)
+                                        exp_an_i = T.reinterpret("int32x64", exp_an_u)
+                                        mant_an_i = T.reinterpret("int32x64", T.simd.vand(amax_an, v_0x7fffff_t, m32))
+                                        b0_an = T.simd.vadds(exp_an_i, -8, m32)
+                                        ean = T.reinterpret("uint32x64", T.simd.vsel(
+                                            v_255i_t,
+                                            T.simd.vmaxs(T.simd.vmins(T.simd.vsel(
+                                                T.simd.vadds(b0_an, 1, m32), b0_an,
+                                                T.simd.vcmp(mant_an_i, v_0x600000_t, m32, "gt")),
+                                                254, m32), 0, m32),
+                                            T.simd.vcmp(exp_an_i, v_255i_t, m32, "eq")))
+                                        inv_an = T.reinterpret("float32x64", T.simd.vshls(
+                                            T.simd.vsub(v_254u_t, T.simd.vmin(ean, v_253u_t, m32), m32), 23, m32))
+                                        post_an1 = T.simd.vsel(v_05f_t, v_one_t, T.simd.vcmp(ean, v_254u_t, m32, "eq"))
+                                        post_an = T.simd.vsel(v_025f_t, post_an1, T.simd.vcmp(ean, v_255u_t, m32, "eq"))
+                                        qvan0 = T.simd.vmul(T.simd.vmul(ra0, inv_an, m32), post_an, m32)
+                                        clamp_an0 = T.simd.vmax(T.simd.vmin(qvan0, v_448_t, m32), v_n448_t, m32)
+                                        sn0 = T.simd.vsel(qvan0, clamp_an0, T.simd.vcmp(qvan0, qvan0, m32, "ne"))
+                                        qvan1 = T.simd.vmul(T.simd.vmul(ra1, inv_an, m32), post_an, m32)
+                                        clamp_an1 = T.simd.vmax(T.simd.vmin(qvan1, v_448_t, m32), v_n448_t, m32)
+                                        sn1 = T.simd.vsel(qvan1, clamp_an1, T.simd.vcmp(qvan1, qvan1, m32, "ne"))
+                                        amax_bn = _group_amax(rb0, rb1, m32)
+                                        exp_bn_u = T.simd.vand(T.simd.vshrs(amax_bn, 23, m32), v_0xff_t, m32)
+                                        exp_bn_i = T.reinterpret("int32x64", exp_bn_u)
+                                        mant_bn_i = T.reinterpret("int32x64", T.simd.vand(amax_bn, v_0x7fffff_t, m32))
+                                        b0_bn = T.simd.vadds(exp_bn_i, -8, m32)
+                                        ebn = T.reinterpret("uint32x64", T.simd.vsel(
+                                            v_255i_t,
+                                            T.simd.vmaxs(T.simd.vmins(T.simd.vsel(
+                                                T.simd.vadds(b0_bn, 1, m32), b0_bn,
+                                                T.simd.vcmp(mant_bn_i, v_0x600000_t, m32, "gt")),
+                                                254, m32), 0, m32),
+                                            T.simd.vcmp(exp_bn_i, v_255i_t, m32, "eq")))
+                                        inv_bn = T.reinterpret("float32x64", T.simd.vshls(
+                                            T.simd.vsub(v_254u_t, T.simd.vmin(ebn, v_253u_t, m32), m32), 23, m32))
+                                        post_bn1 = T.simd.vsel(v_05f_t, v_one_t, T.simd.vcmp(ebn, v_254u_t, m32, "eq"))
+                                        post_bn = T.simd.vsel(v_025f_t, post_bn1, T.simd.vcmp(ebn, v_255u_t, m32, "eq"))
+                                        qvbn0 = T.simd.vmul(T.simd.vmul(rb0, inv_bn, m32), post_bn, m32)
+                                        clamp_bn0 = T.simd.vmax(T.simd.vmin(qvbn0, v_448_t, m32), v_n448_t, m32)
+                                        sn2 = T.simd.vsel(qvbn0, clamp_bn0, T.simd.vcmp(qvbn0, qvbn0, m32, "ne"))
+                                        qvbn1 = T.simd.vmul(T.simd.vmul(rb1, inv_bn, m32), post_bn, m32)
+                                        clamp_bn1 = T.simd.vmax(T.simd.vmin(qvbn1, v_448_t, m32), v_n448_t, m32)
+                                        sn3 = T.simd.vsel(qvbn1, clamp_bn1, T.simd.vcmp(qvbn1, qvbn1, m32, "ne"))
+                                        qbn = _pack_groups_bytes(sn0, sn1, sn2, sn3, m32, m8)
+                                        T.simd.vscatter(T.simd.vmul(ean, v_0101_t, m32), s_ub[gt * 2], vzero_u, m_vl1)
+                                        T.simd.vscatter(
+                                            T.simd.vmul(ebn, v_0101_t, m32), s_ub[gt * 2 + 1], vzero_u, m_vl1
+                                        )
+                                        T.simd.vsts(q_ub[gt_base], qbn, m8, dist="NORM_B8")
+                            for b in T.serial(t_full):
+                                b_gm = o_gm + t_off + b * CHUNK
+                                b_ub = T.cast(b, "int32") * CHUNK
+                                T.copy(q_ub[b_ub : b_ub + CHUNK], q[b_gm : b_gm + CHUNK])
+                            if t_tail_base < tile_len:
+                                for ob in T.serial(T.ceildiv(tile_len - t_tail_base, 32)):
+                                    oo = t_tail_base + ob * 32
+                                    oo_ub = T.cast(oo, "int32")
+                                    T.copy(q_ub[oo_ub : oo_ub + 32], q[o_gm + t_off + oo : o_gm + t_off + oo + 32])
+                            s_full = tile_groups // 8
+                            for wb in T.serial(s_full):
+                                w_gm = s_tile_gm + wb * 8
+                                w_u = T.cast(wb, "int32") * 8
+                                T.copy(s_ub[w_u : w_u + 8], s[w_gm : w_gm + 8])
+                            if s_full * 8 < tile_groups:
+                                for sw in T.serial(tile_groups - s_full * 8):
+                                    sw_i = s_full * 8 + sw
+                                    s[s_tile_gm + sw_i] = s_ub[T.cast(sw_i, "int32")]
     return main
 
 

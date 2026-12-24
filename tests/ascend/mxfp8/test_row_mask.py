@@ -136,3 +136,30 @@ def test_mask_cpu_via_out_quant_epilogue_row_mask_float_and_bool(fake_npu):
         ref = reference.gemm_epilogue(x, w, row_mask=rm, out_quant=True)
         assert torch.equal(got[0].view(torch.uint8), ref[0].view(torch.uint8))
         assert torch.equal(got[1], ref[1])
+
+
+def test_gemm_epilogue_rejects_mismatched_row_mask_device_cpu_sim(monkeypatch):
+    called = []
+    monkeypatch.setattr(mx, "_launch", lambda *a, **kw: called.append("launch"))
+    monkeypatch.setattr(mx, "_mx_matmul", lambda *a, **kw: called.append("matmul"))
+    a_q = torch.zeros((8, 128), dtype=torch.uint8).view(torch.float8_e4m3fn)
+    a_s = torch.zeros(8 * 4, dtype=torch.uint8)
+    w = (torch.zeros((64, 128), dtype=torch.uint8).view(torch.float8_e4m3fn), torch.zeros(64 * 4, dtype=torch.uint8))
+    rm_meta = torch.ones(8, dtype=torch.float32, device="meta")
+    with pytest.raises(ValueError, match="row_mask device"):
+        mx.gemm_epilogue((a_q, a_s), w, row_mask=rm_meta)
+    assert called == []
+
+
+def test_gemm_epilogue_rejects_cpu_row_mask_on_npu(npu950, monkeypatch):
+    gen = torch.Generator().manual_seed(99)
+    x_pair = mx.quantize(torch.randn(8, 128, generator=gen).bfloat16().to(npu950))
+    w_pair = mx.quantize(torch.randn(64, 128, generator=gen).bfloat16().to(npu950))
+    rm_cpu = torch.ones(8, dtype=torch.float32)
+
+    called = []
+    monkeypatch.setattr(mx, "_launch", lambda *a, **kw: called.append("launch"))
+    monkeypatch.setattr(mx, "_mx_matmul", lambda *a, **kw: called.append("matmul"))
+    with pytest.raises(ValueError, match="row_mask device"):
+        mx.gemm_epilogue(x_pair, w_pair, row_mask=rm_cpu)
+    assert called == []

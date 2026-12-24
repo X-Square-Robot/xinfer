@@ -250,6 +250,10 @@ def gemm_epilogue(x, weight, bias=None, *, activation=None, residual=None, row_m
         raise ValueError("mxfp8_gemm_epilogue: residual and out_quant are mutually exclusive")
     a_q, a_scales = x
     if row_mask is not None:
+        if row_mask.device != a_q.device:
+            raise ValueError(
+                f"mxfp8_gemm_epilogue: row_mask device {row_mask.device} does not match input device {a_q.device}"
+            )
         rm = row_mask.float()
         mrows, mk = a_q.shape[0], a_q.shape[1]
         masked = False

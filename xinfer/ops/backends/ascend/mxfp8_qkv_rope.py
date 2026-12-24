@@ -84,13 +84,17 @@ def qkv_rope_split(x_pair, weight_pair, bias, cos, sin, num_heads, head_dim):
         y = _mxfp8._mx_matmul(a_qc, a_mx, weight_pair[0], weight_pair[1], None, output_dtype=torch.float32)
         packed = torch.empty((3, rows, num_heads, head_dim), dtype=torch.bfloat16, device=y.device)
         if bias is not None:
-            bias_bf = bias.to(torch.bfloat16).contiguous()
+            bias_bf = (
+                bias
+                if bias.dtype == torch.bfloat16 and bias.is_contiguous()
+                else bias.to(torch.bfloat16).contiguous()
+            )
             has_bias = 1
         else:
             bias_bf = packed  # dummy BF16 pointer; kernel never reads bh when has_bias == 0
             has_bias = 0
-        cos32 = cos.float().contiguous()
-        sin32 = sin.float().contiguous()
+        cos32 = cos if cos.dtype == torch.float32 and cos.is_contiguous() else cos.float().contiguous()
+        sin32 = sin if sin.dtype == torch.float32 and sin.is_contiguous() else sin.float().contiguous()
         rot_half = cos.shape[-1]
         if _aot.launch(
             "qkv_rope_split_bf16",

@@ -44,7 +44,7 @@ FUSED_OPS = frozenset({"gemm_epilogue", "gemm_split", "gemm_glu_epilogue", "qkv_
                        "qkv_rope_kvcache", "prefix_kvcache_attention", "add_rms_norm", "gemm_add_rms_norm",
                        "mlp_add_rms_norm",
                        "flow_velocity_euler", "mxfp8_gemm_epilogue", "mxfp8_gemm_glu_quantize",
-                       "mxfp8_qkv_rope_epilogue"})
+                       "mxfp8_qkv_rope_epilogue", "mxfp8_qkv_rope_split"})
 
 for _spec in (
     OpSpec("linear", "linear(x, weight, bias=None) -> Tensor", reference.linear),
@@ -181,6 +181,10 @@ _cuda_kernel_specs = (
     OpSpec("mxfp8_qkv_rope_epilogue",
            "mxfp8_qkv_rope_epilogue(x(q, s), weight(q[3HD, K], s), bias, cos[M, R/2], sin, num_heads, head_dim)"
            " -> bf16[M, 3HD]", mxfp8.qkv_rope_epilogue),
+    OpSpec("mxfp8_qkv_rope_split",
+           "mxfp8_qkv_rope_split(x(q, s), weight(q[3HD, K], s), bias, cos[M, R/2], sin, num_heads, head_dim)"
+           " -> (q[M, H, D], k[M, H, D], v[M, H, D])  # strides unspecified",
+           mxfp8.qkv_rope_split, fallback=("mxfp8_qkv_rope_epilogue", mxfp8.qkv_rope_split_from)),
     # Fused vision, language and action operators for WALL-OSS-1.0-Nano.
     OpSpec("layer_norm_cast", "layer_norm_cast(x, weight, bias, eps) -> x.dtype  # FP32 inside",
            norm.layer_norm_cast),

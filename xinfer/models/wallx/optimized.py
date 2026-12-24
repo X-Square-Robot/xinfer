@@ -35,7 +35,7 @@ PREFILL_STAGE_OPS = ("gemm_epilogue", "gemm_split", "gemm_glu_epilogue", "linear
                      "gated_delta_net")
 # With MXFP8 GEMMs (``quant="mxfp8"``): the patch embedding and the merger stay BF16
 VISION_STAGE_OPS_MXFP8 = ("gemm_epilogue", "layer_norm_cast", "pos_embed_interp", "rot_pos", "segment_attention",
-                          "mxfp8_quantize", "mxfp8_layer_norm_quantize", "mxfp8_qkv_rope_epilogue",
+                          "mxfp8_quantize", "mxfp8_layer_norm_quantize", "mxfp8_qkv_rope_split",
                           "mxfp8_gemm_epilogue")
 PREFILL_STAGE_OPS_MXFP8 = ("qkv_norm_split", "rope_full", "gated_causal_attention", "gated_delta_net", "mxfp8_quantize",
                            "mxfp8_zero_centered_rms_norm_quantize", "mxfp8_add_zero_centered_rms_norm_quantize",
@@ -142,12 +142,9 @@ class OptimizedVision(_FormatStage):
         n, h, heads, d = x.shape[0], c.hidden_size, c.num_heads, c.head_dim
         norm = ops.layer_norm_cast if self.fmt is None else self._op("layer_norm_quantize")
         normed = norm(x, block.norm1_weight, block.norm1_bias, c.eps)
-        if self.fmt is None:
-            q, k, v = ops.qkv_rope_split(normed, block.qkv_weight, block.qkv_bias, cos, sin, heads, d)
-        elif self.fmt == "mxfp8" and x.device.type == "npu":
-            from xinfer.ops.backends.ascend.mxfp8_qkv_rope import qkv_rope_split
-
-            q, k, v = qkv_rope_split(normed, self._weight(block, "qkv_weight"), block.qkv_bias, cos, sin, heads, d)
+        if self.fmt in (None, "mxfp8"):
+            q, k, v = self._op("qkv_rope_split")(normed, self._weight(block, "qkv_weight"), block.qkv_bias, cos, sin,
+                                                 heads, d)
         else:
             qkv = self._op("qkv_rope_epilogue")(normed, self._weight(block, "qkv_weight"), block.qkv_bias, cos, sin,
                                                 heads, d)

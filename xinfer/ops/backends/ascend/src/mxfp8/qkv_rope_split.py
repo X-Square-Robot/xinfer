@@ -34,20 +34,21 @@ COMPILE_OPTIONS = ("-ffp-contract=off",)
 CORES = 64
 MAX_HEAD_DIM = 512
 MAX_SEC = 4096
+RPT = 2
 LANES = 64
-VG = 256  # left guard (floats) before logical index 0, >= max rot_half (MAX_HEAD_DIM // 2)
+VG = 256  # left/right guard (floats), >= max rot_half (MAX_HEAD_DIM // 2)
 ROW_ELEMS = 3 * MAX_SEC
-ACC_UB_FLOATS = VG + ROW_ELEMS + 2 * VG
+ACC_UB_FLOATS = VG + ROW_ELEMS + VG
 BIAS_UB_BF16 = ROW_ELEMS + LANES
-OUT_UB_BF16 = ROW_ELEMS + 2 * VG
-CS_UB_FLOATS = VG + MAX_HEAD_DIM + VG
-P_UB_FLOATS = MAX_SEC + LANES
+OUT_UB_BF16 = ROW_ELEMS + LANES
+CS_UB_FLOATS = VG + RPT * (MAX_HEAD_DIM // 2) + VG
 
 
-def _rope_value_vec(v_a, v_prev, v_next, c_a, c_b, s_a, s_b, m_a, m_b, m32):
+def _rope_value_vec(v_a, v_prev, v_next, c_ab, s_ab, m_a, m_b, m32):
     """Pure VReg RoPE select: m_a -> a*c - b*s, m_b -> b*c + a*s, else v_a (products before +/-)."""
-    val_a = T.simd.vsub(T.simd.vmul(v_a, c_a, m32), T.simd.vmul(v_next, s_a, m32), m32)
-    val_b = T.simd.vadd(T.simd.vmul(v_a, c_b, m32), T.simd.vmul(v_prev, s_b, m32), m32)
+    t_ac = T.simd.vmul(v_a, c_ab, m32)
+    val_a = T.simd.vsub(t_ac, T.simd.vmul(v_next, s_ab, m32), m32)
+    val_b = T.simd.vadd(t_ac, T.simd.vmul(v_prev, s_ab, m32), m32)
     picked_b = T.simd.vsel(val_b, v_a, m_b)
     return T.simd.vsel(val_a, picked_b, m_a)
 
@@ -58,7 +59,6 @@ def qkv_rope_split(cores=CORES, stages=2):
     b_n = BIAS_UB_BF16
     o_n = OUT_UB_BF16
     cs_n = CS_UB_FLOATS
-    p_n = P_UB_FLOATS
 
     @T.prim_func
     def main(oh: T.handle, yh: T.handle, bh: T.handle, ch: T.handle, sh: T.handle,
@@ -71,14 +71,16 @@ def qkv_rope_split(cores=CORES, stages=2):
         sec = num_heads * head_dim
         three_sec = 3 * sec
         plane = rows * sec
-        nhead_vec = (head_dim + LANES - 1) // LANES
+        nhead_vec = T.cast((head_dim + LANES - 1) // LANES, "int32")
         hd32 = T.cast(head_dim, "int32")
         sec32 = T.cast(sec, "int32")
+        three_sec32 = T.cast(three_sec, "int32")
         rh32 = T.cast(rot_half, "int32")
         two_rh32 = T.cast(2 * rot_half, "int32")
         num_h32 = T.cast(num_heads, "int32")
         nhead_vec64 = hd32 // LANES
-        nqk_heads = 2 * num_h32
+        sec_vec64 = sec32 // LANES
+        qk_vec64 = 2 * sec_vec64
 
         with T.Kernel(cores) as core:
             bias_ub = T.alloc_shared((b_n,), "bfloat16")
@@ -86,123 +88,141 @@ def qkv_rope_split(cores=CORES, stages=2):
             out_ub = T.alloc_shared((o_n,), "bfloat16")
             cos_ub = T.alloc_shared((cs_n,), "float32")
             sin_ub = T.alloc_shared((cs_n,), "float32")
-            pa_ub = T.alloc_shared((p_n,), "float32")
-            pb_ub = T.alloc_shared((p_n,), "float32")
-            T.annotate_buffer_versions({acc_ub: stages, out_ub: stages, cos_ub: 1, sin_ub: 1})
+            T.annotate_buffer_versions({acc_ub: stages, out_ub: stages, cos_ub: stages, sin_ub: stages})
 
-            if has_bias != 0 and head_dim % 64 == 0 and rot_half % 16 == 0:
-                T.copy(bias[0 : three_sec], bias_ub[0 : three_sec])
-                for step in (T.Pipelined(T.ceildiv(rows, cores), num_stages=stages)
-                             if stages > 1 else T.serial(T.ceildiv(rows, cores))):
-                    row = step * cores + core
-                    if row < rows:
-                        y_row_off = row * three_sec
-                        c_row_off = row * rot_half
-                        T.copy(y[y_row_off : y_row_off + three_sec], acc_ub[VG : VG + three_sec])
-                        if rot_half > 0:
-                            T.copy(cos[c_row_off : c_row_off + rot_half], cos_ub[VG : VG + rot_half])
-                            T.copy(sin[c_row_off : c_row_off + rot_half], sin_ub[VG : VG + rot_half])
+            if head_dim % 64 == 0 and rot_half % 8 == 0 and rot_half > 0 and RPT * three_sec <= ROW_ELEMS:
+                if has_bias != 0:
+                    T.copy(bias[0 : three_sec], bias_ub[0 : three_sec32])
+
+                tiles = T.ceildiv(rows, RPT)
+
+                for step in (T.Pipelined(T.ceildiv(tiles, cores), num_stages=stages)
+                             if stages > 1 else T.serial(T.ceildiv(tiles, cores))):
+                    tile = step * cores + core
+                    if tile < tiles:
+                        row0 = tile * RPT
+                        cur_rows = T.min(RPT, rows - row0)
+                        cur_rows32 = T.cast(cur_rows, "int32")
+                        y_off = row0 * three_sec
+                        y_len = cur_rows * three_sec
+                        y_len32 = cur_rows32 * three_sec32
+                        c_off = row0 * rot_half
+                        c_len = cur_rows * rot_half
+                        c_len32 = cur_rows32 * rh32
+                        T.copy(y[y_off : y_off + y_len], acc_ub[VG : VG + y_len32])
+                        T.copy(cos[c_off : c_off + c_len], cos_ub[VG : VG + c_len32])
+                        T.copy(sin[c_off : c_off + c_len], sin_ub[VG : VG + c_len32])
+
                         with T.SimdVF():
-                            m32_q = T.simd.pset(32, "PAT_ALL")
-                            m16_q = T.simd.pset(16, "PAT_ALL")
+                            m32 = T.simd.pset(32, "PAT_ALL")
+                            m16 = T.simd.pset(16, "PAT_ALL")
+
+                            if has_bias != 0:
+                                for bi in T.serial(qk_vec64):
+                                    bo = bi * LANES
+                                    bv = T.simd.vcvt(
+                                        T.simd.vld(bias_ub[bo], dist="UNPK_B16"),
+                                        "float32", m16, part=0)
+                                    av0 = T.simd.vld(acc_ub[VG + bo])
+                                    av1 = T.simd.vld(acc_ub[VG + three_sec32 + bo])
+                                    T.simd.vsts(acc_ub[VG + bo],
+                                                T.simd.vadd(av0, bv, m32), m32, dist="NORM_B32")
+                                    T.simd.vsts(acc_ub[VG + three_sec32 + bo],
+                                                T.simd.vadd(av1, bv, m32), m32, dist="NORM_B32")
+                                for vi in T.serial(sec_vec64):
+                                    vo = 2 * sec32 + vi * LANES
+                                    bv_v = T.simd.vcvt(
+                                        T.simd.vld(bias_ub[vo], dist="UNPK_B16"),
+                                        "float32", m16, part=0)
+                                    av_v0 = T.simd.vld(acc_ub[VG + vo])
+                                    av_v1 = T.simd.vld(acc_ub[VG + three_sec32 + vo])
+                                    bv0 = T.simd.vcvt(T.simd.vadd(av_v0, bv_v, m32), "bfloat16", m16, round="ROUND_R")
+                                    bv1 = T.simd.vcvt(T.simd.vadd(av_v1, bv_v, m32), "bfloat16", m16, round="ROUND_R")
+                                    T.simd.vsts(out_ub[vo], bv0, m16, dist="PK_B32")
+                                    T.simd.vsts(out_ub[three_sec32 + vo], bv1, m16, dist="PK_B32")
+                            else:
+                                for vi in T.serial(sec_vec64):
+                                    vo = 2 * sec32 + vi * LANES
+                                    av_v0 = T.simd.vld(acc_ub[VG + vo])
+                                    av_v1 = T.simd.vld(acc_ub[VG + three_sec32 + vo])
+                                    bv0 = T.simd.vcvt(av_v0, "bfloat16", m16, round="ROUND_R")
+                                    bv1 = T.simd.vcvt(av_v1, "bfloat16", m16, round="ROUND_R")
+                                    T.simd.vsts(out_ub[vo], bv0, m16, dist="PK_B32")
+                                    T.simd.vsts(out_ub[three_sec32 + vo], bv1, m16, dist="PK_B32")
+
                             for pq in T.serial(nhead_vec64):
                                 qlocal = pq * LANES
-                                vi32_q = T.simd.vci(qlocal, "int32")
-                                m_aq = T.simd.vcmps(vi32_q, rh32, m32_q, op="lt")
-                                m_bq = T.simd.pand(T.simd.vcmps(vi32_q, rh32, m32_q, op="ge"),
-                                                   T.simd.vcmps(vi32_q, two_rh32, m32_q, op="lt"), m32_q)
-                                c_aq = T.simd.vld(cos_ub[VG + qlocal])
-                                s_aq = T.simd.vld(sin_ub[VG + qlocal])
-                                c_bq = T.simd.vld(cos_ub[VG + qlocal - rh32])
-                                s_bq = T.simd.vld(sin_ub[VG + qlocal - rh32])
-                                for hq in T.serial(nqk_heads):
-                                    qoff = hq * hd32 + qlocal
-                                    v_aq = T.simd.vadd(
-                                        T.simd.vld(acc_ub[VG + qoff]),
-                                        T.simd.vcvt(T.simd.vld(bias_ub[qoff], dist="UNPK_B16"),
-                                                    "float32", m16_q, part=0), m32_q)
-                                    v_nq = T.simd.vadd(
-                                        T.simd.vld(acc_ub[VG + qoff + rh32]),
-                                        T.simd.vcvt(T.simd.vld(bias_ub[qoff + rh32], dist="UNPK_B16"),
-                                                    "float32", m16_q, part=0), m32_q)
-                                    v_pq = T.simd.vadd(
-                                        T.simd.vld(acc_ub[VG + qoff - rh32]),
-                                        T.simd.vcvt(T.simd.vld(bias_ub[qoff - rh32], dist="UNPK_B16"),
-                                                    "float32", m16_q, part=0), m32_q)
-                                    res_q = _rope_value_vec(v_aq, v_pq, v_nq, c_aq, c_bq, s_aq, s_bq,
-                                                            m_aq, m_bq, m32_q)
-                                    T.simd.vsts(out_ub[qoff],
-                                                T.simd.vcvt(res_q, "bfloat16", m16_q, round="ROUND_R"),
-                                                m16_q, dist="PK_B32")
-                            for hv in T.serial(num_h32):
-                                for pv in T.serial(nhead_vec64):
-                                    vv_off = 2 * sec32 + hv * hd32 + pv * LANES
-                                    vv_val = T.simd.vadd(
-                                        T.simd.vld(acc_ub[VG + vv_off]),
-                                        T.simd.vcvt(T.simd.vld(bias_ub[vv_off], dist="UNPK_B16"),
-                                                    "float32", m16_q, part=0), m32_q)
-                                    T.simd.vsts(out_ub[vv_off],
-                                                T.simd.vcvt(vv_val, "bfloat16", m16_q, round="ROUND_R"),
-                                                m16_q, dist="PK_B32")
+                                vi32 = T.simd.vci(qlocal, "int32")
+                                m_aq = T.simd.vcmps(vi32, rh32, m32, op="lt")
+                                m_bq = T.simd.pand(
+                                    T.simd.vcmps(vi32, rh32, m32, op="ge"),
+                                    T.simd.vcmps(vi32, two_rh32, m32, op="lt"),
+                                    m32)
+                                c_aq0 = T.simd.vld(cos_ub[VG + qlocal])
+                                s_aq0 = T.simd.vld(sin_ub[VG + qlocal])
+                                c_bq0 = T.simd.vld(cos_ub[VG + qlocal - rh32])
+                                s_bq0 = T.simd.vld(sin_ub[VG + qlocal - rh32])
+                                c_aq1 = T.simd.vld(cos_ub[VG + rh32 + qlocal])
+                                s_aq1 = T.simd.vld(sin_ub[VG + rh32 + qlocal])
+                                c_bq1 = T.simd.vld(cos_ub[VG + qlocal])
+                                s_bq1 = T.simd.vld(sin_ub[VG + qlocal])
+                                c_ab0 = T.simd.vsel(c_aq0, c_bq0, m_aq)
+                                s_ab0 = T.simd.vsel(s_aq0, s_bq0, m_aq)
+                                c_ab1 = T.simd.vsel(c_aq1, c_bq1, m_aq)
+                                s_ab1 = T.simd.vsel(s_aq1, s_bq1, m_aq)
+                                for h in T.serial(num_h32):
+                                    q0 = h * hd32 + qlocal
+                                    k0 = q0 + sec32
+                                    q1 = q0 + three_sec32
+                                    k1 = k0 + three_sec32
+                                    va_q0 = T.simd.vld(acc_ub[VG + q0])
+                                    va_k0 = T.simd.vld(acc_ub[VG + k0])
+                                    va_q1 = T.simd.vld(acc_ub[VG + q1])
+                                    va_k1 = T.simd.vld(acc_ub[VG + k1])
+                                    vn_q0 = T.simd.vld(acc_ub[VG + q0 + rh32])
+                                    vn_k0 = T.simd.vld(acc_ub[VG + k0 + rh32])
+                                    vn_q1 = T.simd.vld(acc_ub[VG + q1 + rh32])
+                                    vn_k1 = T.simd.vld(acc_ub[VG + k1 + rh32])
+                                    vp_q0 = T.simd.vld(acc_ub[VG + q0 - rh32])
+                                    vp_k0 = T.simd.vld(acc_ub[VG + k0 - rh32])
+                                    vp_q1 = T.simd.vld(acc_ub[VG + q1 - rh32])
+                                    vp_k1 = T.simd.vld(acc_ub[VG + k1 - rh32])
+                                    tq0 = T.simd.vmul(va_q0, c_ab0, m32)
+                                    tk0 = T.simd.vmul(va_k0, c_ab0, m32)
+                                    tq1 = T.simd.vmul(va_q1, c_ab1, m32)
+                                    tk1 = T.simd.vmul(va_k1, c_ab1, m32)
+                                    vaq0 = T.simd.vsub(tq0, T.simd.vmul(vn_q0, s_ab0, m32), m32)
+                                    vak0 = T.simd.vsub(tk0, T.simd.vmul(vn_k0, s_ab0, m32), m32)
+                                    vaq1 = T.simd.vsub(tq1, T.simd.vmul(vn_q1, s_ab1, m32), m32)
+                                    vak1 = T.simd.vsub(tk1, T.simd.vmul(vn_k1, s_ab1, m32), m32)
+                                    vbq0 = T.simd.vadd(tq0, T.simd.vmul(vp_q0, s_ab0, m32), m32)
+                                    vbk0 = T.simd.vadd(tk0, T.simd.vmul(vp_k0, s_ab0, m32), m32)
+                                    vbq1 = T.simd.vadd(tq1, T.simd.vmul(vp_q1, s_ab1, m32), m32)
+                                    vbk1 = T.simd.vadd(tk1, T.simd.vmul(vp_k1, s_ab1, m32), m32)
+                                    rq0 = T.simd.vsel(vaq0, T.simd.vsel(vbq0, va_q0, m_bq), m_aq)
+                                    rk0 = T.simd.vsel(vak0, T.simd.vsel(vbk0, va_k0, m_bq), m_aq)
+                                    rq1 = T.simd.vsel(vaq1, T.simd.vsel(vbq1, va_q1, m_bq), m_aq)
+                                    rk1 = T.simd.vsel(vak1, T.simd.vsel(vbk1, va_k1, m_bq), m_aq)
+                                    bq0 = T.simd.vcvt(rq0, "bfloat16", m16, round="ROUND_R")
+                                    bk0 = T.simd.vcvt(rk0, "bfloat16", m16, round="ROUND_R")
+                                    bq1 = T.simd.vcvt(rq1, "bfloat16", m16, round="ROUND_R")
+                                    bk1 = T.simd.vcvt(rk1, "bfloat16", m16, round="ROUND_R")
+                                    T.simd.vsts(out_ub[q0], bq0, m16, dist="PK_B32")
+                                    T.simd.vsts(out_ub[k0], bk0, m16, dist="PK_B32")
+                                    T.simd.vsts(out_ub[q1], bq1, m16, dist="PK_B32")
+                                    T.simd.vsts(out_ub[k1], bk1, m16, dist="PK_B32")
 
-                        o_row_base = row * sec
-                        T.copy(out_ub[0 : sec], out[o_row_base : o_row_base + sec])
-                        T.copy(out_ub[sec : 2 * sec], out[plane + o_row_base : plane + o_row_base + sec])
-                        T.copy(out_ub[2 * sec : 3 * sec],
-                               out[2 * plane + o_row_base : 2 * plane + o_row_base + sec])
-
-            elif has_bias == 0 and head_dim % 64 == 0 and rot_half % 8 == 0:
-                for step in (T.Pipelined(T.ceildiv(rows, cores), num_stages=stages)
-                             if stages > 1 else T.serial(T.ceildiv(rows, cores))):
-                    row0 = step * cores + core
-                    if row0 < rows:
-                        y_row_off0 = row0 * three_sec
-                        c_row_off0 = row0 * rot_half
-                        T.copy(y[y_row_off0 : y_row_off0 + three_sec], acc_ub[VG : VG + three_sec])
-                        if rot_half > 0:
-                            T.copy(cos[c_row_off0 : c_row_off0 + rot_half], cos_ub[VG : VG + rot_half])
-                            T.copy(sin[c_row_off0 : c_row_off0 + rot_half], sin_ub[VG : VG + rot_half])
-                        with T.SimdVF():
-                            m32_z = T.simd.pset(32, "PAT_ALL")
-                            m16_z = T.simd.pset(16, "PAT_ALL")
-                            for pz in T.serial(nhead_vec64):
-                                zlocal = pz * LANES
-                                vi32_z = T.simd.vci(zlocal, "int32")
-                                m_az = T.simd.vcmps(vi32_z, rh32, m32_z, op="lt")
-                                m_bz = T.simd.pand(T.simd.vcmps(vi32_z, rh32, m32_z, op="ge"),
-                                                   T.simd.vcmps(vi32_z, two_rh32, m32_z, op="lt"), m32_z)
-                                c_az = T.simd.vld(cos_ub[VG + zlocal])
-                                s_az = T.simd.vld(sin_ub[VG + zlocal])
-                                c_bz = T.simd.vld(cos_ub[VG + zlocal - rh32])
-                                s_bz = T.simd.vld(sin_ub[VG + zlocal - rh32])
-                                for hz in T.serial(nqk_heads):
-                                    zoff = hz * hd32 + zlocal
-                                    v_az = T.simd.vld(acc_ub[VG + zoff])
-                                    v_nz = T.simd.vld(acc_ub[VG + zoff + rh32])
-                                    v_pz = T.simd.vld(acc_ub[VG + zoff - rh32])
-                                    res_z = _rope_value_vec(v_az, v_pz, v_nz, c_az, c_bz, s_az, s_bz,
-                                                            m_az, m_bz, m32_z)
-                                    T.simd.vsts(out_ub[zoff],
-                                                T.simd.vcvt(res_z, "bfloat16", m16_z, round="ROUND_R"),
-                                                m16_z, dist="PK_B32")
-                            for hzv in T.serial(num_h32):
-                                for pzv in T.serial(nhead_vec64):
-                                    zvo = 2 * sec32 + hzv * hd32 + pzv * LANES
-                                    zv_val = T.simd.vld(acc_ub[VG + zvo])
-                                    T.simd.vsts(out_ub[zvo],
-                                                T.simd.vcvt(zv_val, "bfloat16", m16_z, round="ROUND_R"),
-                                                m16_z, dist="PK_B32")
-
-                        o_row_base0 = row0 * sec
-                        T.copy(out_ub[0 : sec], out[o_row_base0 : o_row_base0 + sec])
-                        T.copy(out_ub[sec : 2 * sec], out[plane + o_row_base0 : plane + o_row_base0 + sec])
-                        T.copy(out_ub[2 * sec : 3 * sec],
-                               out[2 * plane + o_row_base0 : 2 * plane + o_row_base0 + sec])
+                        for r in T.serial(cur_rows):
+                            for s in T.serial(3):
+                                src0 = T.cast(r * three_sec + s * sec, "int32")
+                                dst0 = s * plane + (row0 + r) * sec
+                                T.copy(out_ub[src0 : src0 + sec32], out[dst0 : dst0 + sec])
 
             else:
                 # General elementwise / per-section path for irregular head_dim or rot_half.
                 total_sec_work = rows * 3
-                nsec_vec = (sec + LANES - 1) // LANES
+                nsec_vec = T.cast((sec + LANES - 1) // LANES, "int32")
+                sec_scalar = sec
                 for step in T.serial(T.ceildiv(total_sec_work, cores)):
                     wid = step * cores + core
                     if wid < total_sec_work:
@@ -211,10 +231,10 @@ def qkv_rope_split(cores=CORES, stages=2):
                         y_off = (row * 3 + s_idx) * sec
                         o_off = s_idx * plane + row * sec
                         c_off = row * rot_half
-                        T.copy(y[y_off : y_off + sec], acc_ub[VG : VG + sec])
+                        T.copy(y[y_off : y_off + sec], acc_ub[VG : VG + sec32])
                         if has_bias != 0:
                             b_off = s_idx * sec
-                            T.copy(bias[b_off : b_off + sec], bias_ub[0 : sec])
+                            T.copy(bias[b_off : b_off + sec], bias_ub[0 : sec32])
                             with T.SimdVF():
                                 m32_b = T.simd.pset(32, "PAT_ALL")
                                 m16_b = T.simd.pset(16, "PAT_ALL")
@@ -227,31 +247,31 @@ def qkv_rope_split(cores=CORES, stages=2):
                                                 m32_b, dist="NORM_B32")
 
                         if s_idx < 2 and rot_half > 0:
-                            T.copy(cos[c_off : c_off + rot_half], cos_ub[VG : VG + rot_half])
-                            T.copy(sin[c_off : c_off + rot_half], sin_ub[VG : VG + rot_half])
+                            T.copy(cos[c_off : c_off + rot_half], cos_ub[VG : VG + rh32])
+                            T.copy(sin[c_off : c_off + rot_half], sin_ub[VG : VG + rh32])
                             if head_dim % 8 == 0 and rot_half % 8 == 0:
                                 with T.SimdVF():
                                     m32_s = T.simd.pset(32, "PAT_ALL")
                                     m16_s = T.simd.pset(16, "PAT_ALL")
-                                    rh_s = T.cast(rot_half, "int32")
-                                    two_rh_s = T.cast(2 * rot_half, "int32")
-                                    for hs in T.serial(num_heads):
-                                        hs_base = hs * head_dim
+                                    for hs in T.serial(num_h32):
+                                        hs_base = hs * hd32
                                         for ps in T.serial(nhead_vec):
                                             slocal = ps * LANES
                                             soff = hs_base + slocal
-                                            vi32_s = T.simd.vci(T.cast(slocal, "int32"), "int32")
-                                            m_as = T.simd.vcmps(vi32_s, rh_s, m32_s, op="lt")
-                                            m_bs = T.simd.pand(T.simd.vcmps(vi32_s, rh_s, m32_s, op="ge"),
-                                                               T.simd.vcmps(vi32_s, two_rh_s, m32_s, op="lt"), m32_s)
+                                            vi32_s = T.simd.vci(slocal, "int32")
+                                            m_as = T.simd.vcmps(vi32_s, rh32, m32_s, op="lt")
+                                            m_bs = T.simd.pand(T.simd.vcmps(vi32_s, rh32, m32_s, op="ge"),
+                                                               T.simd.vcmps(vi32_s, two_rh32, m32_s, op="lt"), m32_s)
                                             v_as = T.simd.vld(acc_ub[VG + soff])
-                                            v_ns = T.simd.vld(acc_ub[VG + soff + rot_half])
-                                            v_ps = T.simd.vld(acc_ub[VG + soff - rot_half])
+                                            v_ns = T.simd.vld(acc_ub[VG + soff + rh32])
+                                            v_ps = T.simd.vld(acc_ub[VG + soff - rh32])
                                             c_as = T.simd.vld(cos_ub[VG + slocal])
                                             s_as = T.simd.vld(sin_ub[VG + slocal])
-                                            c_bs = T.simd.vld(cos_ub[VG + slocal - rot_half])
-                                            s_bs = T.simd.vld(sin_ub[VG + slocal - rot_half])
-                                            res_s = _rope_value_vec(v_as, v_ps, v_ns, c_as, c_bs, s_as, s_bs,
+                                            c_bs = T.simd.vld(cos_ub[VG + slocal - rh32])
+                                            s_bs = T.simd.vld(sin_ub[VG + slocal - rh32])
+                                            c_abs = T.simd.vsel(c_as, c_bs, m_as)
+                                            s_abs = T.simd.vsel(s_as, s_bs, m_as)
+                                            res_s = _rope_value_vec(v_as, v_ps, v_ns, c_abs, s_abs,
                                                                     m_as, m_bs, m32_s)
                                             T.simd.vsts(out_ub[soff],
                                                         T.simd.vcvt(res_s, "bfloat16", m16_s, round="ROUND_R"),
@@ -259,24 +279,28 @@ def qkv_rope_split(cores=CORES, stages=2):
                             else:
                                 # Two single-multiply passes into UB prevent CCE FMA contraction; SIMD vadd rounds once.
                                 neg_z = T.reinterpret("float32", T.uint32(0x80000000))
-                                for jpa in T.serial(sec):
+                                for jpa in T.serial(sec_scalar):
                                     lja = jpa % head_dim
                                     if lja < rot_half:
-                                        pa_ub[jpa] = acc_ub[VG + jpa] * cos_ub[VG + lja]
-                                        pb_ub[jpa] = (-acc_ub[VG + jpa + rot_half]) * sin_ub[VG + lja]
+                                        acc_ub[VG + MAX_SEC + jpa] = acc_ub[VG + jpa] * cos_ub[VG + lja]
+                                        acc_ub[VG + 2 * MAX_SEC + jpa] = (
+                                            (-acc_ub[VG + jpa + rot_half]) * sin_ub[VG + lja]
+                                        )
                                     elif lja < 2 * rot_half:
-                                        pa_ub[jpa] = acc_ub[VG + jpa] * cos_ub[VG + lja - rot_half]
-                                        pb_ub[jpa] = acc_ub[VG + jpa - rot_half] * sin_ub[VG + lja - rot_half]
+                                        acc_ub[VG + MAX_SEC + jpa] = acc_ub[VG + jpa] * cos_ub[VG + lja - rot_half]
+                                        acc_ub[VG + 2 * MAX_SEC + jpa] = (
+                                            acc_ub[VG + jpa - rot_half] * sin_ub[VG + lja - rot_half]
+                                        )
                                     else:
-                                        pa_ub[jpa] = acc_ub[VG + jpa]
-                                        pb_ub[jpa] = neg_z
+                                        acc_ub[VG + MAX_SEC + jpa] = acc_ub[VG + jpa]
+                                        acc_ub[VG + 2 * MAX_SEC + jpa] = neg_z
                                 with T.SimdVF():
                                     m32_c = T.simd.pset(32, "PAT_ALL")
                                     m16_c = T.simd.pset(16, "PAT_ALL")
                                     for pcs in T.serial(nsec_vec):
                                         rc_off = pcs * LANES
-                                        pa_v = T.simd.vld(pa_ub[rc_off])
-                                        pb_v = T.simd.vld(pb_ub[rc_off])
+                                        pa_v = T.simd.vld(acc_ub[VG + MAX_SEC + rc_off])
+                                        pb_v = T.simd.vld(acc_ub[VG + 2 * MAX_SEC + rc_off])
                                         rc_v = T.simd.vadd(pa_v, pb_v, m32_c)
                                         T.simd.vsts(out_ub[rc_off],
                                                     T.simd.vcvt(rc_v, "bfloat16", m16_c, round="ROUND_R"),
@@ -290,7 +314,7 @@ def qkv_rope_split(cores=CORES, stages=2):
                                     T.simd.vsts(out_ub[vv_off2],
                                                 T.simd.vcvt(vv_val2, "bfloat16", m16_v, round="ROUND_R"),
                                                 m16_v, dist="PK_B32")
-                        T.copy(out_ub[0 : sec], out[o_off : o_off + sec])
+                        T.copy(out_ub[0 : sec32], out[o_off : o_off + sec])
 
     return main
 

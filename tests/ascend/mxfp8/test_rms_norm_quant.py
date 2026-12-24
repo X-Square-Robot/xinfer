@@ -306,3 +306,60 @@ def test_rmsnorm_quantize_capture_reuses_derived_gamma(npu950, monkeypatch, k, w
             e_pair = mx.rmsnorm_quantize(x, w, 1e-5)
         assert torch.equal(cap_pair[0].view(torch.uint8), e_pair[0].view(torch.uint8))
     assert len(builds) == builds_after_warmup
+
+
+@pytest.mark.parametrize("add_res", (False, True))
+def test_rmsnorm_multitile_partial_group_and_strided_ldx(npu950, add_res):
+    # Multi-tile (k=4128 > 4096) with partial 128-group + multi-step tail rows (rows=130 > 2*64).
+    gen = torch.Generator().manual_seed(4128 + int(add_res))
+    rows, k = 130, 4128
+    x_cpu = torch.randn((rows, k), generator=gen).bfloat16()
+    r_cpu = torch.randn((rows, k), generator=gen).bfloat16() if add_res else None
+    w_cpu = (torch.randn(k, generator=gen) * 0.2).bfloat16()
+    if add_res:
+        s_got, (q_got, s_got_sc) = mx.rmsnorm_quantize(
+            x_cpu.to(npu950), w_cpu.to(npu950), 1e-5, residual=r_cpu.to(npu950)
+        )
+        s_ref, (q_ref, s_ref_sc) = reference.add_zero_centered_rms_norm_quantize(x_cpu, r_cpu, w_cpu, 1e-5)
+        assert torch.equal(s_got.cpu(), s_ref)
+    else:
+        q_got, s_got_sc = mx.rmsnorm_quantize(x_cpu.to(npu950), w_cpu.to(npu950), 1e-5)
+        q_ref, s_ref_sc = reference.zero_centered_rms_norm_quantize(x_cpu, w_cpu, 1e-5)
+    assert torch.equal(s_got_sc.cpu(), s_ref_sc)
+    q_match = (q_got.cpu().view(torch.uint8).reshape(-1) == q_ref.view(torch.uint8).reshape(-1)).float().mean().item()
+    assert q_match >= 0.999
+
+    # Direct kernel ABI with strided ldx > k on both k % 1024 == 0 and general k % 32 == 0.
+    for k_s, ldx in ((160, 192), (2048, 2176)):
+        x_full = torch.randn((rows, ldx), generator=gen).bfloat16()
+        r_full = torch.randn((rows, ldx), generator=gen).bfloat16()
+        w_s = (torch.randn(k_s, generator=gen) * 0.2).float()
+        gamma = (1.0 + w_s).contiguous().to(npu950)
+        n_groups = (k_s + 127) // 128
+        q_d = torch.empty(rows * k_s, dtype=torch.uint8, device=npu950)
+        s_raw = torch.empty((rows, n_groups, 4), dtype=torch.uint8, device=npu950)
+        out_s = torch.empty((rows, k_s), dtype=torch.bfloat16, device=npu950)
+        eb = struct.unpack("<I", struct.pack("<f", 1e-5))[0]
+        ikb = struct.unpack("<I", struct.pack("<f", 1.0 / k_s))[0]
+        ok = mx._launch(
+            "zc_rmsnorm_mx_quant",
+            (
+                q_d,
+                s_raw.reshape(-1).view(torch.uint32),
+                out_s.view(-1),
+                x_full.to(npu950).view(-1),
+                r_full.to(npu950).view(-1),
+                gamma,
+            ),
+            (eb, ikb, rows, k_s, ldx, int(add_res)),
+        )
+        assert ok
+        if add_res:
+            sr_ref, (qr_ref, _) = reference.add_zero_centered_rms_norm_quantize(
+                x_full[:, :k_s], r_full[:, :k_s], w_s, 1e-5
+            )
+            assert torch.equal(out_s.cpu(), sr_ref)
+        else:
+            qr_ref, _ = reference.zero_centered_rms_norm_quantize(x_full[:, :k_s], w_s, 1e-5)
+            assert torch.equal(out_s.cpu(), x_full[:, :k_s])
+        assert (q_d.cpu().view(rows, k_s) == qr_ref.view(torch.uint8)).float().mean().item() >= 0.999

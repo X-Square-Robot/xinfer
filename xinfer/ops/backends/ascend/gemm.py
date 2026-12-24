@@ -15,10 +15,9 @@ Stream-K reductions may differ at rounding level across runs.
 
 import torch
 
-from xinfer.ops.backends.ascend import _native
+from xinfer.ops.backends.ascend import _mxfp8, _native, mxfp8_qkv_rope
 from xinfer.ops.backends.ascend._support import PLATFORMS, PRIORITY, VERSION, bridge, canonical, partial, xc
 from xinfer.ops.backends.ascend.norm import add_rms_norm, norm_library
-from xinfer.ops.backends.ascend import _mxfp8
 from xinfer.ops.reference import gemm as reference
 from xinfer.ops.registry import register
 
@@ -333,3 +332,8 @@ def mxfp8_gemm_glu_quantize(x, weight):
 @register("mxfp8_qkv_rope_epilogue", backend="ascend", deterministic=False, **_mxfp8.MXFP8)
 def mxfp8_qkv_rope_epilogue(x, weight, bias, cos, sin, num_heads, head_dim):
     return _mxfp8.qkv_rope_epilogue(x, weight, bias, cos, sin, num_heads, head_dim)
+
+
+@register("mxfp8_qkv_rope_split", backend="ascend", deterministic=False, **_mxfp8.MXFP8)
+def mxfp8_qkv_rope_split(x, weight, bias, cos, sin, num_heads, head_dim):
+    return mxfp8_qkv_rope.qkv_rope_split(x, weight, bias, cos, sin, num_heads, head_dim)
