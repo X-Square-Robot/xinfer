@@ -154,3 +154,32 @@ def test_beta_decay_invalid_rank_returns_none():
     A_log = torch.zeros(16, dtype=torch.float32)
     dt_bias = torch.zeros(16, dtype=torch.float32)
     assert bd_mod.beta_decay(bad, A_log, dt_bias, 64, 16, 128) is None
+
+
+@pytest.mark.parametrize("hv", (8, 16, 20))
+@pytest.mark.parametrize("tokens", (1, 13, 416, 432))
+def test_beta_decay_tightly_packed_bounds(npu950, hv, tokens):
+    """Exact-size z, A_log, and dt_bias allocations with zero trailing padding."""
+    dv = 128
+    gen = torch.Generator().manual_seed(4200 + hv * 13 + tokens)
+    zba = (torch.randn(tokens, hv * (dv + 2), generator=gen) * 0.6).bfloat16().to(npu950)
+    A_log = (torch.randn(hv, generator=gen) * 0.4).bfloat16().to(npu950)
+    dt_bias = (torch.randn(hv, generator=gen) * 0.3).float().to(npu950).contiguous()
+    got = bd_mod.beta_decay(zba, A_log, dt_bias, tokens, hv, dv)
+    _assert_beta_g(got, zba, A_log, dt_bias, tokens, hv, dv)
+
+
+def test_beta_decay_contiguous_f32_dt_bias_not_cached(npu950):
+    import gc
+    import weakref
+
+    tokens, hv, dv = 16, 16, 128
+    zba = torch.randn(tokens, hv * (dv + 2), dtype=torch.bfloat16, device=npu950)
+    A_log = torch.randn(hv, dtype=torch.bfloat16, device=npu950)
+    dt_bias = torch.randn(hv, dtype=torch.float32, device=npu950).contiguous()
+    ref = weakref.ref(dt_bias)
+    got = bd_mod.beta_decay(zba, A_log, dt_bias, tokens, hv, dv)
+    assert got is not None
+    del dt_bias
+    gc.collect()
+    assert ref() is None

@@ -43,15 +43,17 @@ def silu_qkv_norm(x_t, tokens, hk, hv, dk, dv):
     if (x2.stride(-2) * x2.element_size()) % 32 != 0:
         x2 = x2.contiguous()
     ldx = x2.stride(-2)
-    if dk % 32 != 0 or dk > 2048 or (hv * dv) % 32 != 0:
+    if dk % 32 != 0 or dk > 2048 or (hv * dv) % 32 != 0 or hk >= (1 << 32) or hv >= (1 << 31) or dv >= (1 << 31):
         return _silu_qkv_torch(x2, tokens, hk, hv, dk, dv)
     q = torch.empty((tokens, hk, dk), dtype=torch.bfloat16, device=x2.device)
     k = torch.empty((tokens, hk, dk), dtype=torch.bfloat16, device=x2.device)
     v = torch.empty((tokens, hv, dv), dtype=torch.bfloat16, device=x2.device)
+    hk_hv = int(hk) | (int(hv) << 32)
+    dk_dv = int(dk) | (int(dv) << 32)
     if not _launch(
         "gdn_silu_qkv_norm",
         (q.view(-1), k.view(-1), v.view(-1), x2),
-        (tokens, hk, hv, dk, dv, ldx),
+        (tokens, hk_hv, dk_dv, ldx),
     ):
         return None
     return q, k, v

@@ -51,15 +51,17 @@ def gated_rms_norm(raw_out, z_view, norm_weight, tokens, hv, dv, eps):
     ldz = z2.stride(-2)
     nw = norm_weight.to(torch.bfloat16).contiguous().reshape(dv)
     raw_flat = raw_out.contiguous().view(-1)
-    if dv % 32 != 0 or dv > 2048:
+    if dv % 32 != 0 or dv > 2048 or hv >= (1 << 32) or dv >= (1 << 31):
         return _gated_rms_torch(raw_flat, z2, nw, tokens, hv, dv, float(eps))
     out = torch.empty((1, tokens, hv * dv), dtype=torch.bfloat16, device=raw_out.device)
     eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
     inv_dv_bits = struct.unpack("<I", struct.pack("<f", 1.0 / float(dv)))[0]
+    hv_dv = int(hv) | (int(dv) << 32)
+    eps_inv = int(eps_bits) | (int(inv_dv_bits) << 32)
     if not _launch(
         "gdn_gated_rmsnorm",
         (out.view(-1), raw_flat, z2, nw),
-        (tokens, hv, dv, ldz, eps_bits, inv_dv_bits),
+        (tokens, hv_dv, ldz, eps_inv),
     ):
         return None
     return out

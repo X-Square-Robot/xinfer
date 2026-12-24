@@ -14,35 +14,35 @@ namespace xinfer::aot::bf16_glue {
 using xinfer::aot::glue::TensorView;
 
 extern "C" {
-int32_t xinfer_aot_gdn_beta_decay_call(void*, void*, void*, void*, void*, int64_t, int64_t, int64_t, int64_t, void* stream);
+int32_t xinfer_aot_gdn_beta_decay_call(void*, void*, void*, void*, void*, int64_t, int64_t, int64_t, void* stream);
 const char* xinfer_aot_gdn_beta_decay_get_last_error();
 }
 
-void gdn_beta_decay(TensorView bo, TensorView go, TensorView z, TensorView dt, TensorView pm, int64_t rows, int64_t hv, int64_t b_off, int64_t ldz) {
+void gdn_beta_decay(TensorView bo, TensorView go, TensorView z, TensorView dt, TensorView pm, int64_t rows, int64_t hv_boff, int64_t ldz) {
   xinfer::aot::glue::Launch("gdn_beta_decay", xinfer_aot_gdn_beta_decay_call,
-                            xinfer_aot_gdn_beta_decay_get_last_error, bo, go, z, dt, pm, rows, hv, b_off, ldz);
+                            xinfer_aot_gdn_beta_decay_get_last_error, bo, go, z, dt, pm, rows, hv_boff, ldz);
 }
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(gdn_beta_decay, xinfer::aot::bf16_glue::gdn_beta_decay);
 
 extern "C" {
-int32_t xinfer_aot_gdn_gated_rmsnorm_call(void*, void*, void*, void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, void* stream);
+int32_t xinfer_aot_gdn_gated_rmsnorm_call(void*, void*, void*, void*, int64_t, int64_t, int64_t, int64_t, void* stream);
 const char* xinfer_aot_gdn_gated_rmsnorm_get_last_error();
 }
 
-void gdn_gated_rmsnorm(TensorView out, TensorView raw, TensorView z, TensorView w, int64_t rows, int64_t hv, int64_t dv, int64_t ldz, int64_t eps_bits, int64_t inv_dv_bits) {
+void gdn_gated_rmsnorm(TensorView out, TensorView raw, TensorView z, TensorView w, int64_t rows, int64_t hv_dv, int64_t ldz, int64_t eps_inv) {
   xinfer::aot::glue::Launch("gdn_gated_rmsnorm", xinfer_aot_gdn_gated_rmsnorm_call,
-                            xinfer_aot_gdn_gated_rmsnorm_get_last_error, out, raw, z, w, rows, hv, dv, ldz, eps_bits, inv_dv_bits);
+                            xinfer_aot_gdn_gated_rmsnorm_get_last_error, out, raw, z, w, rows, hv_dv, ldz, eps_inv);
 }
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(gdn_gated_rmsnorm, xinfer::aot::bf16_glue::gdn_gated_rmsnorm);
 
 extern "C" {
-int32_t xinfer_aot_gdn_silu_qkv_norm_call(void*, void*, void*, void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, void* stream);
+int32_t xinfer_aot_gdn_silu_qkv_norm_call(void*, void*, void*, void*, int64_t, int64_t, int64_t, int64_t, void* stream);
 const char* xinfer_aot_gdn_silu_qkv_norm_get_last_error();
 }
 
-void gdn_silu_qkv_norm(TensorView q, TensorView k, TensorView v, TensorView x, int64_t rows, int64_t hk, int64_t hv, int64_t dk, int64_t dv, int64_t ldx) {
+void gdn_silu_qkv_norm(TensorView q, TensorView k, TensorView v, TensorView x, int64_t rows, int64_t hk_hv, int64_t dk_dv, int64_t ldx) {
   xinfer::aot::glue::Launch("gdn_silu_qkv_norm", xinfer_aot_gdn_silu_qkv_norm_call,
-                            xinfer_aot_gdn_silu_qkv_norm_get_last_error, q, k, v, x, rows, hk, hv, dk, dv, ldx);
+                            xinfer_aot_gdn_silu_qkv_norm_get_last_error, q, k, v, x, rows, hk_hv, dk_dv, ldx);
 }
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(gdn_silu_qkv_norm, xinfer::aot::bf16_glue::gdn_silu_qkv_norm);
 

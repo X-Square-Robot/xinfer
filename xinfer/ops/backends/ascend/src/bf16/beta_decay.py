@@ -41,9 +41,9 @@ def _softplus_f32(x, m32):
     ax = T.simd.vabs(x, m32)
     nax = T.simd.vmuls(ax, -1.0, m32)
     e = T.simd.vexp(nax, m32, precision="ftz_true")
-    l = T.simd.vln(T.simd.vadd(T.simd.vdup(1.0, "float32"), e, m32), m32, precision="ftz_true")
+    lg = T.simd.vln(T.simd.vadd(T.simd.vdup(1.0, "float32"), e, m32), m32, precision="ftz_true")
     mx = T.simd.vmax(x, T.simd.vdup(0.0, "float32"), m32)
-    return T.simd.vadd(mx, l, m32)
+    return T.simd.vadd(mx, lg, m32)
 
 
 def _sigmoid_f32(x, m32):
@@ -63,277 +63,106 @@ def _g_from_af(a_v, dt_v, pm_v, m32):
     return T.simd.vmul(sp, pm_v, m32)
 
 
-def gdn_beta_decay(stages=4, cores=CORES):
+def gdn_beta_decay(stages=2, cores=CORES, rows_per_tile=4):
     """Fused sigmoid(b) and premul*softplus(a+dt) across arbitrary ``rows`` and ``hv``.
 
-    Small rows (``hv <= 32``) load 32-element BF16 strips per row; wider rows stage 1024
-    columns of ``dt``/``pm`` once per core. Partial 16-element tails are covered by an
-    overlapping 16-element block aligned to the last 16 columns of each row so every
-    GM ``T.copy`` slice lies strictly inside valid row/column bounds.
+    Uses a compact shared UB buffer set:
+    - Pipelined 4-row coalesced-output fast path when ``hv <= 32`` and ``hv % 16 == 0``.
+    - 8-element block-tiled general path for all other ``hv >= 8`` with safe per-row
+      clamped tail blocks (no cross-core GM races and no OOB reads on the last row).
     """
 
     @T.prim_func
     def main(boh: T.handle, goh: T.handle, zh: T.handle, dth: T.handle, pmh: T.handle,
-             rows: T.int64, hv: T.int64, b_off: T.int64, ldz: T.int64):
-        bo = T.match_buffer(boh, (rows * hv,), "bfloat16")
-        go = T.match_buffer(goh, (rows * hv,), "float32")
+             rows: T.int64, hv_boff: T.int64, ldz: T.int64):
+        hv_p = hv_boff & T.int64(0xFFFFFFFF)
+        bo = T.match_buffer(boh, (rows * hv_p,), "bfloat16")
+        go = T.match_buffer(goh, (rows * hv_p,), "float32")
         z = T.match_buffer(zh, (rows * ldz,), "bfloat16")
-        dt = T.match_buffer(dth, (hv,), "float32")
-        pm = T.match_buffer(pmh, (hv,), "float32")
+        dt = T.match_buffer(dth, (hv_p,), "float32")
+        pm = T.match_buffer(pmh, (hv_p,), "float32")
 
         with T.Kernel(cores) as core:
-            if hv <= 32:
-                dt_s = T.alloc_shared((64,), "float32")
-                pm_s = T.alloc_shared((64,), "float32")
-                ba_s = T.alloc_shared((160,), "bfloat16")
-                bo_s = T.alloc_shared((128,), "bfloat16")
-                go_s = T.alloc_shared((128,), "float32")
-                dt_t = T.alloc_shared((64,), "float32")
-                pm_t = T.alloc_shared((64,), "float32")
-                ba_t = T.alloc_shared((160,), "bfloat16")
-                bo_t = T.alloc_shared((128,), "bfloat16")
-                go_t = T.alloc_shared((128,), "float32")
-                T.copy(dt[0:32], dt_s[0:32])
-                T.copy(pm[0:32], pm_s[0:32])
-                T.annotate_buffer_versions({ba_s: stages, bo_s: stages, go_s: stages})
-                for step in T.Pipelined(T.ceildiv(rows, cores), num_stages=stages):
-                    row = step * cores + core
-                    if row < rows:
-                        gm_b = row * ldz + b_off
-                        T.copy(z[gm_b:gm_b + 32], ba_s[0:32])
-                        T.copy(z[gm_b + hv:gm_b + hv + 32], ba_s[64:96])
+            hv_loc = T.alloc_local((1,), "int64")
+            boff_loc = T.alloc_local((1,), "int64")
+            hv_loc[0] = hv_boff & T.int64(0xFFFFFFFF)
+            boff_loc[0] = hv_boff >> T.int64(32)
+            hv = hv_loc[0]
+            b_off = boff_loc[0]
+
+            dt_ub = T.alloc_shared((64,), "float32")
+            pm_ub = T.alloc_shared((64,), "float32")
+            ba_ub = T.alloc_shared((rows_per_tile * 64 + 64,), "bfloat16")
+            bo_ub = T.alloc_shared((256,), "bfloat16")
+            go_ub = T.alloc_shared((256,), "float32")
+            T.annotate_buffer_versions({ba_ub: stages, bo_ub: stages, go_ub: stages})
+
+            flag_loc = T.alloc_local((1,), "int32")
+            flag_loc[0] = 0
+            if hv <= 32 and (hv % 16) == 0:
+                flag_loc[0] = 1
+
+            if flag_loc[0] == 1:
+                two_hv = 2 * hv
+                n_tiles = T.ceildiv(rows, rows_per_tile)
+                for step in T.Pipelined(T.ceildiv(n_tiles, cores), num_stages=stages):
+                    if step == 0:
+                        T.copy(dt[0:hv], dt_ub[0:hv])
+                        T.copy(pm[0:hv], pm_ub[0:hv])
+                    tid = step * cores + core
+                    if tid < n_tiles:
+                        row0 = tid * rows_per_tile
+                        cur_t = T.cast(T.min(rows - row0, T.int64(rows_per_tile)), "int32")
+                        for r in range(rows_per_tile):
+                            if r < cur_t:
+                                gm_b = (row0 + r) * ldz + b_off
+                                T.copy(z[gm_b:gm_b + two_hv],
+                                       ba_ub[r * two_hv:r * two_hv + two_hv])
                         with T.SimdVF():
                             m32 = T.simd.pset(32, "PAT_ALL")
                             m16 = T.simd.pset(16, "PAT_ALL")
-                            dt_v = T.simd.vld(dt_s[0])
-                            pm_v = T.simd.vld(pm_s[0])
-                            b_v = _load_bf16_f32(ba_s, 0, m16)
-                            a_v = _load_bf16_f32(ba_s, 64, m16)
-                            beta_bf = _beta_from_bf(b_v, m32)
-                            gv = _g_from_af(a_v, dt_v, pm_v, m32)
-                            T.simd.vsts(bo_s[0], beta_bf, m16, dist="PK_B32")
-                            T.simd.vsts(go_s[0], gv, m32, dist="NORM_B32")
-                        for c in range(2):
-                            c_off = c * 16
-                            if c_off + 16 <= hv:
-                                T.copy(bo_s[c_off:c_off + 16], bo[row * hv + c_off:row * hv + c_off + 16])
-                                T.copy(go_s[c_off:c_off + 16], go[row * hv + c_off:row * hv + c_off + 16])
-                if hv >= 16:
-                    if (hv % 16) != 0:
-                        for st in T.serial(T.ceildiv(rows, cores)):
-                            r_t = st * cores + core
-                            if r_t < rows:
-                                gt_b = r_t * ldz + b_off + hv - 16
-                                T.copy(z[gt_b:gt_b + 16], ba_t[0:16])
-                                T.copy(z[gt_b + hv:gt_b + hv + 16], ba_t[32:48])
-                                T.copy(dt[hv - 16:hv], dt_t[0:16])
-                                T.copy(pm[hv - 16:hv], pm_t[0:16])
-                                with T.SimdVF():
-                                    m32t = T.simd.pset(32, "PAT_ALL")
-                                    m16t = T.simd.pset(16, "PAT_ALL")
-                                    dtt_v = T.simd.vld(dt_t[0])
-                                    pmt_v = T.simd.vld(pm_t[0])
-                                    bt_v = _load_bf16_f32(ba_t, 0, m16t)
-                                    at_v = _load_bf16_f32(ba_t, 32, m16t)
-                                    btf = _beta_from_bf(bt_v, m32t)
-                                    gt_v = _g_from_af(at_v, dtt_v, pmt_v, m32t)
-                                    T.simd.vsts(bo_t[0], btf, m16t, dist="PK_B32")
-                                    T.simd.vsts(go_t[0], gt_v, m32t, dist="NORM_B32")
-                                g_out_b = r_t * hv + hv - 16
-                                T.copy(bo_t[0:16], bo[g_out_b:g_out_b + 16])
-                                T.copy(go_t[0:16], go[g_out_b:g_out_b + 16])
-                else:
-                    # 8 <= hv < 16: exact 8-element blocks (first 8 and last 8 overlap).
-                    for st8 in T.serial(T.ceildiv(rows, cores)):
-                        r_s = st8 * cores + core
-                        if r_s < rows:
-                            gs_b = r_s * ldz + b_off
-                            T.copy(z[gs_b:gs_b + 16], ba_t[0:16])
-                            T.copy(z[gs_b + hv:gs_b + hv + 16], ba_t[32:48])
-                            T.copy(dt[0:8], dt_t[0:8])
-                            T.copy(pm[0:8], pm_t[0:8])
-                            with T.SimdVF():
-                                m32s = T.simd.pset(32, "PAT_ALL")
-                                m16s = T.simd.pset(16, "PAT_ALL")
-                                ds_v = T.simd.vld(dt_t[0])
-                                ps_v = T.simd.vld(pm_t[0])
-                                bs_v = _load_bf16_f32(ba_t, 0, m16s)
-                                as_v = _load_bf16_f32(ba_t, 32, m16s)
-                                bsf = _beta_from_bf(bs_v, m32s)
-                                gs_v = _g_from_af(as_v, ds_v, ps_v, m32s)
-                                T.simd.vsts(bo_t[0], bsf, m16s, dist="PK_B32")
-                                T.simd.vsts(go_t[0], gs_v, m32s, dist="NORM_B32")
-                            T.copy(bo_t[0:8], bo[r_s * hv:r_s * hv + 8])
-                            T.copy(go_t[0:8], go[r_s * hv:r_s * hv + 8])
-                        if (hv % 8) != 0:
-                            rs2 = st8 * cores + core
-                            if rs2 < rows:
-                                gb2 = rs2 * ldz + b_off + hv - 8
-                                T.copy(z[gb2:gb2 + 8], ba_t[0:8])
-                                T.copy(z[gb2 + hv:gb2 + hv + 8], ba_t[32:40])
-                                T.copy(dt[hv - 8:hv], dt_t[0:8])
-                                T.copy(pm[hv - 8:hv], pm_t[0:8])
-                                with T.SimdVF():
-                                    m32u = T.simd.pset(32, "PAT_ALL")
-                                    m16u = T.simd.pset(16, "PAT_ALL")
-                                    du_v = T.simd.vld(dt_t[0])
-                                    pu_v = T.simd.vld(pm_t[0])
-                                    bu_v = _load_bf16_f32(ba_t, 0, m16u)
-                                    au_v = _load_bf16_f32(ba_t, 32, m16u)
-                                    buf = _beta_from_bf(bu_v, m32u)
-                                    gu_v = _g_from_af(au_v, du_v, pu_v, m32u)
-                                    T.simd.vsts(bo_t[0], buf, m16u, dist="PK_B32")
-                                    T.simd.vsts(go_t[0], gu_v, m32u, dist="NORM_B32")
-                                g8_b = rs2 * hv + hv - 8
-                                T.copy(bo_t[0:8], bo[g8_b:g8_b + 8])
-                                T.copy(go_t[0:8], go[g8_b:g8_b + 8])
-            elif hv <= 1024:
-                dt_w = T.alloc_shared((1088,), "float32")
-                pm_w = T.alloc_shared((1088,), "float32")
-                ba_w = T.alloc_shared((2240,), "bfloat16")
-                bo_w = T.alloc_shared((1088,), "bfloat16")
-                go_w = T.alloc_shared((1088,), "float32")
-                dt_tw = T.alloc_shared((64,), "float32")
-                pm_tw = T.alloc_shared((64,), "float32")
-                ba_tw = T.alloc_shared((160,), "bfloat16")
-                bo_tw = T.alloc_shared((128,), "bfloat16")
-                go_tw = T.alloc_shared((128,), "float32")
-                for cw in range(32):
-                    if cw * 32 < hv:
-                        T.copy(dt[cw * 32:cw * 32 + 32], dt_w[cw * 32:cw * 32 + 32])
-                        T.copy(pm[cw * 32:cw * 32 + 32], pm_w[cw * 32:cw * 32 + 32])
-                T.annotate_buffer_versions({ba_w: stages, bo_w: stages, go_w: stages})
-                for step_w in T.Pipelined(T.ceildiv(rows, cores), num_stages=stages):
-                    row_w = step_w * cores + core
-                    if row_w < rows:
-                        gm_bw = row_w * ldz + b_off
-                        for cw2 in range(32):
-                            if cw2 * 32 < hv:
-                                T.copy(z[gm_bw + cw2 * 32:gm_bw + cw2 * 32 + 32],
-                                       ba_w[cw2 * 32:cw2 * 32 + 32])
-                        for cw3 in range(32):
-                            if cw3 * 32 < hv:
-                                T.copy(z[gm_bw + hv + cw3 * 32:gm_bw + hv + cw3 * 32 + 32],
-                                       ba_w[1024 + cw3 * 32:1024 + cw3 * 32 + 32])
-                        with T.SimdVF():
-                            m32w = T.simd.pset(32, "PAT_ALL")
-                            m16w = T.simd.pset(16, "PAT_ALL")
-                            for ui in range(16):
-                                u = ui * 64
-                                if u < hv:
-                                    dtw_v = T.simd.vld(dt_w[u])
-                                    pmw_v = T.simd.vld(pm_w[u])
-                                    bw_v = _load_bf16_f32(ba_w, u, m16w)
-                                    aw_v = _load_bf16_f32(ba_w, 1024 + u, m16w)
-                                    bwf = _beta_from_bf(bw_v, m32w)
-                                    gwf = _g_from_af(aw_v, dtw_v, pmw_v, m32w)
-                                    T.simd.vsts(bo_w[u], bwf, m16w, dist="PK_B32")
-                                    T.simd.vsts(go_w[u], gwf, m32w, dist="NORM_B32")
-                        for c16 in range(64):
-                            if c16 * 16 + 16 <= hv:
-                                T.copy(bo_w[c16 * 16:c16 * 16 + 16],
-                                       bo[row_w * hv + c16 * 16:row_w * hv + c16 * 16 + 16])
-                                T.copy(go_w[c16 * 16:c16 * 16 + 16],
-                                       go[row_w * hv + c16 * 16:row_w * hv + c16 * 16 + 16])
-                if (hv % 16) != 0:
-                    for stw in T.serial(T.ceildiv(rows, cores)):
-                        rw_t = stw * cores + core
-                        if rw_t < rows:
-                            gw_b = rw_t * ldz + b_off + hv - 16
-                            T.copy(z[gw_b:gw_b + 16], ba_tw[0:16])
-                            T.copy(z[gw_b + hv:gw_b + hv + 16], ba_tw[32:48])
-                            T.copy(dt[hv - 16:hv], dt_tw[0:16])
-                            T.copy(pm[hv - 16:hv], pm_tw[0:16])
-                            with T.SimdVF():
-                                m32wt = T.simd.pset(32, "PAT_ALL")
-                                m16wt = T.simd.pset(16, "PAT_ALL")
-                                dtwt_v = T.simd.vld(dt_tw[0])
-                                pmwt_v = T.simd.vld(pm_tw[0])
-                                bwt_v = _load_bf16_f32(ba_tw, 0, m16wt)
-                                awt_v = _load_bf16_f32(ba_tw, 32, m16wt)
-                                bwtf = _beta_from_bf(bwt_v, m32wt)
-                                gwtf = _g_from_af(awt_v, dtwt_v, pmwt_v, m32wt)
-                                T.simd.vsts(bo_tw[0], bwtf, m16wt, dist="PK_B32")
-                                T.simd.vsts(go_tw[0], gwtf, m32wt, dist="NORM_B32")
-                            gow_b = rw_t * hv + hv - 16
-                            T.copy(bo_tw[0:16], bo[gow_b:gow_b + 16])
-                            T.copy(go_tw[0:16], go[gow_b:gow_b + 16])
+                            dt_v = T.simd.vld(dt_ub[0])
+                            pm_v = T.simd.vld(pm_ub[0])
+                            for r in T.serial(cur_t):
+                                b_v = _load_bf16_f32(ba_ub, r * two_hv, m16)
+                                a_v = _load_bf16_f32(ba_ub, r * two_hv + hv, m16)
+                                beta_bf = _beta_from_bf(b_v, m32)
+                                gv = _g_from_af(a_v, dt_v, pm_v, m32)
+                                T.simd.vsts(bo_ub[r * hv], beta_bf, m16, dist="PK_B32")
+                                T.simd.vsts(go_ub[r * hv], gv, m32, dist="NORM_B32")
+                        n_out = cur_t * hv
+                        T.copy(bo_ub[0:n_out], bo[row0 * hv:row0 * hv + n_out])
+                        T.copy(go_ub[0:n_out], go[row0 * hv:row0 * hv + n_out])
             else:
-                # hv > 1024: 1024-column panels per row, dt/pm staged per panel.
-                dt_p = T.alloc_shared((1088,), "float32")
-                pm_p = T.alloc_shared((1088,), "float32")
-                ba_p = T.alloc_shared((2240,), "bfloat16")
-                bo_p = T.alloc_shared((1088,), "bfloat16")
-                go_p = T.alloc_shared((1088,), "float32")
-                dt_e = T.alloc_shared((64,), "float32")
-                pm_e = T.alloc_shared((64,), "float32")
-                ba_e = T.alloc_shared((160,), "bfloat16")
-                bo_e = T.alloc_shared((128,), "bfloat16")
-                go_e = T.alloc_shared((128,), "float32")
-                n_panels = T.ceildiv(hv, 1024)
-                for step_p in T.Pipelined(T.ceildiv(rows, cores), num_stages=2):
-                    row_p = step_p * cores + core
-                    if row_p < rows:
-                        for pn in T.serial(n_panels):
-                            j0_p = pn * 1024
-                            for cp in range(32):
-                                if j0_p + cp * 32 < hv:
-                                    T.copy(dt[j0_p + cp * 32:j0_p + cp * 32 + 32],
-                                           dt_p[cp * 32:cp * 32 + 32])
-                                    T.copy(pm[j0_p + cp * 32:j0_p + cp * 32 + 32],
-                                           pm_p[cp * 32:cp * 32 + 32])
-                            for cz in range(32):
-                                if j0_p + cz * 32 < hv:
-                                    T.copy(z[row_p * ldz + b_off + j0_p + cz * 32:
-                                             row_p * ldz + b_off + j0_p + cz * 32 + 32],
-                                           ba_p[cz * 32:cz * 32 + 32])
-                            for cz2 in range(32):
-                                if j0_p + cz2 * 32 < hv:
-                                    T.copy(z[row_p * ldz + b_off + hv + j0_p + cz2 * 32:
-                                             row_p * ldz + b_off + hv + j0_p + cz2 * 32 + 32],
-                                           ba_p[1024 + cz2 * 32:1024 + cz2 * 32 + 32])
+                dt_s = T.alloc_shared((64,), "float32")
+                pm_s = T.alloc_shared((64,), "float32")
+                ba_s = T.alloc_shared((128,), "bfloat16")
+                bo_s = T.alloc_shared((64,), "bfloat16")
+                go_s = T.alloc_shared((64,), "float32")
+                n_blks = T.ceildiv(hv, 8)
+                for step_g in T.serial(T.ceildiv(rows, cores)):
+                    row_g = step_g * cores + core
+                    if row_g < rows:
+                        gm_row = row_g * ldz + b_off
+                        for bi in T.serial(n_blks):
+                            j0 = T.min(bi * 8, hv - 8)
+                            T.copy(dt[j0:j0 + 8], dt_s[0:8])
+                            T.copy(pm[j0:j0 + 8], pm_s[0:8])
+                            T.copy(z[gm_row + j0:gm_row + j0 + 8], ba_s[0:8])
+                            T.copy(z[gm_row + hv + j0:gm_row + hv + j0 + 8], ba_s[64:72])
                             with T.SimdVF():
-                                m32p = T.simd.pset(32, "PAT_ALL")
-                                m16p = T.simd.pset(16, "PAT_ALL")
-                                for up in range(16):
-                                    uo_p = up * 64
-                                    if j0_p + uo_p < hv:
-                                        dtp_v = T.simd.vld(dt_p[uo_p])
-                                        pmp_v = T.simd.vld(pm_p[uo_p])
-                                        bp_v = _load_bf16_f32(ba_p, uo_p, m16p)
-                                        ap_v = _load_bf16_f32(ba_p, 1024 + uo_p, m16p)
-                                        bpf = _beta_from_bf(bp_v, m32p)
-                                        gp_v = _g_from_af(ap_v, dtp_v, pmp_v, m32p)
-                                        T.simd.vsts(bo_p[uo_p], bpf, m16p, dist="PK_B32")
-                                        T.simd.vsts(go_p[uo_p], gp_v, m32p, dist="NORM_B32")
-                            for cp16 in range(64):
-                                if j0_p + cp16 * 16 + 16 <= hv:
-                                    gout_p = row_p * hv + j0_p + cp16 * 16
-                                    T.copy(bo_p[cp16 * 16:cp16 * 16 + 16], bo[gout_p:gout_p + 16])
-                                    T.copy(go_p[cp16 * 16:cp16 * 16 + 16], go[gout_p:gout_p + 16])
-                if (hv % 16) != 0:
-                    for ste in T.serial(T.ceildiv(rows, cores)):
-                        re = ste * cores + core
-                        if re < rows:
-                            ge_b = re * ldz + b_off + hv - 16
-                            T.copy(z[ge_b:ge_b + 16], ba_e[0:16])
-                            T.copy(z[ge_b + hv:ge_b + hv + 16], ba_e[32:48])
-                            T.copy(dt[hv - 16:hv], dt_e[0:16])
-                            T.copy(pm[hv - 16:hv], pm_e[0:16])
-                            with T.SimdVF():
-                                m32e = T.simd.pset(32, "PAT_ALL")
-                                m16e = T.simd.pset(16, "PAT_ALL")
-                                dte_v = T.simd.vld(dt_e[0])
-                                pme_v = T.simd.vld(pm_e[0])
-                                be_v = _load_bf16_f32(ba_e, 0, m16e)
-                                ae_v = _load_bf16_f32(ba_e, 32, m16e)
-                                bef = _beta_from_bf(be_v, m32e)
-                                ge_v = _g_from_af(ae_v, dte_v, pme_v, m32e)
-                                T.simd.vsts(bo_e[0], bef, m16e, dist="PK_B32")
-                                T.simd.vsts(go_e[0], ge_v, m32e, dist="NORM_B32")
-                            goe_b = re * hv + hv - 16
-                            T.copy(bo_e[0:16], bo[goe_b:goe_b + 16])
-                            T.copy(go_e[0:16], go[goe_b:goe_b + 16])
+                                m32g = T.simd.pset(32, "PAT_ALL")
+                                m16g = T.simd.pset(16, "PAT_ALL")
+                                dtg_v = T.simd.vld(dt_s[0])
+                                pmg_v = T.simd.vld(pm_s[0])
+                                bg_v = _load_bf16_f32(ba_s, 0, m16g)
+                                ag_v = _load_bf16_f32(ba_s, 64, m16g)
+                                bgf = _beta_from_bf(bg_v, m32g)
+                                ggf = _g_from_af(ag_v, dtg_v, pmg_v, m32g)
+                                T.simd.vsts(bo_s[0], bgf, m16g, dist="PK_B32")
+                                T.simd.vsts(go_s[0], ggf, m32g, dist="NORM_B32")
+                            T.copy(bo_s[0:8], bo[row_g * hv + j0:row_g * hv + j0 + 8])
+                            T.copy(go_s[0:8], go[row_g * hv + j0:row_g * hv + j0 + 8])
     return main
 
 

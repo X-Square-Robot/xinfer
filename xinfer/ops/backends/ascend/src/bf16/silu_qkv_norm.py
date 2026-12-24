@@ -33,6 +33,7 @@ length ``rows*hk*dk`` and ``v`` of length ``rows*hv*dv``.
 import tilelang.ascend.language as T
 
 CORES = 64
+IN_CAP = 6144
 QK_CAP = 2048
 V_CAP = 2048
 
@@ -75,134 +76,120 @@ def _silu_qk_head_bf16(x0, x1, m32, m16):
             T.simd.vcvt(T.simd.vmul(sf1, rs, m32), "bfloat16", round="ROUND_R"))
 
 
-def gdn_silu_qkv_norm(rows_per_tile=1, cores=CORES, stages=3):
+def gdn_silu_qkv_norm(cores=CORES, stages=3):
     """Fused BF16 SiLU + per-head Q/K RMS scaling for independent ``hk``, ``hv``, ``dk``, ``dv``."""
 
     @T.prim_func
     def main(qh: T.handle, kh: T.handle, vh: T.handle, xh: T.handle,
-             rows: T.int64, hk: T.int64, hv: T.int64, dk: T.int64, dv: T.int64, ldx: T.int64):
+             rows: T.int64, hk_hv: T.int64, dk_dv: T.int64, ldx: T.int64):
+        hk = hk_hv & T.int64(0xFFFFFFFF)
+        hv = hk_hv >> T.int64(32)
+        dk = dk_dv & T.int64(0xFFFFFFFF)
+        dv = dk_dv >> T.int64(32)
         q = T.match_buffer(qh, (rows * hk * dk,), "bfloat16")
         k = T.match_buffer(kh, (rows * hk * dk,), "bfloat16")
         v = T.match_buffer(vh, (rows * hv * dv,), "bfloat16")
         x = T.match_buffer(xh, (rows * ldx,), "bfloat16")
 
         with T.Kernel(cores) as core:
-            q_in_ub = T.alloc_shared((QK_CAP + 128,), "bfloat16")
-            k_in_ub = T.alloc_shared((QK_CAP + 128,), "bfloat16")
-            q_out_ub = T.alloc_shared((QK_CAP + 128,), "bfloat16")
-            k_out_ub = T.alloc_shared((QK_CAP + 128,), "bfloat16")
+            x_ub = T.alloc_shared((IN_CAP,), "bfloat16")
+            q_ub = T.alloc_shared((QK_CAP + 64,), "bfloat16")
+            k_ub = T.alloc_shared((QK_CAP + 64,), "bfloat16")
+            v_ub = T.alloc_shared((V_CAP + 64,), "bfloat16")
             T.annotate_buffer_versions({
-                q_in_ub: stages, k_in_ub: stages, q_out_ub: stages, k_out_ub: stages,
+                x_ub: stages, q_ub: stages, k_ub: stages, v_ub: stages,
             })
 
-            h_per_blk = T.max(T.int64(1), T.min(hk, T.int64(QK_CAP) // dk))
-            n_blks = T.ceildiv(hk, h_per_blk)
+            qk_cols_loc = T.alloc_local((1,), "int64")
+            v_cols_loc = T.alloc_local((1,), "int64")
+            flag_loc = T.alloc_local((1,), "int32")
+            qk_cols_loc[0] = hk * dk
+            v_cols_loc[0] = hv * dv
+            qk_cols = qk_cols_loc[0]
+            v_cols = v_cols_loc[0]
+            flag_loc[0] = 0
+            if dk == 128 and qk_cols == QK_CAP and v_cols == V_CAP:
+                flag_loc[0] = 1
 
-            if dk == 128:
+            # Exact UB-tile contiguous [Q|K|V] fast path (compile-time head loop count QK_CAP // 128).
+            if flag_loc[0] == 1:
                 for step in T.Pipelined(T.ceildiv(rows, cores), num_stages=stages):
                     row = step * cores + core
                     if row < rows:
+                        xgm = row * ldx
+                        T.copy(x[xgm:xgm + IN_CAP], x_ub[0:IN_CAP])
+                        with T.SimdVF():
+                            m32 = T.simd.pset(32, "PAT_ALL")
+                            m16 = T.simd.pset(16, "PAT_ALL")
+                            for h in range(2 * (QK_CAP // 128)):
+                                off = h * 128
+                                x0 = _load_bf16_f32(x_ub, off, m16)
+                                x1 = _load_bf16_f32(x_ub, off + 64, m16)
+                                by0, by1 = _silu_qk_head_bf16(x0, x1, m32, m16)
+                                if h < (QK_CAP // 128):
+                                    T.simd.vsts(q_ub[off], by0, m16, dist="PK_B32")
+                                    T.simd.vsts(q_ub[off + 64], by1, m16, dist="PK_B32")
+                                else:
+                                    ko = (h - (QK_CAP // 128)) * 128
+                                    T.simd.vsts(k_ub[ko], by0, m16, dist="PK_B32")
+                                    T.simd.vsts(k_ub[ko + 64], by1, m16, dist="PK_B32")
+                            for vc in range(V_CAP // 64):
+                                vo = vc * 64
+                                vxv = _load_bf16_f32(x_ub, 2 * QK_CAP + vo, m16)
+                                vbv = T.simd.vcvt(_silu_f32(vxv, m32), "bfloat16", round="ROUND_R")
+                                T.simd.vsts(v_ub[vo], vbv, m16, dist="PK_B32")
+                        qk_out_gm = row * QK_CAP
+                        v_out_gm = row * V_CAP
+                        T.copy(q_ub[0:QK_CAP], q[qk_out_gm:qk_out_gm + QK_CAP])
+                        T.copy(k_ub[0:QK_CAP], k[qk_out_gm:qk_out_gm + QK_CAP])
+                        T.copy(v_ub[0:V_CAP], v[v_out_gm:v_out_gm + V_CAP])
+            else:
+                # General tiled path for arbitrary (hk, hv, dk, dv) with dk % 32 == 0 and (hv*dv) % 32 == 0.
+                h_per_blk_loc = T.alloc_local((1,), "int64")
+                n_blks_loc = T.alloc_local((1,), "int64")
+                n_vs_loc = T.alloc_local((1,), "int64")
+                h_per_blk_loc[0] = T.max(T.int64(1), T.min(hk, T.int64(QK_CAP) // dk))
+                n_blks_loc[0] = T.ceildiv(hk, h_per_blk_loc[0])
+                n_vs_loc[0] = T.ceildiv(v_cols, V_CAP)
+                h_per_blk = h_per_blk_loc[0]
+                n_blks = n_blks_loc[0]
+                n_vs = n_vs_loc[0]
+
+                for step2 in T.Pipelined(T.ceildiv(rows, cores), num_stages=stages):
+                    row2 = step2 * cores + core
+                    if row2 < rows:
                         for hb in T.serial(n_blks):
                             h0 = hb * h_per_blk
                             cur_h = T.min(h_per_blk, hk - h0)
                             cols = cur_h * dk
-                            qgm = row * ldx + h0 * dk
-                            kgm = qgm + hk * dk
-                            if cols == QK_CAP:
-                                T.copy(x[qgm:qgm + QK_CAP], q_in_ub[0:QK_CAP])
-                            else:
-                                for cq in range(QK_CAP // 32):
-                                    cq_off = cq * 32
-                                    if cq_off + 32 <= cols:
-                                        T.copy(x[qgm + cq_off:qgm + cq_off + 32],
-                                               q_in_ub[cq_off:cq_off + 32])
-                            if cols == QK_CAP:
-                                T.copy(x[kgm:kgm + QK_CAP], k_in_ub[0:QK_CAP])
-                            else:
-                                for ck in range(QK_CAP // 32):
-                                    ck_off = ck * 32
-                                    if ck_off + 32 <= cols:
-                                        T.copy(x[kgm + ck_off:kgm + ck_off + 32],
-                                               k_in_ub[ck_off:ck_off + 32])
-                            with T.SimdVF():
-                                m32 = T.simd.pset(32, "PAT_ALL")
-                                m16 = T.simd.pset(16, "PAT_ALL")
-                                for hq in T.serial(cur_h):
-                                    qoff = hq * 128
-                                    qx0 = _load_bf16_f32(q_in_ub, qoff, m16)
-                                    qx1 = _load_bf16_f32(q_in_ub, qoff + 64, m16)
-                                    qby0, qby1 = _silu_qk_head_bf16(qx0, qx1, m32, m16)
-                                    T.simd.vsts(q_out_ub[qoff], qby0, m16, dist="PK_B32")
-                                    T.simd.vsts(q_out_ub[qoff + 64], qby1, m16, dist="PK_B32")
-                                for hk_i in T.serial(cur_h):
-                                    koff = hk_i * 128
-                                    kx0 = _load_bf16_f32(k_in_ub, koff, m16)
-                                    kx1 = _load_bf16_f32(k_in_ub, koff + 64, m16)
-                                    kby0, kby1 = _silu_qk_head_bf16(kx0, kx1, m32, m16)
-                                    T.simd.vsts(k_out_ub[koff], kby0, m16, dist="PK_B32")
-                                    T.simd.vsts(k_out_ub[koff + 64], kby1, m16, dist="PK_B32")
-                            qout_gm = row * hk * dk + h0 * dk
-                            if cols == QK_CAP:
-                                T.copy(q_out_ub[0:QK_CAP], q[qout_gm:qout_gm + QK_CAP])
-                            else:
-                                for coq in range(QK_CAP // 32):
-                                    coq_off = coq * 32
-                                    if coq_off + 32 <= cols:
-                                        T.copy(q_out_ub[coq_off:coq_off + 32],
-                                               q[qout_gm + coq_off:qout_gm + coq_off + 32])
-                            if cols == QK_CAP:
-                                T.copy(k_out_ub[0:QK_CAP], k[qout_gm:qout_gm + QK_CAP])
-                            else:
-                                for cok in range(QK_CAP // 32):
-                                    cok_off = cok * 32
-                                    if cok_off + 32 <= cols:
-                                        T.copy(k_out_ub[cok_off:cok_off + 32],
-                                               k[qout_gm + cok_off:qout_gm + cok_off + 32])
-            if (dk % 32) == 0 and dk != 128:
-                for step2 in T.Pipelined(T.ceildiv(rows, cores), num_stages=stages):
-                    row2 = step2 * cores + core
-                    if row2 < rows:
-                        for hb2 in T.serial(n_blks):
-                            h02 = hb2 * h_per_blk
-                            cur_h2 = T.min(h_per_blk, hk - h02)
-                            cols2 = cur_h2 * dk
-                            qgm2 = row2 * ldx + h02 * dk
-                            kgm2 = qgm2 + hk * dk
-                            if cols2 == QK_CAP:
-                                T.copy(x[qgm2:qgm2 + QK_CAP], q_in_ub[0:QK_CAP])
-                            else:
-                                for cq2 in range(QK_CAP // 32):
-                                    cq2_off = cq2 * 32
-                                    if cq2_off + 32 <= cols2:
-                                        T.copy(x[qgm2 + cq2_off:qgm2 + cq2_off + 32],
-                                               q_in_ub[cq2_off:cq2_off + 32])
-                            if cols2 == QK_CAP:
-                                T.copy(x[kgm2:kgm2 + QK_CAP], k_in_ub[0:QK_CAP])
-                            else:
-                                for ck2 in range(QK_CAP // 32):
-                                    ck2_off = ck2 * 32
-                                    if ck2_off + 32 <= cols2:
-                                        T.copy(x[kgm2 + ck2_off:kgm2 + ck2_off + 32],
-                                               k_in_ub[ck2_off:ck2_off + 32])
+                            qgm = row2 * ldx + h0 * dk
+                            kgm = qgm + qk_cols
+                            for cq in range(QK_CAP // 32):
+                                cq_off = cq * 32
+                                if cq_off + 32 <= cols:
+                                    T.copy(x[qgm + cq_off:qgm + cq_off + 32],
+                                           x_ub[cq_off:cq_off + 32])
+                                    T.copy(x[kgm + cq_off:kgm + cq_off + 32],
+                                           x_ub[QK_CAP + cq_off:QK_CAP + cq_off + 32])
                             with T.SimdVF():
                                 m32b = T.simd.pset(32, "PAT_ALL")
                                 m16b = T.simd.pset(16, "PAT_ALL")
                                 zvb = T.simd.vdup(0.0, "float32", m32b)
                                 vci_b = T.simd.vci(0, "float32")
                                 m32_halfb = T.simd.vcmps(vci_b, 32.0, m32b, op="lt")
-                                for hq2 in T.serial(cur_h2):
+                                for hq2 in T.serial(cur_h):
                                     qhoff = hq2 * dk
                                     accq = T.simd.alloc_var("float32")
                                     accq = zvb
                                     for kcq in T.serial(dk // 64):
                                         qk0 = kcq * 64
-                                        qxv = _load_bf16_f32(q_in_ub, qhoff + qk0, m16b)
+                                        qxv = _load_bf16_f32(x_ub, qhoff + qk0, m16b)
                                         qsf = _rbf16(_silu_f32(qxv, m32b), m16b)
                                         qsq = _rbf16(T.simd.vmul(qsf, qsf, m32b), m16b)
                                         accq = T.simd.vadd(accq, qsq, m32b)
                                     if (dk % 64) != 0:
                                         qkt = (dk // 64) * 64
-                                        qxvt = _load_bf16_f32(q_in_ub, qhoff + qkt, m16b)
+                                        qxvt = _load_bf16_f32(x_ub, qhoff + qkt, m16b)
                                         qsf_t = _rbf16(_silu_f32(qxvt, m32b), m16b)
                                         qsq_t = _rbf16(T.simd.vmul(qsf_t, qsf_t, m32b), m16b)
                                         accq = T.simd.vadd(accq, T.simd.vsel(qsq_t, zvb, m32_halfb), m32b)
@@ -210,24 +197,24 @@ def gdn_silu_qkv_norm(rows_per_tile=1, cores=CORES, stages=3):
                                     qrs = _rstd_l2(qtot, m32b)
                                     for koq in T.serial(T.ceildiv(dk, 64)):
                                         qo0 = koq * 64
-                                        qxo = _load_bf16_f32(q_in_ub, qhoff + qo0, m16b)
+                                        qxo = _load_bf16_f32(x_ub, qhoff + qo0, m16b)
                                         qsfo = _rbf16(_silu_f32(qxo, m32b), m16b)
                                         qob = T.simd.vcvt(T.simd.vmul(qsfo, qrs, m32b),
                                                           "bfloat16", round="ROUND_R")
-                                        T.simd.vsts(q_out_ub[qhoff + qo0], qob, m16b, dist="PK_B32")
-                                for hk2 in T.serial(cur_h2):
+                                        T.simd.vsts(q_ub[qhoff + qo0], qob, m16b, dist="PK_B32")
+                                for hk2 in T.serial(cur_h):
                                     khoff = hk2 * dk
                                     acck = T.simd.alloc_var("float32")
                                     acck = zvb
                                     for kck in T.serial(dk // 64):
                                         kk0 = kck * 64
-                                        kxv = _load_bf16_f32(k_in_ub, khoff + kk0, m16b)
+                                        kxv = _load_bf16_f32(x_ub, QK_CAP + khoff + kk0, m16b)
                                         ksf = _rbf16(_silu_f32(kxv, m32b), m16b)
                                         ksq = _rbf16(T.simd.vmul(ksf, ksf, m32b), m16b)
                                         acck = T.simd.vadd(acck, ksq, m32b)
                                     if (dk % 64) != 0:
                                         kkt = (dk // 64) * 64
-                                        kxvt = _load_bf16_f32(k_in_ub, khoff + kkt, m16b)
+                                        kxvt = _load_bf16_f32(x_ub, QK_CAP + khoff + kkt, m16b)
                                         ksf_t = _rbf16(_silu_f32(kxvt, m32b), m16b)
                                         ksq_t = _rbf16(T.simd.vmul(ksf_t, ksf_t, m32b), m16b)
                                         acck = T.simd.vadd(acck, T.simd.vsel(ksq_t, zvb, m32_halfb), m32b)
@@ -235,66 +222,42 @@ def gdn_silu_qkv_norm(rows_per_tile=1, cores=CORES, stages=3):
                                     krs = _rstd_l2(ktot, m32b)
                                     for kok in T.serial(T.ceildiv(dk, 64)):
                                         ko0 = kok * 64
-                                        kxo = _load_bf16_f32(k_in_ub, khoff + ko0, m16b)
+                                        kxo = _load_bf16_f32(x_ub, QK_CAP + khoff + ko0, m16b)
                                         ksfo = _rbf16(_silu_f32(kxo, m32b), m16b)
                                         kob = T.simd.vcvt(T.simd.vmul(ksfo, krs, m32b),
                                                           "bfloat16", round="ROUND_R")
-                                        T.simd.vsts(k_out_ub[khoff + ko0], kob, m16b, dist="PK_B32")
-                            qout_gm2 = row2 * hk * dk + h02 * dk
-                            if cols2 == QK_CAP:
-                                T.copy(q_out_ub[0:QK_CAP], q[qout_gm2:qout_gm2 + QK_CAP])
-                            else:
-                                for coq2 in range(QK_CAP // 32):
-                                    coq2_off = coq2 * 32
-                                    if coq2_off + 32 <= cols2:
-                                        T.copy(q_out_ub[coq2_off:coq2_off + 32],
-                                               q[qout_gm2 + coq2_off:qout_gm2 + coq2_off + 32])
-                            if cols2 == QK_CAP:
-                                T.copy(k_out_ub[0:QK_CAP], k[qout_gm2:qout_gm2 + QK_CAP])
-                            else:
-                                for cok2 in range(QK_CAP // 32):
-                                    cok2_off = cok2 * 32
-                                    if cok2_off + 32 <= cols2:
-                                        T.copy(k_out_ub[cok2_off:cok2_off + 32],
-                                               k[qout_gm2 + cok2_off:qout_gm2 + cok2_off + 32])
-
-            v_n = hv * dv
-            v_in_ub = T.alloc_shared((V_CAP + 128,), "bfloat16")
-            v_out_ub = T.alloc_shared((V_CAP + 128,), "bfloat16")
-            T.annotate_buffer_versions({v_in_ub: stages, v_out_ub: stages})
-            n_vs = T.ceildiv(v_n, V_CAP)
-            for stepv in T.Pipelined(T.ceildiv(rows, cores), num_stages=stages):
-                rowv = stepv * cores + core
-                if rowv < rows:
-                    for vsv in T.serial(n_vs):
-                        v_off = vsv * V_CAP
-                        cnt_v = T.min(T.int64(V_CAP), v_n - v_off)
-                        vingm = rowv * ldx + 2 * hk * dk + v_off
-                        voutgm = rowv * v_n + v_off
-                        if cnt_v == V_CAP:
-                            T.copy(x[vingm:vingm + V_CAP], v_in_ub[0:V_CAP])
-                        else:
+                                        T.simd.vsts(k_ub[khoff + ko0], kob, m16b, dist="PK_B32")
+                            qout_gm2 = row2 * qk_cols + h0 * dk
+                            for coq2 in range(QK_CAP // 32):
+                                coq2_off = coq2 * 32
+                                if coq2_off + 32 <= cols:
+                                    T.copy(q_ub[coq2_off:coq2_off + 32],
+                                           q[qout_gm2 + coq2_off:qout_gm2 + coq2_off + 32])
+                                    T.copy(k_ub[coq2_off:coq2_off + 32],
+                                           k[qout_gm2 + coq2_off:qout_gm2 + coq2_off + 32])
+                        for vsv in T.serial(n_vs):
+                            v_off = vsv * V_CAP
+                            cnt_v = T.min(T.int64(V_CAP), v_cols - v_off)
+                            vingm = row2 * ldx + 2 * qk_cols + v_off
+                            voutgm = row2 * v_cols + v_off
                             for cv in range(V_CAP // 32):
                                 cv_off = cv * 32
                                 if cv_off + 32 <= cnt_v:
                                     T.copy(x[vingm + cv_off:vingm + cv_off + 32],
-                                           v_in_ub[cv_off:cv_off + 32])
-                        with T.SimdVF():
-                            m32v = T.simd.pset(32, "PAT_ALL")
-                            m16v = T.simd.pset(16, "PAT_ALL")
-                            for vc in T.serial(T.ceildiv(cnt_v, 64)):
-                                vo = vc * 64
-                                vxv = _load_bf16_f32(v_in_ub, vo, m16v)
-                                vbv = T.simd.vcvt(_silu_f32(vxv, m32v), "bfloat16", round="ROUND_R")
-                                T.simd.vsts(v_out_ub[vo], vbv, m16v, dist="PK_B32")
-                        if cnt_v == V_CAP:
-                            T.copy(v_out_ub[0:V_CAP], v[voutgm:voutgm + V_CAP])
-                        else:
-                            for cov in range(V_CAP // 32):
-                                cov_off = cov * 32
-                                if cov_off + 32 <= cnt_v:
-                                    T.copy(v_out_ub[cov_off:cov_off + 32],
-                                           v[voutgm + cov_off:voutgm + cov_off + 32])
+                                           x_ub[2 * QK_CAP + cv_off:2 * QK_CAP + cv_off + 32])
+                            with T.SimdVF():
+                                m32v = T.simd.pset(32, "PAT_ALL")
+                                m16v = T.simd.pset(16, "PAT_ALL")
+                                for vc2 in T.serial(T.ceildiv(cnt_v, 64)):
+                                    vo2 = vc2 * 64
+                                    vxv2 = _load_bf16_f32(x_ub, 2 * QK_CAP + vo2, m16v)
+                                    vbv2 = T.simd.vcvt(_silu_f32(vxv2, m32v), "bfloat16", round="ROUND_R")
+                                    T.simd.vsts(v_ub[vo2], vbv2, m16v, dist="PK_B32")
+                            for cov2 in range(V_CAP // 32):
+                                cov2_off = cov2 * 32
+                                if cov2_off + 32 <= cnt_v:
+                                    T.copy(v_ub[cov2_off:cov2_off + 32],
+                                           v[voutgm + cov2_off:voutgm + cov2_off + 32])
     return main
 
 

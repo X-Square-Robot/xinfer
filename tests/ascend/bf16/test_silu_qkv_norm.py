@@ -53,6 +53,7 @@ def _assert_qkv(got, x_t, tokens, hk, hv, dk, dv):
         (8, 8, 64, 64),
         (16, 16, 64, 128),
         (12, 12, 128, 64),
+        (64, 16, 32, 128),
     ],
 )
 @pytest.mark.parametrize("tokens", (1, 5, 13, 37, 96, 1024, 1500))

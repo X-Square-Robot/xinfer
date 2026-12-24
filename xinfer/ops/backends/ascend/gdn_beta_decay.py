@@ -47,12 +47,17 @@ def beta_decay(zba, A_log, dt_bias, tokens, hv, dv):
     if (z2.stride(-2) * z2.element_size()) % 32 != 0:
         z2 = z2.contiguous()
     ldz = z2.stride(-2)
-    if hv < 8:
+    if hv < 8 or hv >= (1 << 32) or b_off >= (1 << 31):
         return _beta_decay_torch(z2, A_log.reshape(hv), dt_bias.reshape(hv), tokens, hv, dv)
-    dt_f32 = _native.derived("gdn_dt_f32", dt_bias, lambda: dt_bias.float().contiguous())
+    dt_f32 = (
+        dt_bias
+        if dt_bias.dtype == torch.float32 and dt_bias.is_contiguous()
+        else _native.derived("gdn_dt_f32", dt_bias, lambda: dt_bias.float().contiguous())
+    )
     premul = _native.derived("gdn_premul_exp", A_log, lambda: (-A_log.float().exp()).contiguous())
     beta = torch.empty((tokens, hv), dtype=torch.bfloat16, device=z2.device)
     g = torch.empty((tokens, hv), dtype=torch.float32, device=z2.device)
-    if not _launch("gdn_beta_decay", (beta.view(-1), g.view(-1), z2, dt_f32, premul), (tokens, hv, b_off, ldz)):
+    hv_boff = int(hv) | (int(b_off) << 32)
+    if not _launch("gdn_beta_decay", (beta.view(-1), g.view(-1), z2, dt_f32, premul), (tokens, hv_boff, ldz)):
         return None
     return beta, g
