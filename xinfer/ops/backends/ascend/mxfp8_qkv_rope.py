@@ -142,3 +142,127 @@ def qkv_rope_split(x_pair, weight_pair, bias, cos, sin, num_heads, head_dim):
         output_dtype=torch.float32,
     )
     return _from_accumulator(y, cos, sin, num_heads, head_dim)
+
+
+def kvcache_bias_rope(
+    x_pair,
+    weight_pair,
+    bias,
+    cos,
+    sin,
+    keys,
+    values,
+    num_heads,
+    kv_heads,
+    head_dim,
+    *,
+    start: int = 0,
+    q_bnsd: bool = True,
+):
+    """Fused MXFP8 QKV projection (with bias) + FP32 RoPE + KV-cache write (prefill & action).
+
+    ``keys`` and ``values`` are contiguous ``[kv_heads, cap, head_dim]`` BF16 caches.
+    When ``q_bnsd=True``, writes Q in BNSD storage and returns zero-copy BSND views
+    ``(q_view, k_view, v_view)``; otherwise returns contiguous ``[1, rows, num_heads, head_dim]``.
+    """
+    a_q, a_scales = x_pair
+    rows, k = a_q.shape
+    num_heads, kv_heads, head_dim = int(num_heads), int(kv_heads), int(head_dim)
+    start_int = int(start)
+    q_dim, kv_dim = num_heads * head_dim, kv_heads * head_dim
+    tot_dim = q_dim + 2 * kv_dim
+    rot_half = int(cos.shape[-1])
+    if a_q.device.type == "npu":
+        y = _mxfp8._mx_matmul(
+            a_q.contiguous(),
+            _mxfp8._unpack_swizzle(a_scales, rows, k),
+            weight_pair[0],
+            weight_pair[1],
+            bias,
+            output_dtype=torch.bfloat16,
+        )
+    else:
+        yf = reference_mx.dequantize(a_q, a_scales) @ reference_mx.dequantize(*weight_pair).t()
+        if bias is not None:
+            yf = yf + bias.float()
+        y = yf.to(torch.bfloat16)
+
+    can_fuse = (
+        y.device.type == "npu"
+        and y.dtype == torch.bfloat16
+        and keys.ndim == 3
+        and values.ndim == 3
+        and keys.shape == values.shape
+        and keys.shape[0] == kv_heads
+        and keys.shape[2] == head_dim
+        and keys.dtype == torch.bfloat16
+        and values.dtype == torch.bfloat16
+        and keys.device == y.device
+        and values.device == y.device
+        and cos.device == y.device
+        and sin.device == y.device
+        and rows > 0
+        and head_dim % 64 == 0
+        and 64 <= head_dim <= 256
+        and tot_dim <= 8192
+        and rot_half % 8 == 0
+        and 0 <= rot_half <= head_dim // 2
+        and cos.numel() >= rows * rot_half
+        and sin.numel() >= rows * rot_half
+        and 0 <= start_int
+        and start_int + rows <= int(keys.shape[1])
+        and keys.is_contiguous()
+        and values.is_contiguous()
+    )
+    if can_fuse:
+        q_out = torch.empty(
+            (num_heads, rows, head_dim) if q_bnsd else (1, rows, num_heads, head_dim),
+            dtype=torch.bfloat16,
+            device=y.device,
+        )
+        c_arg = cos.reshape(-1, rot_half)[:rows].float().contiguous() if rot_half > 0 else cos.float().contiguous()
+        s_arg = sin.reshape(-1, rot_half)[:rows].float().contiguous() if rot_half > 0 else sin.float().contiguous()
+        # Bias was already fused in FP32 inside _mx_matmul; pass c_arg as unused pointer with has_bias=0.
+        if _aot.launch(
+            "mx_qkv_bias_rope_kvcache",
+            (
+                q_out.view(-1),
+                keys.view(-1),
+                values.view(-1),
+                y.contiguous().view(-1),
+                c_arg.view(-1),
+                c_arg.view(-1),
+                s_arg.view(-1),
+            ),
+            (rows, num_heads, kv_heads, head_dim, rot_half, int(keys.shape[1]), start_int, 0, int(q_bnsd)),
+        ):
+            if q_bnsd:
+                return q_out.transpose(0, 1)[None], keys.transpose(0, 1)[None], values.transpose(0, 1)[None]
+            return q_out
+
+    q_raw, k_raw, v_raw = y.split((q_dim, kv_dim, kv_dim), dim=-1)
+    q_h = q_raw.view(rows, num_heads, head_dim).float()
+    k_h = k_raw.view(rows, kv_heads, head_dim).float()
+    v_h = v_raw.view(rows, kv_heads, head_dim)
+    if rot_half > 0:
+        c = cos.reshape(-1, rot_half)[:rows].float()[:, None, :]
+        s = sin.reshape(-1, rot_half)[:rows].float()[:, None, :]
+        r = 2 * rot_half
+        q_rot = torch.cat((q_h[..., :rot_half] * c - q_h[..., rot_half:r] * s,
+                           q_h[..., rot_half:r] * c + q_h[..., :rot_half] * s), dim=-1)
+        k_rot = torch.cat((k_h[..., :rot_half] * c - k_h[..., rot_half:r] * s,
+                           k_h[..., rot_half:r] * c + k_h[..., :rot_half] * s), dim=-1)
+        if r < head_dim:
+            q_rot = torch.cat((q_rot, q_h[..., r:]), dim=-1)
+            k_rot = torch.cat((k_rot, k_h[..., r:]), dim=-1)
+        q_bf = q_rot.to(torch.bfloat16)
+        k_bf = k_rot.to(torch.bfloat16)
+    else:
+        q_bf = q_h.to(torch.bfloat16)
+        k_bf = k_h.to(torch.bfloat16)
+    keys[:, start_int : start_int + rows, :].copy_(k_bf.transpose(0, 1))
+    values[:, start_int : start_int + rows, :].copy_(v_h.transpose(0, 1))
+    if q_bnsd:
+        q_view = q_bf.transpose(0, 1).contiguous().transpose(0, 1)[None]
+        return q_view, keys.transpose(0, 1)[None], values.transpose(0, 1)[None]
+    return q_bf[None].contiguous()

@@ -2,8 +2,8 @@
 
 CANN MX matmul produces either BF16 or FP32 directly via ``output_dtype``.
 Epilogues that consume the FP32 accumulator run ``npu_quant_matmul(..., output_dtype=torch.float32)``
-and fuse 1x128 MXFP8 quantization, SwiGLU, GELU-tanh, zero-centered RMSNorm and row masking
-through the per-operator TileLang AOT kernels in ``src/mxfp8`` when available, with clean
+and fuse 1x128 MXFP8 quantization, SwiGLU, GELU-tanh, zero-centered RMSNorm, LayerNorm and row masking
+through the per-operator AscendC SIMD AOT kernels in ``src/mxfp8`` when available, with clean
 reference-exact PyTorch fallbacks otherwise.
 """
 
@@ -58,10 +58,9 @@ MXFP8 = dict(
     version=f"torch_npu {torch_npu.__version__}" if HAS_MXFP8 else None,
 )
 
-# UB budget of zc_rmsnorm_mx_quant (src/mxfp8/rms_norm_quant.py MAX_K = 8192, stages=2):
-# x/r/os bf16 (3 * 16.25 KB) + q uint8 (8.25 KB) + s (0.5 KB) = 57.5 KB per stage * 2 + 32.25 KB gamma
-# = ~147 KB < 248 KB usable UB on Ascend 950DT. Keep in sync with kernel module MAX_K.
+# UB budget of zc_rmsnorm_mx_quant and layernorm_mx_quant (MAX_K = 8192).
 _ZC_RMSNORM_MAX_K = 8192
+_LN_MAX_K = 8192
 
 
 def _scales_from_raw(s_raw: torch.Tensor, rows: int, k: int):
@@ -237,10 +236,64 @@ def _gelu_tanh_quantize(y: torch.Tensor):
     return _shared_quantize(F.gelu(y, approximate="tanh"))
 
 
-def layer_norm_quantize(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, eps: float, layernorm_fn):
+def layer_norm_quantize(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    eps: float,
+    layernorm_fn,
+    *,
+    residual: torch.Tensor | None = None,
+):
     k = x.shape[-1]
     if k % BLOCK:
         raise ValueError("layernorm: quantize needs rows of a multiple of 32 columns")
+    if residual is not None and residual.shape != x.shape:
+        raise ValueError(f"add_layernorm: residual {tuple(residual.shape)} does not match x {tuple(x.shape)}")
+    rows = x.numel() // k if k else 0
+    w_ok = weight.device == x.device and weight.numel() == k and weight.dtype in (torch.bfloat16, torch.float32)
+    b_ok = bias.device == x.device and bias.numel() == k and bias.dtype in (torch.bfloat16, torch.float32)
+    res_ok = residual is None or (residual.device == x.device and residual.dtype == torch.bfloat16)
+    if (
+        x.device.type == "npu"
+        and x.dtype == torch.bfloat16
+        and rows > 0
+        and 0 < k <= _LN_MAX_K
+        and k % SHARED_BLOCK == 0
+        and w_ok
+        and b_ok
+        and res_ok
+    ):
+        x2 = x.reshape(rows, k).contiguous()
+        res2 = x2 if residual is None else residual.reshape(rows, k).contiguous()
+        sum_out = x2 if residual is None else torch.empty_like(x2)
+        q = torch.empty((rows, k), dtype=torch.float8_e4m3fn, device=x.device)
+        n_groups = k // SHARED_BLOCK
+        s_raw = torch.empty((rows, n_groups, 4), dtype=torch.uint8, device=x.device)
+        gamma = (
+            weight.reshape(k).contiguous()
+            if weight.dtype == torch.float32 and weight.is_contiguous()
+            else _native.derived("mxfp8_ln_gamma_f32", weight, lambda: weight.float().reshape(k).contiguous())
+        )
+        beta = (
+            bias.reshape(k).contiguous()
+            if bias.dtype == torch.float32 and bias.is_contiguous()
+            else _native.derived("mxfp8_ln_beta_f32", bias, lambda: bias.float().reshape(k).contiguous())
+        )
+        eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
+        inv_k_bits = struct.unpack("<I", struct.pack("<f", 1.0 / k))[0]
+        add_res = 0 if residual is None else 1
+        if _launch(
+            "layernorm_mx_quant",
+            (sum_out, q.view(torch.uint8), s_raw.view(torch.uint32), x2, res2, gamma, beta),
+            (eps_bits, inv_k_bits, rows, k, add_res),
+        ):
+            pair = (q, _scales_from_raw(s_raw, rows, k))
+            return pair if residual is None else (sum_out.view(x.shape), pair)
+    if residual is not None:
+        summed = (x + residual).to(x.dtype)
+        normed = layernorm_fn(summed, weight, bias, float(eps))
+        return summed, _shared_quantize(normed.reshape(-1, k))
     normed = layernorm_fn(x, weight, bias, float(eps))
     return _shared_quantize(normed.reshape(-1, k))
 
@@ -281,14 +334,14 @@ def gemm_epilogue(x, weight, bias=None, *, activation=None, residual=None, row_m
     return y if residual is None else y + residual
 
 
-def gemm_glu_quantize(x, weight):
-    a_q, a_scales = x
-    gu = _mx_matmul(a_q, _unpack_swizzle(a_scales, *a_q.shape), *weight, output_dtype=torch.float32)
+def swiglu_quantize(gu: torch.Tensor, *, share_scale_128: bool = True):
+    """Fused SwiGLU + 1x128 MXFP8 quantization directly on BF16 or FP32 ``[gate | up]`` rows."""
     rows, cols = gu.shape
     half = cols // 2
     if (
-        gu.device.type == "npu"
-        and gu.dtype == torch.float32
+        share_scale_128
+        and gu.device.type == "npu"
+        and gu.dtype in (torch.float32, torch.bfloat16)
         and rows > 0
         and half > 0
         and half % BLOCK == 0
@@ -298,12 +351,20 @@ def gemm_glu_quantize(x, weight):
         q = torch.empty((rows, half), dtype=torch.float8_e4m3fn, device=gu.device)
         n_groups = (half + SHARED_BLOCK - 1) // SHARED_BLOCK
         s_raw = torch.empty((rows, n_groups, 4), dtype=torch.uint8, device=gu.device)
-        if _launch(
-            "swiglu_mx_quant", (q.view(torch.uint8), s_raw.view(torch.uint32), gu_c), (rows, half, gu_c.shape[1])
-        ):
+        kernel = "swiglu_mx_quant_bf16" if gu_c.dtype == torch.bfloat16 else "swiglu_mx_quant"
+        if _launch(kernel, (q.view(torch.uint8), s_raw.view(torch.uint32), gu_c), (rows, half, gu_c.shape[1])):
             return q, _scales_from_raw(s_raw, rows, half)
     gate, up = gu.chunk(2, dim=1)
-    return _shared_quantize(F.silu(gate) * up)
+    act = F.silu(gate.float()) * up.float()
+    if share_scale_128:
+        return _shared_quantize(act)
+    return quantize(act.to(torch.bfloat16), share_scale_128=False)
+
+
+def gemm_glu_quantize(x, weight):
+    a_q, a_scales = x
+    gu = _mx_matmul(a_q, _unpack_swizzle(a_scales, *a_q.shape), *weight, output_dtype=torch.float32)
+    return swiglu_quantize(gu, share_scale_128=True)
 
 
 def qkv_rope_epilogue(x, weight, bias, cos, sin, num_heads, head_dim):

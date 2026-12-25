@@ -74,6 +74,7 @@ set(XINFER_TILELANG_PYTHON "${Python_EXECUTABLE}" CACHE FILEPATH
 set(_TL_INCLUDE "${PROJECT_SOURCE_DIR}/third_party/tilelang/include")
 file(GLOB _TL_HEADERS CONFIGURE_DEPENDS "${_TL_INCLUDE}/tl_templates/ascend/*.h")
 file(GLOB_RECURSE _AOT_PYTHON_SOURCES CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/*.py")
+file(GLOB_RECURSE _AOT_ASC_SOURCES CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/mxfp8/*.asc" "${PROJECT_SOURCE_DIR}/mxfp8/*.h")
 set(_AOT_OBJECTS "")
 function(xinfer_aot_module group module)
   set(_kernels "${ARGN}")
@@ -87,7 +88,7 @@ function(xinfer_aot_module group module)
       "XINFER_BISHENG_HOME=${XINFER_BISHENG_HOME}"
       "XINFER_TILELANG_PYTHON=${XINFER_TILELANG_PYTHON}"
       /bin/bash ${PROJECT_SOURCE_DIR}/tools/aot-generate.sh ${CMAKE_BINARY_DIR}/aot/${group} ${module} ${_kernels}
-    DEPENDS tools/generate.py tools/abi.py tools/aot-generate.sh ${_AOT_PYTHON_SOURCES} ${_TL_HEADERS}
+    DEPENDS tools/generate.py tools/abi.py tools/aot-generate.sh ${_AOT_PYTHON_SOURCES} ${_AOT_ASC_SOURCES} ${_TL_HEADERS}
     VERBATIM)
   list(APPEND _AOT_OBJECTS ${_generated})
   set(_AOT_OBJECTS "${_AOT_OBJECTS}" PARENT_SCOPE)
@@ -123,11 +124,13 @@ xinfer_aot_module(gdn_layout gdn.gdn_layout_kernels gdrapply_bf16 gdrtailmix_bf1
 xinfer_aot_module(conv_gemm gdn.conv_gemm dconv4_c6144)
 xinfer_aot_module(square_cast elem.square_cast_kernels qksq_c6144 rawsq_r128)
 xinfer_aot_module(mx_quant mxfp8.quantize mx_quant mx_quant_fp32)
-xinfer_aot_module(swiglu_mx_quant mxfp8.swiglu_quant swiglu_mx_quant)
+xinfer_aot_module(swiglu_mx_quant mxfp8.swiglu_quant swiglu_mx_quant swiglu_mx_quant_bf16)
 xinfer_aot_module(gelu_tanh_mx_quant mxfp8.gelu_tanh_quant gelu_tanh_mx_quant)
 xinfer_aot_module(zc_rmsnorm_mx_quant mxfp8.rms_norm_quant zc_rmsnorm_mx_quant)
+xinfer_aot_module(layernorm_mx_quant mxfp8.layernorm_quant layernorm_mx_quant)
 xinfer_aot_module(mask_mx_rows mxfp8.row_mask mask_mx_rows)
 xinfer_aot_module(qkv_rope_split mxfp8.qkv_rope_split qkv_rope_split_bf16)
+xinfer_aot_module(mx_qkv_bias_rope_kvcache mxfp8.qkv_bias_rope_kvcache mx_qkv_bias_rope_kvcache)
 xinfer_aot_module(gdn_beta_decay bf16.beta_decay gdn_beta_decay)
 xinfer_aot_module(gdn_silu_qkv_norm bf16.silu_qkv_norm gdn_silu_qkv_norm)
 xinfer_aot_module(gdn_gated_rmsnorm bf16.gated_rms_norm gdn_gated_rmsnorm)

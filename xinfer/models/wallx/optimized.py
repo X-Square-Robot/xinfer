@@ -123,8 +123,34 @@ class OptimizedVision(_FormatStage):
         x = x + ops.pos_embed_interp(self.pos_embed, grids, c.spatial_merge_size)
         angles = ops.rot_pos(self.inv_freq, grids, c.spatial_merge_size)
         cos, sin = angles.cos(), angles.sin()
-        for block in self.blocks:
-            x = self._block(block, x, cos, sin, cu_seqlens)
+        add_ln_quant = (
+            getattr(ops.mxfp8_layer_norm_quantize, "add_quant", None)
+            if self.fmt == "mxfp8"
+            else None
+        )
+        if callable(add_ln_quant) and len(self.blocks) > 0:
+            n, h, heads, d = x.shape[0], c.hidden_size, c.num_heads, c.head_dim
+            normed = ops.mxfp8_layer_norm_quantize(
+                x, self.blocks[0].norm1_weight, self.blocks[0].norm1_bias, c.eps
+            )
+            last_idx = len(self.blocks) - 1
+            for idx, block in enumerate(self.blocks):
+                q, k, v = ops.mxfp8_qkv_rope_split(
+                    normed, self._weight(block, "qkv_weight"), block.qkv_bias, cos, sin, heads, d
+                )
+                o = ops.segment_attention(q, k, v, cu_seqlens, scale=d ** -0.5).reshape(n, h)
+                proj = self._gemm(o, block, "proj_weight", block.proj_bias)
+                x, normed = add_ln_quant(proj, x, block.norm2_weight, block.norm2_bias, c.eps)
+                hidden = self._gemm(normed, block, "fc1_weight", block.fc1_bias, activation="gelu_tanh", out_quant=True)
+                if idx < last_idx:
+                    fc2 = self._gemm(hidden, block, "fc2_weight", block.fc2_bias)
+                    nxt = self.blocks[idx + 1]
+                    x, normed = add_ln_quant(fc2, x, nxt.norm1_weight, nxt.norm1_bias, c.eps)
+                else:
+                    x = self._gemm(hidden, block, "fc2_weight", block.fc2_bias, residual=x)
+        else:
+            for block in self.blocks:
+                x = self._block(block, x, cos, sin, cu_seqlens)
         m = self.merger
         merged = ops.layer_norm_cast(x, m.norm_weight, m.norm_bias, c.eps).reshape(-1, self.merge_width)
         if self.fmt == "nvfp4":  # the merger's GEMMs are NVFP4 with NVFP4 blocks, else BF16

@@ -176,3 +176,25 @@ def test_gemm_glu_cpu_fake_npu_byte_exact(fake_npu, k):
     x = mx.quantize(torch.randn(8, k, generator=generator).bfloat16())
     w = mx.quantize(torch.randn(256, k, generator=generator).bfloat16())
     _assert_pair(mx.gemm_glu_quantize(x, w), reference.gemm_glu_quantize(x, w))
+
+
+@pytest.mark.parametrize("half_k", (160, 3456, 11008))
+def test_swiglu_bf16_kernel_and_wrapper_parity(npu950, monkeypatch, half_k):
+    gen = torch.Generator().manual_seed(1700 + half_k)
+    called = []
+    orig_launch = mx._launch
+
+    def spy(name, tensors, scalars):
+        called.append(name)
+        return orig_launch(name, tensors, scalars)
+
+    monkeypatch.setattr(mx, "_launch", spy)
+    for rows in (1, 17, 133):
+        gu_cpu = (torch.randn(rows, 2 * half_k, generator=gen) * 3.0).bfloat16()
+        got_q, got_s = mx.swiglu_quantize(gu_cpu.to(npu950), share_scale_128=True)
+        g_npu = gu_cpu[:, :half_k].to(npu950).float()
+        u_npu = gu_cpu[:, half_k:].to(npu950).float()
+        ref_q, ref_s = reference.quantize_values(F.silu(g_npu) * u_npu)
+        assert torch.equal(got_s.cpu(), ref_s.cpu()), f"bf16 swiglu scale mismatch half_k={half_k} rows={rows}"
+        assert torch.equal(got_q.cpu().view(torch.uint8), ref_q.cpu().view(torch.uint8))
+    assert called and all(name == "swiglu_mx_quant_bf16" for name in called)

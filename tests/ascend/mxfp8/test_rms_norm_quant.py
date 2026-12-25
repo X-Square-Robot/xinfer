@@ -363,3 +363,70 @@ def test_rmsnorm_multitile_partial_group_and_strided_ldx(npu950, add_res):
             qr_ref, _ = reference.zero_centered_rms_norm_quantize(x_full[:, :k_s], w_s, 1e-5)
             assert torch.equal(out_s.cpu(), x_full[:, :k_s])
         assert (q_d.cpu().view(rows, k_s) == qr_ref.view(torch.uint8)).float().mean().item() >= 0.999
+
+
+@pytest.mark.parametrize("k", (96, 1024, 2048))
+@pytest.mark.parametrize("add_res", (False, True))
+def test_layernorm_mx_quant_fused_and_residual(npu950, monkeypatch, k, add_res):
+    gen = torch.Generator().manual_seed(2900 + k + int(add_res))
+    called = []
+    orig_launch = mx._launch
+
+    def spy(name, tensors, scalars):
+        called.append(name)
+        return orig_launch(name, tensors, scalars)
+
+    def _ln_cast(t, w, b, e):
+        return torch.nn.functional.layer_norm(t.float(), (t.shape[-1],), w.float(), b.float(), e).to(t.dtype)
+
+    monkeypatch.setattr(mx, "_launch", spy)
+    w_cpu = (torch.randn(k, generator=gen) * 0.5 + 1.0).bfloat16()
+    b_cpu = (torch.randn(k, generator=gen) * 0.2).bfloat16()
+    eps = 1e-6
+    for rows in (1, 17, 133):
+        x_cpu = torch.randn((rows, k), generator=gen).bfloat16()
+        r_cpu = torch.randn((rows, k), generator=gen).bfloat16() if add_res else None
+        if add_res:
+            sum_got, (q_got, s_got) = mx.layer_norm_quantize(
+                x_cpu.to(npu950),
+                w_cpu.to(npu950),
+                b_cpu.to(npu950),
+                eps,
+                _ln_cast,
+                residual=r_cpu.to(npu950),
+            )
+            sum_ref = (x_cpu + r_cpu).to(torch.bfloat16)
+            assert torch.equal(sum_got.cpu(), sum_ref)
+            norm_ref = _ln_cast(sum_ref, w_cpu, b_cpu, eps)
+        else:
+            q_got, s_got = mx.layer_norm_quantize(
+                x_cpu.to(npu950),
+                w_cpu.to(npu950),
+                b_cpu.to(npu950),
+                eps,
+                _ln_cast,
+            )
+            norm_ref = _ln_cast(x_cpu, w_cpu, b_cpu, eps)
+        q_ref, s_ref = reference.quantize(norm_ref)
+        assert torch.equal(s_got.cpu(), s_ref), f"layernorm scale mismatch k={k} rows={rows} add_res={add_res}"
+        q_match = (q_got.cpu().view(torch.uint8) == q_ref.view(torch.uint8)).float().mean().item()
+        assert q_match >= 0.999
+    if k % 128 == 0:
+        assert called and all(name == "layernorm_mx_quant" for name in called)
+    else:
+        assert called and all(name == "mx_quant" for name in called)
+
+
+def test_zc_rmsnorm_vision_k1280_parity(npu950):
+    gen = torch.Generator().manual_seed(1280)
+    rows, k = 133, 1280
+    x_cpu = torch.randn((rows, k), generator=gen).bfloat16()
+    r_cpu = torch.randn((rows, k), generator=gen).bfloat16()
+    w_cpu = (torch.randn(k, generator=gen) * 0.2).bfloat16()
+    s_got, (q_got, sc_got) = mx.rmsnorm_quantize(
+        x_cpu.to(npu950), w_cpu.to(npu950), 1e-6, residual=r_cpu.to(npu950)
+    )
+    s_ref, (q_ref, sc_ref) = reference.add_zero_centered_rms_norm_quantize(x_cpu, r_cpu, w_cpu, 1e-6)
+    assert torch.equal(s_got.cpu(), s_ref)
+    assert torch.equal(sc_got.cpu(), sc_ref)
+    assert (q_got.cpu().view(torch.uint8) == q_ref.view(torch.uint8)).float().mean().item() >= 0.999

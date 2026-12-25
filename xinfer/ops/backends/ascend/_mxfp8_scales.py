@@ -17,6 +17,13 @@ import torch.nn.functional as F
 from xinfer.ops.backends.ascend import _native
 from xinfer.ops.layout.mxfp8 import BLOCK, scale_elements
 
+try:
+    import torch_npu as _torch_npu
+except ImportError:
+    _torch_npu = None
+
+_ACL_FORMAT_FRACTAL_NZ = 29
+
 
 def _pack_swizzle(mx_scale: torch.Tensor, rows: int, k: int) -> torch.Tensor:
     """Pack CANN ``[M, ceil(K / 64), 2]`` uint8 E8M0 scales into ``SWIZZLE_32_4_4``."""
@@ -125,10 +132,17 @@ def _unpack_swizzle(scales: torch.Tensor, rows: int, k: int) -> torch.Tensor:
 
 
 def _prepare_weight(w_q: torch.Tensor, w_scales: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Cache the transposed values and their private CANN scales under their respective owners."""
-    x2 = w_q.t()
-    if not x2.is_contiguous():
-        x2 = _native.derived("mxfp8_kn_weight", w_q, x2.contiguous)
+    """Cache the transposed FRACTAL_NZ values (ND on CPU) and private CANN scales under their owners."""
+    if w_q.device.type == "npu" and _torch_npu is not None and callable(getattr(_torch_npu, "npu_format_cast", None)):
+        x2 = _native.derived(
+            "mxfp8_kn_weight_nz",
+            w_q,
+            lambda: _torch_npu.npu_format_cast(w_q.t().contiguous(), _ACL_FORMAT_FRACTAL_NZ),
+        )
+    else:
+        x2 = w_q.t()
+        if not x2.is_contiguous():
+            x2 = _native.derived("mxfp8_kn_weight", w_q, x2.contiguous)
     raw = _unpack_swizzle(w_scales, *w_q.shape)
     scale = raw.transpose(0, 1)
     if isinstance(w_scales, _AscendMxScale) and raw is w_scales._raw and not scale.is_contiguous():

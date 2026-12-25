@@ -25,6 +25,17 @@ void gelu_tanh_mx_quant(TensorView q, TensorView s, TensorView x, int64_t rows, 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(gelu_tanh_mx_quant, xinfer::aot::mxfp8_glue::gelu_tanh_mx_quant);
 
 extern "C" {
+int32_t xinfer_aot_layernorm_mx_quant_call(void*, void*, void*, void*, void*, void*, void*, int64_t, int64_t, int64_t, int64_t, int64_t, void* stream);
+const char* xinfer_aot_layernorm_mx_quant_get_last_error();
+}
+
+void layernorm_mx_quant(TensorView sum_out, TensorView q, TensorView s, TensorView x, TensorView res, TensorView gamma, TensorView beta, int64_t eps_bits, int64_t inv_k_bits, int64_t rows, int64_t k, int64_t add_residual) {
+  xinfer::aot::glue::Launch("layernorm_mx_quant", xinfer_aot_layernorm_mx_quant_call,
+                            xinfer_aot_layernorm_mx_quant_get_last_error, sum_out, q, s, x, res, gamma, beta, eps_bits, inv_k_bits, rows, k, add_residual);
+}
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(layernorm_mx_quant, xinfer::aot::mxfp8_glue::layernorm_mx_quant);
+
+extern "C" {
 int32_t xinfer_aot_mask_mx_rows_call(void*, void*, void*, int64_t, int64_t, void* stream);
 const char* xinfer_aot_mask_mx_rows_get_last_error();
 }
@@ -34,6 +45,17 @@ void mask_mx_rows(TensorView out, TensorView x, TensorView m, int64_t rows, int6
                             xinfer_aot_mask_mx_rows_get_last_error, out, x, m, rows, k);
 }
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(mask_mx_rows, xinfer::aot::mxfp8_glue::mask_mx_rows);
+
+extern "C" {
+int32_t xinfer_aot_mx_qkv_bias_rope_kvcache_call(void*, void*, void*, void*, void*, void*, void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, void* stream);
+const char* xinfer_aot_mx_qkv_bias_rope_kvcache_get_last_error();
+}
+
+void mx_qkv_bias_rope_kvcache(TensorView q_out, TensorView k_cache, TensorView v_cache, TensorView qkv_in, TensorView bias_in, TensorView cos_in, TensorView sin_in, int64_t rows, int64_t num_heads, int64_t kv_heads, int64_t head_dim, int64_t rot_half, int64_t cap, int64_t start, int64_t has_bias, int64_t q_bnsd) {
+  xinfer::aot::glue::Launch("mx_qkv_bias_rope_kvcache", xinfer_aot_mx_qkv_bias_rope_kvcache_call,
+                            xinfer_aot_mx_qkv_bias_rope_kvcache_get_last_error, q_out, k_cache, v_cache, qkv_in, bias_in, cos_in, sin_in, rows, num_heads, kv_heads, head_dim, rot_half, cap, start, has_bias, q_bnsd);
+}
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(mx_qkv_bias_rope_kvcache, xinfer::aot::mxfp8_glue::mx_qkv_bias_rope_kvcache);
 
 extern "C" {
 int32_t xinfer_aot_mx_quant_call(void*, void*, void*, int64_t, int64_t, int64_t, void* stream);
@@ -78,6 +100,17 @@ void swiglu_mx_quant(TensorView q, TensorView s, TensorView gu, int64_t rows, in
                             xinfer_aot_swiglu_mx_quant_get_last_error, q, s, gu, rows, half_k, ldg);
 }
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(swiglu_mx_quant, xinfer::aot::mxfp8_glue::swiglu_mx_quant);
+
+extern "C" {
+int32_t xinfer_aot_swiglu_mx_quant_bf16_call(void*, void*, void*, int64_t, int64_t, int64_t, void* stream);
+const char* xinfer_aot_swiglu_mx_quant_bf16_get_last_error();
+}
+
+void swiglu_mx_quant_bf16(TensorView q, TensorView s, TensorView gu, int64_t rows, int64_t half_k, int64_t ldg) {
+  xinfer::aot::glue::Launch("swiglu_mx_quant_bf16", xinfer_aot_swiglu_mx_quant_bf16_call,
+                            xinfer_aot_swiglu_mx_quant_bf16_get_last_error, q, s, gu, rows, half_k, ldg);
+}
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(swiglu_mx_quant_bf16, xinfer::aot::mxfp8_glue::swiglu_mx_quant_bf16);
 
 extern "C" {
 int32_t xinfer_aot_zc_rmsnorm_mx_quant_call(void*, void*, void*, void*, void*, void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, void* stream);

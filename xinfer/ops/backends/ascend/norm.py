@@ -295,6 +295,11 @@ def mxfp8_layer_norm_quantize(x, weight, bias, eps):
     return _mxfp8.layer_norm_quantize(x, weight, bias, eps, layer_norm_cast)
 
 
+mxfp8_layer_norm_quantize.add_quant = lambda x, residual, weight, bias, eps: _mxfp8.layer_norm_quantize(
+    x, weight, bias, eps, layer_norm_cast, residual=residual
+)
+
+
 @register("mxfp8_zero_centered_rms_norm_quantize", backend="ascend", **_mxfp8.MXFP8)
 def mxfp8_zero_centered_rms_norm_quantize(x, weight, eps):
     return _mxfp8.rmsnorm_quantize(x, weight, eps)

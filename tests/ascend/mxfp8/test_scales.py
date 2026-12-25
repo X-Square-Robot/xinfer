@@ -119,3 +119,17 @@ def test_mxfp8_raw_scale_inplace_update_reaches_gemm(npu950):
     weight_raw[1]._raw.copy_(weight_raw[1]._raw + 1)
     raw_after = mx.gemm_epilogue((q, scales), weight_raw).cpu()
     assert torch.equal(raw_after, 2 * raw_before)
+
+
+def test_prepare_weight_fractal_nz_cache_and_matmul_parity(npu950):
+    gen = torch.Generator().manual_seed(2929)
+    x = torch.randn(32, 256, generator=gen).bfloat16().to(npu950)
+    w = torch.randn(128, 256, generator=gen).bfloat16().to(npu950)
+    xq = mx.quantize(x)
+    wq = mx.quantize(w)
+    x2_first, s_first = _mxfp8._prepare_weight(*wq)
+    x2_second, s_second = _mxfp8._prepare_weight(*wq)
+    assert x2_first is x2_second and s_first is s_second
+    y_got = mx.gemm_epilogue(xq, wq).cpu()
+    y_ref = reference.gemm_epilogue(reference.quantize(x.cpu()), reference.quantize(w.cpu()))
+    torch.testing.assert_close(y_got, y_ref, atol=0.25, rtol=0.15)
