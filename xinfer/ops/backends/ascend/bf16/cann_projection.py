@@ -8,19 +8,19 @@ from threading import Lock
 import torch
 import torch.nn.functional as F
 from xinfer.ops.backends.ascend import _native
-from xinfer.ops.backends.ascend.core import CORE, _has_glu_finish
-from xinfer.ops.backends.ascend.rmsnorm import add_rmsnorm as _add_rmsnorm
+from xinfer.ops.backends.ascend.core import CORE, _has_glu_finish, explicit_export
+from xinfer.ops.backends.ascend.bf16.rmsnorm import add_rmsnorm as _add_rmsnorm
 
 try:
-    from xinfer.ops.backends.ascend import action_gemm_m16
+    from xinfer.ops.backends.ascend.bf16 import action_gemm_m16
 except Exception:  # pragma: no cover - optional mount
     action_gemm_m16 = None
 try:
-    from xinfer.ops.backends.ascend import glu_epi
+    from xinfer.ops.backends.ascend.bf16 import glu_epi
 except Exception:  # pragma: no cover - optional mount
     glu_epi = None
 try:
-    from xinfer.ops.backends.ascend import finishbf16
+    from xinfer.ops.backends.ascend.bf16 import finishbf16
 except Exception:  # pragma: no cover - optional mount
     finishbf16 = None
 try:
@@ -55,11 +55,14 @@ def _tiled_bias_routes(m, n):
     global _TILED_BIAS_ROUTES
     if _TILED_BIAS_ROUTES is None:
         try:
-            from xinfer.ops.backends.ascend import tiled_bias_epilogue
+            from xinfer.ops.backends.ascend.bf16 import tiled_bias_epilogue
 
             _TILED_BIAS_ROUTES = tiled_bias_epilogue.routes
         except Exception:  # noqa: BLE001 - fall back to Torch chain when absent
-            _TILED_BIAS_ROUTES = lambda rows, cols: False
+            def _no_tiled_bias(rows, cols):
+                return False
+
+            _TILED_BIAS_ROUTES = _no_tiled_bias
     return _TILED_BIAS_ROUTES(m, n)
 
 
@@ -99,7 +102,7 @@ def _finish(y, bias, activation, residual, residual_gate, row_class, row_scale):
         and y.dim() == 2
         and y.shape[1] == 1024
     ):
-        from xinfer.ops.backends.ascend import fp32_accumulator_epilogue
+        from xinfer.ops.backends.ascend.bf16 import fp32_accumulator_epilogue
 
         fused = fp32_accumulator_epilogue.finish_bias_res(
             y, bias, residual, y.new_empty(tuple(y.shape), dtype=torch.bfloat16)
@@ -139,8 +142,8 @@ class CannProjection:
     """
 
     def __init__(self):
-        self._query = getattr(CORE, "cann_mm_fp32_workspace_size", None)
-        self._launch = getattr(CORE, "cann_mm_fp32", None)
+        self._query = explicit_export("cann_mm_fp32_workspace_size")
+        self._launch = explicit_export("cann_mm_fp32")
         if not (callable(self._query) and callable(self._launch)):
             from xinfer.ops.backends.ascend import _cann_primitives
 
@@ -151,9 +154,9 @@ class CannProjection:
                     "nor the in-library ACLNN Mm core"
                 )
             self._query, self._launch = pair
-        self._glu_split_fp32_finish = getattr(CORE, "gemm_epilogue_glu", None)
-        self._glu_fp32_deferred = getattr(CORE, "gemm_glu_fp32_npu", None)
-        self._vision_rope_finish = getattr(CORE, "gemm_qkv_vision_rope_finish", None)
+        self._glu_split_fp32_finish = explicit_export("gemm_epilogue_glu")
+        self._glu_fp32_deferred = explicit_export("gemm_glu_fp32_npu")
+        self._vision_rope_finish = explicit_export("gemm_qkv_vision_rope_finish")
         self._buffers = {}
         self._lock = Lock()
 
@@ -291,7 +294,7 @@ class CannProjection:
             and bias.is_contiguous()
             and _tiled_bias_routes(m, n)
         ):
-            from xinfer.ops.backends.ascend import tiled_bias_epilogue as _ub5
+            from xinfer.ops.backends.ascend.bf16 import tiled_bias_epilogue as _ub5
 
             with self._project(x, weight, shape) as output:
                 out = torch.empty((m, n), dtype=torch.bfloat16, device=device)

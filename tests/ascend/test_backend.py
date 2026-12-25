@@ -21,10 +21,11 @@ def _platform(kind="ascend", arch="future-chip"):
 def isolated_backend(monkeypatch):
     """Reload Ascend modules into an isolated registry and restore production bindings afterwards."""
     registry_module = importlib.import_module("xinfer.ops.registry")
-    module_names = ("xinfer.ops.backends.ascend._torch_attn", "xinfer.ops.backends.ascend.norm",
-                    "xinfer.ops.backends.ascend.gemm", "xinfer.ops.backends.ascend.attn",
-                    "xinfer.ops.backends.ascend.rope", "xinfer.ops.backends.ascend.flow",
-                    "xinfer.ops.backends.ascend.official")
+    module_names = ("xinfer.ops.backends.ascend.bf16._torch_attn", "xinfer.ops.backends.ascend.bf16.norm",
+                    "xinfer.ops.backends.ascend.bf16.gemm", "xinfer.ops.backends.ascend.bf16.attn",
+                    "xinfer.ops.backends.ascend.bf16.rope", "xinfer.ops.backends.ascend.bf16.flow",
+                    "xinfer.ops.backends.ascend.mxfp8", "xinfer.ops.backends.ascend.hifp8.ops",
+                    "xinfer.ops.backends.ascend.hifp8.attn", "xinfer.ops.backends.ascend.official")
     registry = OpRegistry()
     for name in ops.registry.names():
         registry.define(ops.registry.spec(name))
@@ -219,7 +220,7 @@ def test_legacy_eager_only_entries_do_not_replace_graph_safe_implementations(iso
                                       "masked_joint_attention", "prefix_attention", "kvcache_attention",
                                       "prefix_kvcache_attention"])
 def test_graph_attention_preserves_masks_and_cache_updates(operator):
-    from xinfer.ops.backends.ascend import _torch_attn
+    from xinfer.ops.backends.ascend.bf16 import _torch_attn
 
     rng = torch.Generator().manual_seed(37)
     q = torch.randn(2, 3, 4, 8, generator=rng)
@@ -257,7 +258,7 @@ def test_graph_attention_preserves_masks_and_cache_updates(operator):
 
 
 def test_segment_values_are_part_of_the_partial_support_key():
-    from xinfer.ops.backends.ascend.attn import _varlen_key
+    from xinfer.ops.backends.ascend.bf16.attn import _varlen_key
 
     q = torch.zeros(4, 2, 8)
     segments = torch.tensor([0, 2, 4])
@@ -395,7 +396,7 @@ def test_action_norms_fall_back_before_launch_for_other_geometries(isolated_back
     package.Adarmsnorm = lambda: unexpected
     package.double_adarmsnorm_gated_residual_inplace = unexpected
     load()
-    from xinfer.ops.backends.ascend import norm
+    from xinfer.ops.backends.ascend.bf16 import norm
 
     monkeypatch.setattr(norm, "_npu_same_device", lambda *args: True)
     names = ("modulated_rms_norm", "gated_residual_modulated_rms_norm", "identity_layer_norms_")
@@ -621,7 +622,8 @@ def test_dynamic_ffi_names_are_not_operator_exports_and_wrong_signatures_fail(is
 def test_ascend_mxfp8_qkv_rope_split_respects_reference_only_and_epilogue_pins(isolated_backend, monkeypatch):
     import sys
 
-    from xinfer.ops.backends.ascend import _mxfp8, gemm as ascend_gemm
+    from xinfer.ops.backends.ascend import mxfp8 as ascend_mxfp8
+    from xinfer.ops.backends.ascend.mxfp8 import ops as _mxfp8
     from xinfer.ops.layout import mxfp8 as mxfp8_layout
 
     registry, _, _ = isolated_backend
@@ -632,25 +634,28 @@ def test_ascend_mxfp8_qkv_rope_split_respects_reference_only_and_epilogue_pins(i
     fake_npu.npu_dynamic_mx_quant = lambda *a, **k: pytest.fail("npu_dynamic_mx_quant called under reference")
     fake_npu.npu_quant_matmul = lambda *a, **k: pytest.fail("npu_quant_matmul called under reference")
 
-    with monkeypatch.context() as mp:
-        mp.setattr(_support, "PLATFORMS", ("ascend950dt9582",))
-        mp.setitem(sys.modules, "torch_npu", fake_npu)
-        importlib.reload(_mxfp8)
-        importlib.reload(ascend_gemm)
-        plat = _platform("ascend", "ascend950dt9582")
-        assert registry.build_table(plat).selection("mxfp8_qkv_rope_split").backend == "ascend"
-        ref_table = registry.build_table(plat, reference_only=True)
-        pin_table = registry.build_table(plat, backends={"mxfp8_qkv_rope_epilogue": "reference"})
-        assert ref_table.selection("mxfp8_qkv_rope_split").backend == "reference"
-        assert pin_table.selection("mxfp8_qkv_rope_split").backend == "reference"
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(_support, "PLATFORMS", ("ascend950dt9582",))
+            mp.setitem(sys.modules, "torch_npu", fake_npu)
+            importlib.reload(_mxfp8)
+            importlib.reload(ascend_mxfp8)
+            plat = _platform("ascend", "ascend950dt9582")
+            assert registry.build_table(plat).selection("mxfp8_qkv_rope_split").backend == "ascend"
+            ref_table = registry.build_table(plat, reference_only=True)
+            pin_table = registry.build_table(plat, backends={"mxfp8_qkv_rope_epilogue": "reference"})
+            assert ref_table.selection("mxfp8_qkv_rope_split").backend == "reference"
+            assert pin_table.selection("mxfp8_qkv_rope_split").backend == "reference"
 
-        x_pair = ops.reference.mxfp8.quantize(torch.randn(2, 32, dtype=torch.bfloat16))
-        w_pair = ops.reference.mxfp8.quantize(torch.randn(24, 32, dtype=torch.bfloat16))
-        bias = torch.randn(24, dtype=torch.bfloat16)
-        cos, sin = torch.ones(2, 2), torch.zeros(2, 2)
-        expected = ops.reference.mxfp8.qkv_rope_split(x_pair, w_pair, bias, cos, sin, 2, 4)
-        for tbl in (ref_table, pin_table):
-            got = tbl.mxfp8_qkv_rope_split(x_pair, w_pair, bias, cos, sin, 2, 4)
-            assert all(torch.equal(a, b) for a, b in zip(got, expected))
-        assert mxfp8_layout.BLOCK == 32
-    importlib.reload(_mxfp8)
+            x_pair = ops.reference.mxfp8.quantize(torch.randn(2, 32, dtype=torch.bfloat16))
+            w_pair = ops.reference.mxfp8.quantize(torch.randn(24, 32, dtype=torch.bfloat16))
+            bias = torch.randn(24, dtype=torch.bfloat16)
+            cos, sin = torch.ones(2, 2), torch.zeros(2, 2)
+            expected = ops.reference.mxfp8.qkv_rope_split(x_pair, w_pair, bias, cos, sin, 2, 4)
+            for tbl in (ref_table, pin_table):
+                got = tbl.mxfp8_qkv_rope_split(x_pair, w_pair, bias, cos, sin, 2, 4)
+                assert all(torch.equal(a, b) for a, b in zip(got, expected))
+            assert mxfp8_layout.BLOCK == 32
+    finally:
+        importlib.reload(_mxfp8)
+        importlib.reload(ascend_mxfp8)

@@ -149,7 +149,7 @@ def test_mxfp8_vision_dispatches_qkv_rope_split_via_op_table_and_fallback(tiny, 
     from functools import wraps
 
     from xinfer.models.wall_oss_1_0_nano.model import WallOSS10Nano
-    from xinfer.ops.backends.ascend import mxfp8_qkv_rope
+    from xinfer.ops.backends.ascend.mxfp8 import qkv_rope as mxfp8_qkv_rope
 
     monkeypatch.setattr(
         mxfp8_qkv_rope,
