@@ -99,7 +99,14 @@ class WallOSS10Nano(WallXQwen35):
             from xinfer.models.wall_oss_1_0_nano.rpu.model import WallOSS10NanoRPU
 
             return WallOSS10NanoRPU.from_checkpoint(path, device=device, ops=ops, **options)
-        return super().from_checkpoint(path, device=device, ops=ops, **options)
+        model = super().from_checkpoint(path, device=device, ops=ops, **options)
+        load_report = getattr(model, "load_report", None)
+        if load_report is not None and load_report.unused_keys:
+            norm_prefix = "model.action_processor.normalizer_"
+            kept = tuple(k for k in load_report.unused_keys if not k.startswith(norm_prefix))
+            if len(kept) != len(load_report.unused_keys):
+                load_report.unused_keys = kept
+        return model
 
     @property
     def geometry(self) -> ModelGeometry:
