@@ -310,3 +310,7 @@ def qkv_norm_rope_kvcache(x, weight, q_weight, k_weight, cos, sin, k_cache, v_ca
         extra_cols=weight.shape[0] - (num_heads + 2 * num_kv_heads) * head_dim,
         qk_norm=_qk_norm(q_weight, k_weight, float(eps), zero_centered=True),
         kv_cache=(k_cache, v_cache, int(start)), backend="auto")
+
+
+if callable(getattr(cann_action, "qkv_norm_rope_kvcache_batch", None)):
+    qkv_norm_rope_kvcache.batch = cann_action.qkv_norm_rope_kvcache_batch

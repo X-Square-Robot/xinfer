@@ -256,11 +256,11 @@ def test_injected_noise_is_deterministic(composition):
     assert torch.equal(a, b)
 
 
-def test_the_optimized_composition_is_the_default_and_takes_one_request_per_action_batch(tiny_optimized):
+def test_the_optimized_composition_is_the_default_and_supports_batched_actions(tiny_optimized):
     from xinfer.models.wall_oss_0_5.optimized import OPTIMIZED_STAGE_OPS
 
     assert tiny_optimized.numerics == "optimized"
-    assert tiny_optimized.capabilities().batch_sizes["action"] == (1,)
+    assert tiny_optimized.capabilities().batch_sizes["action"] == (1, 2, 3, 4)
     assert tiny_optimized.capabilities().stage_ops == OPTIMIZED_STAGE_OPS
 
 

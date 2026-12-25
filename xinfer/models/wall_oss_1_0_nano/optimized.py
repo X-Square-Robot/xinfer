@@ -147,8 +147,8 @@ class OptimizedAction(nn.Module):
         times = self.times(w1_dev)
         conditions = head.condition(torch.cat((times[:-1], times.new_ones(1))))  # [steps + 1, cond] FP32
         mods = torch.stack([F.linear(conditions, p.weight, p.bias) for p in self.projections], dim=1)
-        mods = mods.unsqueeze(2).contiguous()
-        self.modulations = tuple(step.unbind(0) for step in mods.unbind(0))
+        self.modulations_tensor = mods[:, :, None].contiguous()
+        self.modulations = tuple(step.unbind(0) for step in self.modulations_tensor.unbind(0))
         self.host_steps = (times[1:] - times[:-1]).tolist()
         self.embed_weight = _linear_fp32_weight(head.w1)[None].contiguous()
         if not hasattr(head.action_proj_back, "weight") and hasattr(head.action_proj_back, "weight_q"):
@@ -339,6 +339,230 @@ class OptimizedAction(nn.Module):
             normed, _, h = gated_residual_modulated_rms_norm(h, branch, gate, eps=eps, **mod(mods, -1))
             z = ops.flow_velocity_euler(z, normed, self.flow_head.action_proj_back.weight, self.host_steps[step],
                                         dof_mask, padding, pinned, prefix)
+        out.copy_(z)
+
+    def forward_batch(self, x, prompt_kv, cos, sin, out):
+        """Batched Euler flow (B >= 2) across BF16/MXFP8/NVFP4 and static HiFP8 action experts."""
+        c, ops, m = self.config, self.ops, self.config.model
+        heads, kv_heads, d, eps = m.num_attention_heads, m.num_key_value_heads, m.head_dim, m.rms_norm_eps
+        noise, dof = x["noise"].to(torch.float32), x["dof_mask"].to(torch.float32)
+        rows, p = noise.shape[1], prompt_kv.shape[-2]
+        batch_size = int(prompt_kv.shape[2])
+        dof_mask = padding = None
+        if not x["dof_mask_all"]:
+            dof_mask, padding = dof, x["padding_action"].to(torch.float32) - noise
+        z = noise
+        pinned = prefix = None
+        if "rtc_actions" in x:
+            pinned = x["inference_delay"].reshape(-1).to(torch.int32)
+            prefix = x["rtc_actions"].to(torch.float32)
+            rr = torch.arange(rows, device=noise.device)
+            z = torch.where((rr[None, :] < pinned[:, None])[..., None], prefix, noise)
+        full = m.full_attention_layers
+        flash_mask = torch.cat([column_ranges(x["action_mask"][b : b + 1]) for b in range(batch_size)], dim=0)
+        prefix_len = torch.full((batch_size,), p, dtype=torch.int32, device=noise.device)
+        mods_x = self.modulations_tensor.expand(-1, -1, batch_size, -1).contiguous()
+        pmods_x = self.modulations_tensor[c.num_steps].expand(-1, batch_size, -1).contiguous()
+
+        def mod(step, j, name="modulation"):
+            if pinned is None:
+                return {name: mods_x[step, j]}
+            return {name: mods_x[step, j], f"pinned_{name}": pmods_x[j], "pinned_rows": pinned}
+
+        if self.quant == "hifp8":
+            ep = ops.hifloat8_qkv_rope_epilogue
+            use_hf8_kvcache = (
+                self.quantize_attention
+                and hasattr(ep, "can_run_action_cube")
+                and hasattr(ep, "kvcache_norm_rope_hf8_from_packed")
+                and ep.can_run_action_cube(prompt_kv[:, :, 0:1].contiguous(), rows, heads, kv_heads, d, m.rotary_dim)
+            )
+            per_req_hf8 = None
+            cache = None
+            if use_hf8_kvcache:
+                per_req_hf8 = []
+                for bi in range(batch_size):
+                    qkv_res = ep.quant_prompt_kv(prompt_kv[:, :, bi : bi + 1].contiguous(), rows)
+                    if qkv_res is None:
+                        use_hf8_kvcache = False
+                        per_req_hf8 = None
+                        break
+                    c_hf8, kv_s, s5_all = qkv_res
+                    scales_list = [
+                        (kv_s[slot, 0:1], kv_s[slot, 1:2], kv_s[slot], s5_all[slot])
+                        for slot in range(len(full))
+                    ]
+                    per_req_hf8.append((c_hf8, scales_list))
+            if not use_hf8_kvcache:
+                cache = torch.empty(
+                    (*prompt_kv.shape[:-2], p + rows, prompt_kv.shape[-1]),
+                    dtype=prompt_kv.dtype, device=prompt_kv.device,
+                )
+                cache[..., :p, :].copy_(prompt_kv)
+
+            attn_op = ops.hifloat8_gated_kvcache_attention if self.quantize_attention else ops.gated_kvcache_attention
+            qd, kvd = heads * d, kv_heads * d
+            for step in range(c.num_steps):
+                h = ops.flow_input_embed(z, self.embed_weight, extra=dof)
+                branch = gate = None
+                for i, layer in enumerate(self.layers):
+                    if i in full:
+                        slot = full.index(i)
+                        qkv_w = layer.quantized("qkv")
+                        qkv_kw = self._scale_kw(layer, "qkv")
+                        if branch is None:
+                            nq, gate_in = ops.hifloat8_modulated_rms_norm_quantize(
+                                h, eps=eps, **mod(step, 2 * i), **qkv_kw
+                            )
+                        else:
+                            nq, gate_in, h = ops.hifloat8_gated_residual_modulated_rms_norm_quantize(
+                                h, branch, gate, eps=eps, **mod(step, 2 * i), **qkv_kw
+                            )
+                        o_w = layer.quantized("o_t")
+                        o_kw = self._scale_kw(layer, "o_t")
+                        packed = ops.hifloat8_gemm_epilogue(nq, qkv_w)
+                        if use_hf8_kvcache:
+                            oq_parts = []
+                            o_scale_out = o_kw["scale"]
+                            for bi in range(batch_size):
+                                c_hf8, scales_list = per_req_hf8[bi]
+                                k_s, v_s, kv_s_vec, s5 = scales_list[slot]
+                                keys_hf8, vals_hf8 = c_hf8[slot, 0], c_hf8[slot, 1]
+                                q_bnsd_hf8, q_row_scales, gate_out = ep.kvcache_norm_rope_hf8_from_packed(
+                                    packed[bi * rows : (bi + 1) * rows],
+                                    layer.q_norm, layer.k_norm, cos[bi], sin[bi],
+                                    keys_hf8[0], vals_hf8[0], kv_s_vec, p, heads, kv_heads, d, m.rotary_dim, eps,
+                                )
+                                oq_b, o_scale_out = ep.cube_action_splitkv(
+                                    q_bnsd_hf8, q_row_scales, keys_hf8, vals_hf8, k_s, v_s, gate_out,
+                                    seq_len=p + rows, flash_mask=flash_mask[bi : bi + 1], scale=d ** -0.5,
+                                    scales_5=s5, emit_hf8=True, out_scale=o_kw["scale"],
+                                )
+                                oq_parts.append(oq_b)
+                            oq = (torch.cat(oq_parts, dim=0), o_scale_out)
+                        else:
+                            keys, vals = cache[slot, 0], cache[slot, 1]
+                            q_raw, k_raw, v_raw, gate_rows = packed.split((qd, kvd, kvd, qd), dim=-1)
+                            q_normed = ops.zero_centered_rms_norm(q_raw.reshape(-1, d).contiguous(), layer.q_norm, eps)
+                            k_normed = ops.zero_centered_rms_norm(k_raw.reshape(-1, d).contiguous(), layer.k_norm, eps)
+                            q_attn, k_attn = ops.rope_full(
+                                q_normed.view(batch_size, rows, heads, d),
+                                k_normed.view(batch_size, rows, kv_heads, d),
+                                cos, sin, m.rotary_dim,
+                            )
+                            keys[:, :, p : p + rows, :].copy_(k_attn.transpose(1, 2))
+                            vals[:, :, p : p + rows, :].copy_(
+                                v_raw.view(batch_size, rows, kv_heads, d).transpose(1, 2)
+                            )
+                            o = attn_op(
+                                q_attn, keys.transpose(1, 2), vals.transpose(1, 2), prefix_len, p,
+                                gate_rows.view(batch_size, rows, qd), flash_mask=flash_mask, scale=d ** -0.5,
+                            )
+                            oq = ops.hifloat8_quantize(o.reshape(batch_size * rows, -1), **o_kw)
+                        mixed = ops.hifloat8_gemm_epilogue(oq, o_w).view(batch_size, rows, -1)
+                        nq, gate, h = ops.hifloat8_gated_residual_modulated_rms_norm_quantize(
+                            h, mixed, gate_in, eps=eps, **mod(step, 2 * i + 1), **self._scale_kw(layer, "gate_up")
+                        )
+                    elif branch is None:
+                        normed, gate_in = ops.modulated_rms_norm(h, eps=eps, **mod(step, 2 * i))
+                        nq, gate, h = ops.hifloat8_gated_residual_modulated_rms_norm_quantize(
+                            h, normed, gate_in, eps=eps, **mod(step, 2 * i + 1), **self._scale_kw(layer, "gate_up")
+                        )
+                    else:
+                        gate, nq = ops.hifloat8_identity_layer_norms_quantize(
+                            h, branch, gate, eps=eps,
+                            **{**mod(step, 2 * i, "input_modulation"), **mod(step, 2 * i + 1, "post_modulation")},
+                            **self._scale_kw(layer, "gate_up"),
+                        )
+                    hidden = ops.hifloat8_gemm_glu_quantize(
+                        nq, layer.quantized("gate_up"), **self._scale_kw(layer, "down_t")
+                    )
+                    branch = ops.hifloat8_gemm_epilogue(hidden, layer.quantized("down_t")).view(batch_size, rows, -1)
+                normed, _, h = ops.gated_residual_modulated_rms_norm(h, branch, gate, eps=eps, **mod(step, -1))
+                z = ops.flow_velocity_euler(
+                    z, normed, self.flow_head.action_proj_back.weight, self.host_steps[step],
+                    dof_mask, padding, pinned, prefix,
+                )
+            out.copy_(z)
+            return
+
+        cache = torch.empty(
+            (*prompt_kv.shape[:-2], p + rows, prompt_kv.shape[-1]), dtype=prompt_kv.dtype, device=prompt_kv.device
+        )
+        cache[..., :p, :].copy_(prompt_kv)
+        batch_qkv = getattr(ops.qkv_norm_rope_kvcache, "batch", None)
+        for step in range(c.num_steps):
+            h = ops.flow_input_embed(z, self.embed_weight, extra=dof)
+            branch = gate = None
+            for i, layer in enumerate(self.layers):
+                if i in full:
+                    if branch is None:
+                        normed, gate_in = ops.modulated_rms_norm(h, eps=eps, **mod(step, 2 * i))
+                    else:
+                        normed, gate_in, h = ops.gated_residual_modulated_rms_norm(
+                            h, branch, gate, eps=eps, **mod(step, 2 * i)
+                        )
+                    keys, vals = cache[full.index(i), 0], cache[full.index(i), 1]
+                    batched = (
+                        batch_qkv(
+                            normed, layer.qkv, layer.q_norm, layer.k_norm,
+                            cos, sin, keys, vals, p, heads, kv_heads, d, eps,
+                        )
+                        if batch_qkv is not None
+                        else None
+                    )
+                    if batched is not None:
+                        q_attn, gate_rows = batched
+                        o = ops.gated_kvcache_attention(
+                            q_attn.transpose(1, 2), keys.transpose(1, 2), vals.transpose(1, 2),
+                            prefix_len, p, gate_rows, flash_mask=flash_mask, scale=d ** -0.5,
+                        )
+                    else:
+                        parts = [
+                            ops.qkv_norm_rope_kvcache(
+                                normed[bi], layer.qkv, layer.q_norm, layer.k_norm,
+                                cos[bi], sin[bi], keys[bi], vals[bi], p, heads, kv_heads, d, eps,
+                            )
+                            for bi in range(batch_size)
+                        ]
+                        if isinstance(parts[0], tuple):
+                            q_attn = torch.cat([part[0] for part in parts], dim=0)
+                            gate_rows = torch.cat([part[1] for part in parts], dim=0)
+                            o = ops.gated_kvcache_attention(
+                                q_attn.transpose(1, 2), keys.transpose(1, 2), vals.transpose(1, 2),
+                                prefix_len, p, gate_rows, flash_mask=flash_mask, scale=d ** -0.5,
+                            )
+                        else:
+                            packed = torch.stack(parts)
+                            o = ops.gated_kvcache_attention(
+                                packed[:, :, : heads * d].view(batch_size, rows, heads, d),
+                                keys.transpose(1, 2), vals.transpose(1, 2), prefix_len, p,
+                                packed[:, :, heads * d :], flash_mask=flash_mask, scale=d ** -0.5,
+                            )
+                    mixed = ops.gemm_epilogue(o.reshape(batch_size * rows, heads * d), layer.o_t.t()).view(
+                        batch_size, rows, -1
+                    )
+                    normed, gate, h = ops.gated_residual_modulated_rms_norm(
+                        h, mixed, gate_in, eps=eps, **mod(step, 2 * i + 1)
+                    )
+                elif branch is None:
+                    normed, gate_in = ops.modulated_rms_norm(h, eps=eps, **mod(step, 2 * i))
+                    normed, gate, h = ops.gated_residual_modulated_rms_norm(
+                        h, normed, gate_in, eps=eps, **mod(step, 2 * i + 1)
+                    )
+                else:
+                    gate = ops.identity_layer_norms_(
+                        h, branch, gate, eps=eps,
+                        **{**mod(step, 2 * i, "input_modulation"), **mod(step, 2 * i + 1, "post_modulation")},
+                    )
+                    normed = branch
+                hidden = ops.gemm_glu_epilogue(normed.reshape(batch_size * rows, -1), layer.gate_up)
+                branch = ops.gemm_epilogue(hidden, layer.down_t.t()).view(batch_size, rows, -1)
+            normed, _, h = ops.gated_residual_modulated_rms_norm(h, branch, gate, eps=eps, **mod(step, -1))
+            z = ops.flow_velocity_euler(
+                z, normed, self.flow_head.action_proj_back.weight, self.host_steps[step],
+                dof_mask, padding, pinned, prefix,
+            )
         out.copy_(z)
 
 

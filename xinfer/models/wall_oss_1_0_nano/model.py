@@ -86,6 +86,7 @@ class WallOSS10Nano(WallXQwen35):
     action expert: ``FlowHead``, the action stage with RTC and the processing.
     """
 
+    batch_axes = {"action_positions": 1}
     config_class = WallOSS10NanoConfig
 
     @classmethod
@@ -171,7 +172,7 @@ class WallOSS10Nano(WallXQwen35):
             self.config.max_seq_length - self.config.action_horizon)}
 
     def capabilities(self) -> Capabilities:
-        """One request per dispatch in every stage; ``config.num_steps`` Euler steps."""
+        """Optimized action supports B=1..4; vision/prefill take 1 request; ``config.num_steps`` Euler steps."""
         stage_ops = dict(self.stage_ops)
         if self.numerics == "optimized":
             stage_ops = dict(
@@ -198,7 +199,8 @@ class WallOSS10Nano(WallXQwen35):
                     "ada_rms_norm", "rms_norm", "rotary_embedding", "masked_joint_attention",
                     "gated_residual", "linear", "silu",
                 )
-        return Capabilities(batch_sizes={"vision": (1,), "prefill": (1,), "action": (1,)},
+        batches = (1, 2, 3, 4) if self.numerics == "optimized" else (1,)
+        return Capabilities(batch_sizes={"vision": (1,), "prefill": (1,), "action": batches},
                             num_steps=self.config.num_steps, stage_ops=stage_ops)
 
     def action_outputs(self, batch):
@@ -234,6 +236,10 @@ class WallOSS10Nano(WallXQwen35):
         if self.numerics == "optimized":
             cos, sin = text_rope_tables(self.inv_freq, x["action_positions"], m.mrope_section)
             half = m.rotary_dim // 2
+            if batch.batch_size > 1:
+                self.action.forward_batch(x, kv, cos[:, :, 0, :half].contiguous(),
+                                          sin[:, :, 0, :half].contiguous(), batch.out["predict_action_norm"])
+                return
             self.action(x, kv, cos[0, :, 0, :half].contiguous(), sin[0, :, 0, :half].contiguous(),
                         batch.out["predict_action_norm"])
             return

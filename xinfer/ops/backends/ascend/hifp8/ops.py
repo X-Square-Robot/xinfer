@@ -663,13 +663,11 @@ def _hf8_norm_rope_common_ok(
     return cos.device == dev and sin.device == dev
 
 
-def _hifloat8_qkv_norm_rope_kvcache_hf8(
-    x, weight, q_norm, k_norm, cos, sin, keys_hf8, vals_hf8, kv_scales,
+def _hifloat8_qkv_norm_rope_kvcache_hf8_from_packed(
+    packed, q_norm, k_norm, cos, sin, keys_hf8, vals_hf8, kv_scales,
     start, num_heads, kv_heads, head_dim, rotary_dim, eps,
 ):
-    a_q, a_scales = x
-    w_q, w_scales = weight
-    packed = _mm.hf8_matmul(a_q, a_scales, w_q, w_scales, None)
+    packed = packed.contiguous()
     m = packed.shape[0]
     rot_half = int(rotary_dim) // 2
     start_int = int(start)
@@ -723,6 +721,19 @@ def _hifloat8_qkv_norm_rope_kvcache_hf8(
     if not ok:
         raise RuntimeError("hf8_qkv_norm_rope_kvcache_hf8 launch failed")
     return q_bnsd_hf8, q_row_scales, gate_out
+
+
+def _hifloat8_qkv_norm_rope_kvcache_hf8(
+    x, weight, q_norm, k_norm, cos, sin, keys_hf8, vals_hf8, kv_scales,
+    start, num_heads, kv_heads, head_dim, rotary_dim, eps,
+):
+    a_q, a_scales = x
+    w_q, w_scales = weight
+    packed = _mm.hf8_matmul(a_q, a_scales, w_q, w_scales, None)
+    return _hifloat8_qkv_norm_rope_kvcache_hf8_from_packed(
+        packed, q_norm, k_norm, cos, sin, keys_hf8, vals_hf8, kv_scales,
+        start, num_heads, kv_heads, head_dim, rotary_dim, eps,
+    )
 
 
 def _hifloat8_qkv_norm_rope_prefill_hf8(
@@ -1208,6 +1219,7 @@ hifloat8_qkv_rope_epilogue.split = _hifloat8_qkv_rope_split
 hifloat8_qkv_rope_epilogue.kvcache_bias_rope = _hifloat8_qkv_bias_rope_kvcache
 hifloat8_qkv_rope_epilogue.kvcache_norm_rope = _hifloat8_qkv_norm_rope_kvcache
 hifloat8_qkv_rope_epilogue.kvcache_norm_rope_hf8 = _hifloat8_qkv_norm_rope_kvcache_hf8
+hifloat8_qkv_rope_epilogue.kvcache_norm_rope_hf8_from_packed = _hifloat8_qkv_norm_rope_kvcache_hf8_from_packed
 hifloat8_qkv_rope_epilogue.prefill_norm_rope_hf8 = _hifloat8_qkv_norm_rope_prefill_hf8
 hifloat8_qkv_rope_epilogue.quant_prompt_kv = hifloat8_quant_prompt_kv
 hifloat8_qkv_rope_epilogue.quant_prefill_kv = hifloat8_quant_prefill_kv
