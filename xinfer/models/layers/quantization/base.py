@@ -241,6 +241,8 @@ def quant_config(value, presets: Mapping[str, QuantConfig]) -> QuantConfig:
     if isinstance(value, QuantConfig):
         return value
     if isinstance(value, str):
+        if value == "hifloat8" and "hifp8" in presets and "hifloat8" not in presets:
+            return presets["hifp8"]
         if value not in presets:
             raise ValueError(f"unknown quantization preset {value!r}; supported: {', '.join(presets)}")
         return presets[value]
@@ -251,7 +253,13 @@ def quant_config(value, presets: Mapping[str, QuantConfig]) -> QuantConfig:
 
 METHODS: dict[str, type] = {"bf16": Unquantized}
 # Modules imported on first use of their methods; they add themselves to METHODS.
-_MODULES = {"mxfp8": "mxfp8", "nvfp4": "nvfp4", "nvfp4_mse": "nvfp4"}
+_MODULES = {
+    "mxfp8": "mxfp8",
+    "nvfp4": "nvfp4",
+    "nvfp4_mse": "nvfp4",
+    "hifp8": "hifp8",
+    "hifloat8": "hifp8",
+}
 
 
 def make_method(name: str, config: QuantConfig | None = None) -> QuantMethod:
@@ -273,7 +281,11 @@ def make_method(name: str, config: QuantConfig | None = None) -> QuantMethod:
         importlib.import_module(f"xinfer.models.layers.quantization.{_MODULES[name]}")
     if name not in METHODS:
         raise KeyError(f"unknown quantization method {name!r}; known: {sorted(METHODS.keys() | _MODULES.keys())}")
-    options = dict((config.options if config else {}).get(name, {}))
+    raw_opts = config.options if config else {}
+    if name in ("hifp8", "hifloat8"):
+        options = dict(raw_opts.get(name) or raw_opts.get("hifp8") or raw_opts.get("hifloat8") or {})
+    else:
+        options = dict(raw_opts.get(name, {}))
     return METHODS[name](**options)
 
 
@@ -314,9 +326,10 @@ def process_weights(module: torch.nn.Module) -> dict[str, int]:
         Method name → number of layers processed.
     """
     counts: dict[str, int] = {}
-    for submodule in module.modules():
+    for name, submodule in module.named_modules():
         method = getattr(submodule, "quant", None)
         if isinstance(method, QuantMethod):
+            submodule._quant_prefix = name
             method.process_weights_after_loading(submodule)
             counts[method.name] = counts.get(method.name, 0) + 1
     return counts

@@ -22,6 +22,7 @@ import torch
 from torch import nn
 
 from xinfer.models.layers.basic import ParamGroup, _meta_param
+from xinfer.models.layers.quantization.hifp8 import is_hifp8_method
 from xinfer.loader import Source
 from xinfer.ops import active_ops
 
@@ -49,33 +50,74 @@ PREFILL_STAGE_OPS_NVFP4 = ("gemm_epilogue", "zero_centered_rms_norm", "add_zero_
                            "rope_full", "gated_causal_attention", "gated_delta_net", "nvfp4_quantize",
                            "nvfp4_add_zero_centered_rms_norm_quantize", "nvfp4_gemm_epilogue",
                            "nvfp4_gemm_glu_quantize")
-QUANT_METHODS = ("mxfp8", "nvfp4", "nvfp4_mse")  # the GEMM formats of a stage; None: BF16
+VISION_STAGE_OPS_HIFLOAT8 = ("gemm_epilogue", "layer_norm_cast", "pos_embed_interp", "rot_pos", "segment_attention",
+                             "hifloat8_quantize", "hifloat8_layer_norm_quantize", "hifloat8_qkv_rope_epilogue",
+                             "hifloat8_gemm_epilogue")
+PREFILL_STAGE_OPS_HIFLOAT8 = ("qkv_norm_split", "rope_full", "gated_causal_attention", "gated_delta_net",
+                              "hifloat8_quantize", "hifloat8_zero_centered_rms_norm_quantize",
+                              "hifloat8_add_zero_centered_rms_norm_quantize", "hifloat8_gemm_epilogue",
+                              "hifloat8_gemm_glu_quantize", "hifloat8_qkv_rope_epilogue")
+QUANT_METHODS = ("mxfp8", "nvfp4", "nvfp4_mse", "hifp8")  # the GEMM formats of a stage; None: BF16
 
 
 class _FormatStage(nn.Module):
-    """A stage whose GEMMs run in one format: BF16 (``quant`` None), MXFP8 or NVFP4 (``"nvfp4"``, ``"nvfp4_mse"``)."""
+    """A stage whose GEMMs run in one format: BF16 (``quant`` None), MXFP8, NVFP4, or HiFP8."""
 
-    def __init__(self, quant: str | None):
+    def __init__(self, quant: str | None, *, hf8_opts: dict | None = None):
         super().__init__()
+        if quant is not None and is_hifp8_method(quant):
+            quant = "hifp8"
         if quant not in (None, *QUANT_METHODS):
             raise ValueError(f"{type(self).__name__}: quant must be None or one of {QUANT_METHODS}, got {quant!r}")
         self.quant = quant
-        self.fmt = None if quant is None else "mxfp8" if quant == "mxfp8" else "nvfp4"
+        self.fmt = (
+            None if quant is None
+            else "mxfp8" if quant == "mxfp8"
+            else "hifloat8" if quant == "hifp8"
+            else "nvfp4"
+        )
+        opts = dict(hf8_opts or {}) if self.fmt == "hifloat8" else {}
+        self.quantize_attention = bool(opts.get("quantize_attention", False))
+        self.allow_cpu = bool(opts.get("allow_cpu", False))
         self.ops = active_ops()
 
     def _op(self, name: str):
-        """The operator ``name`` of the format: ``name`` in BF16, else ``mxfp8_name`` or ``nvfp4_name``."""
+        """The operator ``name`` of the format: ``name`` in BF16, else ``{fmt}_{name}``."""
         return getattr(self.ops, name if self.fmt is None else f"{self.fmt}_{name}")
 
     def _weight(self, group: ParamGroup, name: str):
-        """The weight ``name`` of ``group`` in the format (BF16, or ``quantize_weights``' MXFP8 or NVFP4 form)."""
+        """The weight ``name`` of ``group`` in the format (BF16, or quantized form)."""
         return getattr(group, name) if self.fmt is None else group.quantized(name)
 
+    def _scale_kw(self, group: ParamGroup, name: str, *, key: str = "scale") -> dict:
+        if self.fmt != "hifloat8":
+            return {}
+        pt_key = "out_per_tensor" if key == "out_scale" else "per_tensor"
+        base = name[:-7] if name.endswith("_weight") else name
+        candidates = [f"{name}_act_scale", f"{base}_act_scale"]
+        if base == "qkv_z":
+            candidates.append("qkv_zba_act_scale")
+        elif base == "qkv_zba":
+            candidates.append("qkv_z_act_scale")
+        scale = None
+        for attr in candidates:
+            scale = getattr(group, attr, None)
+            if scale is not None:
+                break
+        if scale is None:
+            if name == "qkv_z" and hasattr(group, "ba"):
+                return {pt_key: True}
+            raise ValueError(
+                f"Calibrated Per-Tensor Static HiFP8 requires calibrated '{name}_act_scale' buffers"
+            )
+        return {key: scale, pt_key: True}
+
     def _gemm(self, x, group: ParamGroup, name: str, *args, **kwargs):
-        """``gemm_epilogue`` in the format with weight ``name``; a BF16 ``x`` is quantized first in MXFP8 or NVFP4."""
+        """``gemm_epilogue`` in the format with weight ``name``; a BF16 ``x`` is quantized first."""
+        w = self._weight(group, name)
         if self.fmt is not None and isinstance(x, torch.Tensor):
-            x = self._op("quantize")(x)
-        return self._op("gemm_epilogue")(x, self._weight(group, name), *args, **kwargs)
+            x = self._op("quantize")(x, **self._scale_kw(group, name))
+        return self._op("gemm_epilogue")(x, w, *args, **kwargs)
 
 
 class OptimizedVision(_FormatStage):
@@ -87,11 +129,16 @@ class OptimizedVision(_FormatStage):
             (``"nvfp4"``: amax weight scales, ``"nvfp4_mse"``: MSE weight scales); ``quantize_weights`` after loading.
     """
 
-    def __init__(self, config, quant: str | None = None):
-        super().__init__(quant)
+    def __init__(self, config, quant: str | None = None, *, hf8_opts: dict | None = None):
+        super().__init__(quant, hf8_opts=hf8_opts)
         self.config = c = config
-        self.stage_ops = {None: VISION_STAGE_OPS, "mxfp8": VISION_STAGE_OPS_MXFP8,
-                          "nvfp4": VISION_STAGE_OPS_NVFP4}[self.fmt]
+        stage_ops = {
+            None: VISION_STAGE_OPS,
+            "mxfp8": VISION_STAGE_OPS_MXFP8,
+            "nvfp4": VISION_STAGE_OPS_NVFP4,
+            "hifloat8": VISION_STAGE_OPS_HIFLOAT8,
+        }[self.fmt]
+        self.stage_ops = stage_ops
         h, i = c.hidden_size, c.intermediate_size
         self.patch = ParamGroup(weight=(h, c.in_features), bias=(h,))
         self.pos_embed = _meta_param(c.num_position_embeddings, h)
@@ -123,12 +170,25 @@ class OptimizedVision(_FormatStage):
         x = x + ops.pos_embed_interp(self.pos_embed, grids, c.spatial_merge_size)
         angles = ops.rot_pos(self.inv_freq, grids, c.spatial_merge_size)
         cos, sin = angles.cos(), angles.sin()
-        add_ln_quant = (
-            getattr(ops.mxfp8_layer_norm_quantize, "add_quant", None)
-            if self.fmt == "mxfp8"
-            else None
-        )
-        if callable(add_ln_quant) and len(self.blocks) > 0:
+        hf8_add_ln = getattr(ops.hifloat8_layer_norm_quantize, "add_quant", None) if self.fmt == "hifloat8" else None
+        mx_add_ln = getattr(ops.mxfp8_layer_norm_quantize, "add_quant", None) if self.fmt == "mxfp8" else None
+        if callable(hf8_add_ln) and len(self.blocks) > 0:
+            b0 = self.blocks[0]
+            normed = ops.hifloat8_layer_norm_quantize(
+                x, b0.norm1_weight, b0.norm1_bias, c.eps, **self._scale_kw(b0, "qkv_weight"),
+            )
+            last_idx = len(self.blocks) - 1
+            for idx, block in enumerate(self.blocks):
+                x, fc2_out = self._block_hf8_fused(block, x, normed, cos, sin, cu_seqlens, hf8_add_ln)
+                if idx < last_idx:
+                    nb = self.blocks[idx + 1]
+                    x, normed = hf8_add_ln(
+                        ops, fc2_out, x, nb.norm1_weight, nb.norm1_bias, c.eps,
+                        **self._scale_kw(nb, "qkv_weight"),
+                    )
+                else:
+                    x = x + fc2_out
+        elif callable(mx_add_ln) and len(self.blocks) > 0:
             n, h, heads, d = x.shape[0], c.hidden_size, c.num_heads, c.head_dim
             normed = ops.mxfp8_layer_norm_quantize(
                 x, self.blocks[0].norm1_weight, self.blocks[0].norm1_bias, c.eps
@@ -140,12 +200,12 @@ class OptimizedVision(_FormatStage):
                 )
                 o = ops.segment_attention(q, k, v, cu_seqlens, scale=d ** -0.5).reshape(n, h)
                 proj = self._gemm(o, block, "proj_weight", block.proj_bias)
-                x, normed = add_ln_quant(proj, x, block.norm2_weight, block.norm2_bias, c.eps)
+                x, normed = mx_add_ln(proj, x, block.norm2_weight, block.norm2_bias, c.eps)
                 hidden = self._gemm(normed, block, "fc1_weight", block.fc1_bias, activation="gelu_tanh", out_quant=True)
                 if idx < last_idx:
                     fc2 = self._gemm(hidden, block, "fc2_weight", block.fc2_bias)
                     nxt = self.blocks[idx + 1]
-                    x, normed = add_ln_quant(fc2, x, nxt.norm1_weight, nxt.norm1_bias, c.eps)
+                    x, normed = mx_add_ln(fc2, x, nxt.norm1_weight, nxt.norm1_bias, c.eps)
                 else:
                     x = self._gemm(hidden, block, "fc2_weight", block.fc2_bias, residual=x)
         else:
@@ -153,41 +213,74 @@ class OptimizedVision(_FormatStage):
                 x = self._block(block, x, cos, sin, cu_seqlens)
         m = self.merger
         merged = ops.layer_norm_cast(x, m.norm_weight, m.norm_bias, c.eps).reshape(-1, self.merge_width)
-        if self.fmt == "nvfp4":  # the merger's GEMMs are NVFP4 with NVFP4 blocks, else BF16
-            hidden = ops.nvfp4_gemm_epilogue(ops.nvfp4_quantize(merged), m.quantized("fc1_weight"), m.fc1_bias,
-                                             activation="gelu", out_quant=True)
-            return ops.nvfp4_gemm_epilogue(hidden, m.quantized("fc2_weight"), m.fc2_bias)
+        if self.fmt in ("nvfp4", "hifloat8"):  # the merger's GEMMs are NVFP4 / HiFP8, else BF16
+            in_kw = self._scale_kw(m, "fc1_weight")
+            out_kw = self._scale_kw(m, "fc2_weight", key="out_scale")
+            hidden = self._op("gemm_epilogue")(
+                self._op("quantize")(merged, **in_kw), m.quantized("fc1_weight"), m.fc1_bias,
+                activation="gelu", out_quant=True, **out_kw,
+            )
+            return self._op("gemm_epilogue")(hidden, m.quantized("fc2_weight"), m.fc2_bias)
         hidden = ops.gemm_epilogue(merged, m.fc1_weight, m.fc1_bias, activation="gelu")
         return ops.gemm_epilogue(hidden, m.fc2_weight, m.fc2_bias)
 
     def _block(self, block, x, cos, sin, cu_seqlens):
-        """One ViT block. With MXFP8 or NVFP4 GEMMs every GEMM input is the BF16 tensor of the BF16 block, quantized:
-        the LayerNorms and fc1 write the next GEMM's quantized input, the attention output is quantized for the
-        projection. The BF16 QKV split returns separate tensors without prescribing their strides."""
+        """One ViT block."""
         c, ops = self.config, self.ops
         n, h, heads, d = x.shape[0], c.hidden_size, c.num_heads, c.head_dim
         norm = ops.layer_norm_cast if self.fmt is None else self._op("layer_norm_quantize")
-        normed = norm(x, block.norm1_weight, block.norm1_bias, c.eps)
+        normed = norm(x, block.norm1_weight, block.norm1_bias, c.eps, **self._scale_kw(block, "qkv_weight"))
         if self.fmt in (None, "mxfp8"):
             q, k, v = self._op("qkv_rope_split")(normed, self._weight(block, "qkv_weight"), block.qkv_bias, cos, sin,
                                                  heads, d)
+        elif self.fmt == "hifloat8" and hasattr(ops.hifloat8_qkv_rope_epilogue, "split"):
+            q, k, v = ops.hifloat8_qkv_rope_epilogue.split(
+                normed, self._weight(block, "qkv_weight"), block.qkv_bias, cos, sin, heads, d
+            )
         else:
             qkv = self._op("qkv_rope_epilogue")(normed, self._weight(block, "qkv_weight"), block.qkv_bias, cos, sin,
                                                 heads, d)
             q, k, v = qkv.view(n, 3, heads, d).unbind(1)
         o = ops.segment_attention(q, k, v, cu_seqlens, scale=d ** -0.5).reshape(n, h)
         x = self._gemm(o, block, "proj_weight", block.proj_bias, residual=x)
-        normed = norm(x, block.norm2_weight, block.norm2_bias, c.eps)
-        out_quant = {} if self.fmt is None else {"out_quant": True}
+        normed = norm(x, block.norm2_weight, block.norm2_bias, c.eps, **self._scale_kw(block, "fc1_weight"))
+        out_quant = (
+            {} if self.fmt is None
+            else {"out_quant": True, **self._scale_kw(block, "fc2_weight", key="out_scale")}
+        )
         hidden = self._gemm(normed, block, "fc1_weight", block.fc1_bias, activation="gelu_tanh", **out_quant)
         return self._gemm(hidden, block, "fc2_weight", block.fc2_bias, residual=x)
 
+    def _block_hf8_fused(self, block, x, normed_in, cos, sin, cu_seqlens, add_ln_quant):
+        c, ops = self.config, self.ops
+        n, h, heads, d = x.shape[0], c.hidden_size, c.num_heads, c.head_dim
+        if hasattr(ops.hifloat8_qkv_rope_epilogue, "split"):
+            q, k, v = ops.hifloat8_qkv_rope_epilogue.split(
+                normed_in, self._weight(block, "qkv_weight"), block.qkv_bias, cos, sin, heads, d
+            )
+        else:
+            qkv = self._op("qkv_rope_epilogue")(
+                normed_in, self._weight(block, "qkv_weight"), block.qkv_bias, cos, sin, heads, d
+            )
+            q, k, v = qkv.view(n, 3, heads, d).unbind(1)
+        o = ops.segment_attention(q, k, v, cu_seqlens, scale=d ** -0.5).reshape(n, h)
+        proj = self._gemm(o, block, "proj_weight", block.proj_bias)
+        x, normed = add_ln_quant(
+            ops, proj, x, block.norm2_weight, block.norm2_bias, c.eps, **self._scale_kw(block, "fc1_weight"),
+        )
+        hidden = self._gemm(
+            normed, block, "fc1_weight", block.fc1_bias, activation="gelu_tanh",
+            out_quant=True, **self._scale_kw(block, "fc2_weight", key="out_scale"),
+        )
+        return x, self._gemm(hidden, block, "fc2_weight", block.fc2_bias)
+
     def quantize_weights(self) -> None:
-        """After loading: the blocks' GEMM weights to the stage's format, and in NVFP4 the merger's too."""
+        """After loading: the blocks' GEMM weights to the stage's format, and in NVFP4 / HiFP8 the merger's too."""
+        kw = dict(allow_cpu=self.allow_cpu) if self.fmt == "hifloat8" else {}
         for block in self.blocks:
-            block.quantize(self.quant, self.ops, "qkv_weight", "proj_weight", "fc1_weight", "fc2_weight")
-        if self.fmt == "nvfp4":
-            self.merger.quantize(self.quant, self.ops, "fc1_weight", "fc2_weight")
+            block.quantize(self.quant, self.ops, "qkv_weight", "proj_weight", "fc1_weight", "fc2_weight", **kw)
+        if self.fmt in ("nvfp4", "hifloat8"):
+            self.merger.quantize(self.quant, self.ops, "fc1_weight", "fc2_weight", **kw)
 
 
 class OptimizedPrefill(_FormatStage):
@@ -201,11 +294,22 @@ class OptimizedPrefill(_FormatStage):
             weight scales, with the DeltaNet z/b/a projection BF16); ``quantize_weights`` after loading.
     """
 
-    def __init__(self, config, quant: str | None = None):
-        super().__init__(quant)
+    def __init__(self, config, quant: str | None = None, *, hf8_opts: dict | None = None):
+        super().__init__(quant, hf8_opts=hf8_opts)
         self.config = c = config
-        self.stage_ops = {None: PREFILL_STAGE_OPS, "mxfp8": PREFILL_STAGE_OPS_MXFP8,
-                          "nvfp4": PREFILL_STAGE_OPS_NVFP4}[self.fmt]
+        stage_ops = {
+            None: PREFILL_STAGE_OPS,
+            "mxfp8": PREFILL_STAGE_OPS_MXFP8,
+            "nvfp4": PREFILL_STAGE_OPS_NVFP4,
+            "hifloat8": PREFILL_STAGE_OPS_HIFLOAT8,
+        }[self.fmt]
+        if self.fmt == "hifloat8":
+            if self.quantize_attention:
+                stage_ops = tuple(
+                    "hifloat8_gated_causal_attention" if op == "gated_causal_attention" else op for op in stage_ops
+                )
+            stage_ops = stage_ops + ("gemm_epilogue",)
+        self.stage_ops = stage_ops
         hk, hv, dk, dv, kernel = c.linear_heads
         d, heads, kv = c.hidden_size, c.num_attention_heads, c.num_key_value_heads
         self.conv_dim = conv = 2 * hk * dk + hv * dv  # the DeltaNet convolution's channels: [q | k | v]
@@ -243,43 +347,144 @@ class OptimizedPrefill(_FormatStage):
         eps, full = c.rms_norm_eps, c.full_attention_layers
         p = h.shape[1]
         rows = keep.to(DTYPE)[:, None] if self.fmt == "nvfp4" else keep  # zeroes the DeltaNet input's padding rows
-        h, x = self._norm(h, self.layers[0].input_norm, c.layer_types[0])
+        ep = ops.hifloat8_qkv_rope_epilogue
+        use_cube_prefill = (
+            self.fmt == "hifloat8"
+            and self.quantize_attention
+            and hasattr(ep, "can_run_prefill_cube")
+            and ep.can_run_prefill_cube(heads, kv_heads, d, c.rotary_dim)
+        )
+        gdn_quant_out = getattr(ops.hifloat8_gemm_epilogue, "gdn_quant_out", None) if self.fmt == "hifloat8" else None
+        h, x = self._norm(h, self.layers[0].input_norm, c.layer_types[0], layer_obj=self.layers[0], rows=rows)
         for i, layer in enumerate(self.layers):
             if c.layer_types[i] == "full_attention":
-                q, k, v, gate = ops.qkv_norm_split(self._qkv(x, layer).view(1, p, -1), layer.q_norm,
-                                                   layer.k_norm, heads, kv_heads, d, eps)
-                q, k = ops.rope_full(q, k, cos, sin, c.rotary_dim)
                 slot = full.index(i)
-                prompt_kv[slot, 0].copy_(k.transpose(1, 2))
-                prompt_kv[slot, 1].copy_(v.transpose(1, 2))
-                if i == full[-1]:
-                    return
-                o = ops.gated_causal_attention(q[0], k[0], v[0], gate.reshape(p, -1), scale=d ** -0.5)
-                mixed = self._gemm(o.reshape(p, -1), layer, "o")
+                if use_cube_prefill:
+                    k_bnsd = prompt_kv[slot, 0, 0]
+                    v_bnsd = prompt_kv[slot, 1, 0]
+                    fused = ep.prefill_norm_rope_hf8(
+                        x, self._weight(layer, "qkv"), layer.q_norm, layer.k_norm, cos[0], sin[0],
+                        k_bnsd, v_bnsd, heads, kv_heads, d, c.rotary_dim, eps,
+                    )
+                    if fused is not None:
+                        if i == full[-1]:
+                            return
+                        q_bnsd_hf8, q_row_scales, gate_out = fused
+                        kv_q = ep.quant_prefill_kv(prompt_kv[slot]) if hasattr(ep, "quant_prefill_kv") else None
+                        if kv_q is not None:
+                            k_q, k_s, v_q, v_s = kv_q
+                        else:
+                            k_q, k_s = ops.hifloat8_quantize(k_bnsd, per_tensor=True)
+                            v_q, v_s = ops.hifloat8_quantize(v_bnsd, per_tensor=True)
+                        o = ep.cube_prefill_causal(
+                            q_bnsd_hf8, q_row_scales, k_q, k_s, v_q, v_s, gate_out, scale=d ** -0.5,
+                        )
+                        mixed = self._gemm(o.reshape(p, -1), layer, "o")
+                        h, x = self._norm(h, layer.post_norm, "mlp", mixed, layer_idx=i, layer_obj=layer)
+                        h, x = self._norm(
+                            h, self.layers[i + 1].input_norm, c.layer_types[i + 1], self._mlp(x, layer),
+                            layer_idx=i, layer_obj=self.layers[i + 1], rows=rows,
+                        )
+                        continue
+                if self.fmt == "hifloat8" and hasattr(ep, "kvcache_norm_rope"):
+                    k_bnsd = prompt_kv[slot, 0, 0]
+                    v_bnsd = prompt_kv[slot, 1, 0]
+                    q_bnsd, gate_out = ep.kvcache_norm_rope(
+                        x, self._weight(layer, "qkv"), layer.q_norm, layer.k_norm, cos[0], sin[0],
+                        k_bnsd, v_bnsd, 0, heads, kv_heads, d, c.rotary_dim, eps,
+                        emit_q_gate=(i != full[-1]), q_gate_interleaved=True,
+                    )
+                    if i == full[-1]:
+                        return
+                    attn_op = (
+                        ops.hifloat8_gated_causal_attention
+                        if self.quantize_attention
+                        else ops.gated_causal_attention
+                    )
+                    o = attn_op(
+                        q_bnsd.transpose(0, 1), k_bnsd.transpose(0, 1), v_bnsd.transpose(0, 1),
+                        gate_out, scale=d ** -0.5,
+                    )
+                    mixed = self._gemm(o.reshape(p, -1), layer, "o")
+                else:
+                    q, k, v, gate = ops.qkv_norm_split(self._qkv(x, layer).view(1, p, -1), layer.q_norm,
+                                                       layer.k_norm, heads, kv_heads, d, eps)
+                    q, k = ops.rope_full(q, k, cos, sin, c.rotary_dim)
+                    prompt_kv[slot, 0].copy_(k.transpose(1, 2))
+                    prompt_kv[slot, 1].copy_(v.transpose(1, 2))
+                    if i == full[-1]:
+                        return
+                    attn_op = (
+                        ops.hifloat8_gated_causal_attention
+                        if (self.fmt == "hifloat8" and self.quantize_attention)
+                        else ops.gated_causal_attention
+                    )
+                    o = attn_op(q[0], k[0], v[0], gate.reshape(p, -1), scale=d ** -0.5)
+                    mixed = self._gemm(o.reshape(p, -1), layer, "o")
             else:
-                qkv, zba = self._delta_input(x, layer, rows)
-                o = ops.gated_delta_net(qkv.view(1, p, -1), zba.view(1, p, -1), layer.conv_weight, layer.A_log,
-                                        layer.dt_bias, layer.norm_weight, hk, hv, dk, dv, eps)
-                mixed = self._gemm(o.view(p, -1), layer, "out")
-            h, x = self._norm(h, layer.post_norm, "mlp", mixed, layer_idx=i)
+                qkv, zba = self._delta_input(x, layer, rows, tuple_zba=(gdn_quant_out is not None))
+                if gdn_quant_out is not None:
+                    out_w = self._weight(layer, "out")
+                    zba_arg = (
+                        (zba[0].view(1, p, -1), zba[1].view(1, p, -1))
+                        if isinstance(zba, tuple)
+                        else zba.view(1, p, -1)
+                    )
+                    o_q = gdn_quant_out(
+                        ops, qkv.view(1, p, -1), zba_arg, layer.conv_weight, layer.A_log,
+                        layer.dt_bias, layer.norm_weight, hk, hv, dk, dv, eps,
+                        **self._scale_kw(layer, "out"),
+                    )
+                    mixed = self._op("gemm_epilogue")(o_q, out_w)
+                else:
+                    o = ops.gated_delta_net(qkv.view(1, p, -1), zba.view(1, p, -1), layer.conv_weight, layer.A_log,
+                                            layer.dt_bias, layer.norm_weight, hk, hv, dk, dv, eps)
+                    mixed = self._gemm(o.view(p, -1), layer, "out")
+            h, x = self._norm(h, layer.post_norm, "mlp", mixed, layer_idx=i, layer_obj=layer)
             h, x = self._norm(h, self.layers[i + 1].input_norm, c.layer_types[i + 1], self._mlp(x, layer),
-                              layer_idx=i)
+                              layer_idx=i, layer_obj=self.layers[i + 1], rows=rows)
 
-    def _norm(self, h, weight, consumer: str, branch=None, layer_idx=-1):
-        """Add ``branch`` (``[P, hidden]``, None for the first layer) to the stream ``h`` (``[1, P, hidden]``) and
-        give the zero-centered RMSNorm of the sum in the form ``consumer`` (a layer type or ``"mlp"``) takes: BF16
-        ``[P, hidden]``, or its MXFP8 or NVFP4. NVFP4 gives a DeltaNet layer the BF16 norm (``_delta_input``).
-        Returns ``(h + branch, input)``."""
+    def _norm(self, h, weight, consumer: str, branch=None, layer_idx=-1, layer_obj=None, rows=None):
+        """Add ``branch`` (``[P, hidden]``, None for the first layer) to ``h`` and return ``(h + branch, input)``."""
         ops, eps = self.ops, self.config.rms_norm_eps
-        quantized = self.fmt is not None and not (self.fmt == "nvfp4" and consumer == "linear_attention")
+        if (
+            self.fmt == "hifloat8"
+            and consumer == "linear_attention"
+            and layer_obj is not None
+            and hasattr(layer_obj, "qkv_z_q")
+            and rows is not None
+        ):
+            gdn_norm_quant = getattr(ops.hifloat8_add_zero_centered_rms_norm_quantize, "fused_keep_quant", None)
+            if gdn_norm_quant is not None:
+                sk = self._scale_kw(layer_obj, "qkv_z")
+                h_sum, qkvz_in, ba_bf16 = gdn_norm_quant(ops, h, weight, eps, rows, branch, **sk)
+                return h_sum, (qkvz_in, ba_bf16)
+        skip_quant = (
+            (self.fmt == "nvfp4" and consumer == "linear_attention")
+            or (
+                self.fmt == "hifloat8"
+                and consumer == "linear_attention"
+                and (layer_obj is None or not hasattr(layer_obj, "qkv_zba_q"))
+            )
+        )
+        quantized = self.fmt is not None and not skip_quant
+        scale_kw = {}
+        if quantized and self.fmt == "hifloat8" and layer_obj is not None:
+            target = (
+                "gate_up" if consumer == "mlp"
+                else "qkv" if consumer == "full_attention"
+                else "qkv_z" if hasattr(layer_obj, "qkv_z_q")
+                else "qkv_zba"
+            )
+            scale_kw = self._scale_kw(layer_obj, target)
         if branch is not None:
             branch = branch.view(h.shape)
             if quantized:
-                return self._op("add_zero_centered_rms_norm_quantize")(branch, h, weight, eps)
+                return self._op("add_zero_centered_rms_norm_quantize")(branch, h, weight, eps, **scale_kw)
             norm = self._residual_norms[layer_idx] if self.fmt is None else ops.add_zero_centered_rms_norm
             h, normed = norm(branch, h, weight, eps)
-        elif quantized and self.fmt == "mxfp8":
-            return h, ops.mxfp8_zero_centered_rms_norm_quantize(h, weight, eps)
+        elif quantized and self.fmt in ("mxfp8", "hifloat8"):
+            return h, self._op("zero_centered_rms_norm_quantize")(h, weight, eps, **scale_kw)
         else:
             normed = ops.zero_centered_rms_norm(h, weight, eps)
         normed = normed.view(h.shape[1], -1)
@@ -291,33 +496,52 @@ class OptimizedPrefill(_FormatStage):
             return torch.cat([self._gemm(x, layer, name) for name in ("q", "k", "v")], -1)
         return self._gemm(x, layer, "qkv")
 
-    def _delta_input(self, x, layer, rows):
-        """The DeltaNet input projections ``(qkv, [z | b | a])`` with the padding rows zeroed (``rows``: ``keep``, or
-        its BF16 column in NVFP4): one GEMM that zeroes its output rows, or in NVFP4 the NVFP4 ``qkv`` and the BF16
-        z/b/a projection of the padding-zeroed BF16 norm."""
+    def _delta_input(self, x, layer, rows, *, tuple_zba: bool = False):
+        """The DeltaNet input projections ``(qkv, [z | b | a])`` with the padding rows zeroed."""
         if self.fmt == "nvfp4":
             masked = x * rows
             return self._gemm(masked, layer, "qkv"), self.ops.gemm_epilogue(masked, layer.zba)
-        # BF16 scales output rows before the single rounding; MXFP8 masks quantized input rows.
+        if self.fmt == "hifloat8" and hasattr(layer, "ba"):
+            if isinstance(x, tuple):
+                qkvz_in, ba_bf16 = x
+            else:
+                ba_bf16 = x * rows[:, None].to(DTYPE)
+                qkvz_in = ba_bf16
+            qkv_z = self._gemm(qkvz_in, layer, "qkv_z")
+            ba = self.ops.gemm_epilogue(ba_bf16, layer.ba)
+            if tuple_zba:
+                return qkv_z[:, :self.conv_dim], (qkv_z[:, self.conv_dim:], ba)
+            return qkv_z[:, :self.conv_dim], torch.cat((qkv_z[:, self.conv_dim:], ba), -1)
         if self.fmt is None:
             return self.ops.gemm_split(x, layer.qkv_zba, self.conv_dim, row_scale=rows)
         qkv_zba = self._gemm(x, layer, "qkv_zba", row_mask=rows)
         return qkv_zba[:, :self.conv_dim], qkv_zba[:, self.conv_dim:]
 
     def _mlp(self, x, layer):
-        """gate/up with SiLU·up, then down. BF16: the down projection stays torch's GEMM (no kernel is listed
-        for this shape, and its cuBLASLt fallback is slower here); MXFP8 and NVFP4: gate/up writes down's quantized
-        input."""
+        """gate/up with SiLU·up, then down."""
         if self.fmt is None:
             return self.ops.linear(self.ops.gemm_glu_epilogue(x, layer.gate_up), layer.down)
-        return self._gemm(self._op("gemm_glu_quantize")(x, self._weight(layer, "gate_up")), layer, "down")
+        return self._gemm(
+            self._op("gemm_glu_quantize")(x, self._weight(layer, "gate_up"), **self._scale_kw(layer, "down")),
+            layer,
+            "down",
+        )
 
     def quantize_weights(self) -> None:
-        """After loading: every GEMM weight to the stage's format; NVFP4 keeps the DeltaNet z/b/a projection BF16 and
-        gives each checkpoint weight its own global scale (Q·gate, K and V separately)."""
+        """After loading: every GEMM weight to the stage's format."""
         c = self.config
-        for kind, layer in zip(c.layer_types, self.layers):
-            if self.fmt != "nvfp4":
+        hv = c.linear_heads[1]
+        kw = dict(allow_cpu=self.allow_cpu) if self.fmt == "hifloat8" else {}
+        for kind, layer in zip(c.layer_types[:len(self.layers)], self.layers):
+            if self.fmt == "hifloat8" and kind != "full_attention":
+                if hasattr(layer, "qkv_zba"):
+                    layer.split_rows("qkv_zba", qkv_z=self.conv_dim + hv * c.linear_heads[3], ba=2 * hv)
+                    mixer = ("qkv_z", "out")
+                elif hasattr(layer, "qkv_z_q"):
+                    mixer = ("qkv_z", "out")
+                else:
+                    mixer = ("qkv_zba", "out")
+            elif self.fmt != "nvfp4":
                 mixer = ("qkv", "o") if kind == "full_attention" else ("qkv_zba", "out")
             elif kind == "full_attention":
                 kv = c.num_key_value_heads * c.head_dim
@@ -326,7 +550,7 @@ class OptimizedPrefill(_FormatStage):
             else:
                 layer.split_rows("qkv_zba", qkv=self.conv_dim, zba=layer.qkv_zba.shape[0] - self.conv_dim)
                 mixer = ("qkv", "out")
-            layer.quantize(self.quant, self.ops, *mixer, "gate_up", "down")
+            layer.quantize(self.quant, self.ops, *mixer, "gate_up", "down", **kw)
 
 
 def column_ranges(mask: torch.Tensor) -> torch.Tensor:
