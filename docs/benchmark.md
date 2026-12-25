@@ -7,6 +7,8 @@ English | [简体中文](benchmark.zh-CN.md)
 | `benchmarks/request_latency.py` | single-request latency of a model served in process, without network |
 | `benchmarks/robot_load.py` | latency with virtual robots over the network, against a running service |
 | `benchmarks/performance.py` | one row of the [performance table](performance.md): both of the above in the table's protocol |
+| `benchmarks/rt_calibrate.py` | pure Schema v2 JSON stage-timing and interference profiles (`xinfer/profiles/scheduler/`) |
+| `benchmarks/rt_eval.py` | FIFO vs DAG-RTOS fleet point, mixed-criticality, bursty overload, and CPU dispatch benchmarks ([guide](realtime_scheduler.md)) |
 
 Results stay outside Git.
 

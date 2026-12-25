@@ -2,7 +2,7 @@
 
 [English](wall_oss_1_0_nano_validation.md) | 简体中文
 
-下文首先列出 NVIDIA GeForce RTX 5090 上的 BF16 测量结果（11 月 13 日使用本仓库测得的单请求延迟与服务容量，以及更早的分阶段耗时和对照 BF16 采样器的精度检查），随后列出[昇腾 950DT](#昇腾-950dt) 上的 BF16 与 MXFP8 验证结果。见[性能总表](../performance.zh-CN.md)和[模型指南](wall_oss_1_0_nano.zh-CN.md)。
+下文首先列出 NVIDIA GeForce RTX 5090 上的 BF16 测量结果（11 月 13 日使用本仓库测得的单请求延迟与服务容量，以及更早的分阶段耗时和对照 BF16 采样器的精度检查），随后列出[昇腾 950DT](#昇腾-950dt) 上的 BF16、MXFP8 与 HiFP8 验证结果。见[性能总表](../performance.zh-CN.md)、[HiFP8 指南](../hifp8.zh-CN.md)和[模型指南](wall_oss_1_0_nano.zh-CN.md)。
 
 ## 单请求延迟与服务容量
 
@@ -45,11 +45,12 @@
 
 ## 昇腾 950DT
 
-在昇腾 950DT（`ascend950dt9582`，CANN 9.3.0、PyTorch 2.10.0、TorchNPU 与 `xinfer_kernels_ascend.so`）上使用 [wall_oss_1_0_nano.env](../../examples/ascend/wall_oss_1_0_nano.env) 和 [wall_oss_1_0_nano_mxfp8.env](../../examples/ascend/wall_oss_1_0_nano_mxfp8.env) 测得。闭环容量测试采用 CPU 图像预处理，每档 8 轮、每台机器人 80 次请求（剔除前 20 次）。
+在昇腾 950DT（`ascend950dt9582`，CANN 9.3.0、PyTorch 2.10.0、TorchNPU 与 `xinfer_kernels_ascend.so`，`H=16`）上使用 [wall_oss_1_0_nano.env](../../examples/ascend/wall_oss_1_0_nano.env)、[wall_oss_1_0_nano_mxfp8.env](../../examples/ascend/wall_oss_1_0_nano_mxfp8.env) 与 [wall_oss_1_0_nano_hifp8.env](../../examples/ascend/wall_oss_1_0_nano_hifp8.env)（带校准的逐张量静态 HiFP8：通过 `tools/quantize_hifp8.py` 完成 1D MSE 权重缩放、变精度余量平衡 Output-MSE 静态激活校准、门控代数 SwiGLU 通道均衡并开启 `quantize_attention=True` Cube 注意力）测得。单请求 DVPP 与 CPU P50 覆盖全部 216 条录制请求（在 `benchmarks/performance.py` 50 次子集上，HiFP8 为 `18.0 ms`、MXFP8 为 `18.4 ms`、BF16 为 `21.1 ms`）。闭环容量测试采用 DVPP 图像预处理（`"image_preprocess_device":"gpu"`），每档 8 轮、每台机器人 80 次请求（剔除前 20 次）。
 
 | 计算组合 | 视觉 | 预填充 | 动作 | 阶段合计 | DVPP P50 | CPU P50 | 容量（台） | 服务端 P50 / P95 | 峰值吞吐 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| BF16 | 4.52 ms | 8.72 ms | 5.51 ms | 18.75 ms | 20.6 ms | 36.0 ms | 15 | 129.1 / 164.5 ms | 84.5 req/s |
-| MXFP8（视觉、预填充） | 3.78 ms | 7.33 ms | 5.50 ms | 16.61 ms | 18.6 ms | 33.2 ms | 19 | 116.8 / 150.9 ms | 104.5 req/s |
+| BF16 | 4.47 ms | 6.74 ms | 5.48 ms | 16.69 ms | 23.7 ms | 38.4 ms | 14 | 84.6 / 137.7 ms | 79.8 req/s |
+| MXFP8（1×128，视觉、预填充） | 3.67 ms | 4.99 ms | 5.50 ms | 14.16 ms | 21.0 ms | 37.5 ms | 17 | 78.7 / 119.1 ms | 95.7 req/s |
+| 带校准的逐张量静态 HiFP8（+Cube 注意力） | 3.33 ms | 4.98 ms | 5.14 ms | 13.44 ms | 18.0 ms | 35.8 ms | 20 | 65.5 / 129.3 ms | 111.9 req/s |
 
-在对照 BF16 参考组合的精度门禁上，MXFP8 的相对 L2 差异为 0.032–0.072，`all_deterministic=True`，预热后零图捕获。
+在 40 条开源 LIBERO 轨迹上对照 BF16 参考，全三阶段 + Cube 注意力的带校准逐张量静态 HiFP8 与保留 BF16 动作专家的优化版 `MXFP8 (1×128, V+P)` 紧密对齐——解包 MAE（`0.05316` vs `0.04908`）、RMSE（`0.22589` vs `0.21775`）、相对 L2（`0.22640` vs `0.21825`）与余弦相似度（`0.97406` vs `0.97599`）差异极小，296 层平均激活 SQNR 超越 MXFP8（`31.58 dB` vs `31.47 dB`），满足完全确定性（`max_abs_diff = 0.0`、`captures_after_warmup == 0`）。对照优化版 AscendC SIMD + `FRACTAL_NZ` MXFP8 基线（`17` 台、`95.7 req/s`），带校准的逐张量静态 HiFP8 将 DVPP E2E 延迟再降 `-14.6%`（`18.0` vs `21.0 ms`），单卡实测拐点容量达 `20` 台机器人（`65.5 / 129.3 ms`）、峰值吞吐 `111.9 req/s`（较 BF16 `+40.2%`，较 MXFP8 `+16.9%` / `1.17×`，至 21 台零报错）。详见[昇腾 950DT HiFP8 技术报告](../ascend950dt_hifp8_report.zh-CN.md)。

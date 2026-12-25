@@ -118,6 +118,16 @@ def parse_args(argv=None):
     p.add_argument("--enforce-eager", action="store_true",
                    help="run every stage eagerly, without CUDA graphs (default: CUDA graphs where supported)")
     p.add_argument("--tuned", default="auto", help="'auto' (bundled table), 'none', or a tuned-table JSON path")
+    p.add_argument("--scheduler", choices=("realtime", "fifo"), default="realtime",
+                   help="scheduling policy: 'realtime' (DAG-RTOS, default) or 'fifo' (zero-wait FIFO)")
+    p.add_argument("--scheduler-profile", "--scheduler-config", dest="scheduler_profile", default=None,
+                   help="pure JSON execution profile path (auto-resolved by model/arch/quantization when omitted)")
+    p.add_argument("--default-budget-ms", type=float, default=150.0,
+                   help="fallback per-request response deadline budget in ms (default 150.0)")
+    p.add_argument("--schedule-trace-out", default=None,
+                   help="optional JSONL file path to write ScheduleTrace records on shutdown")
+    p.add_argument("--scheduler-overrides", default="{}",
+                   help="JSON object of RealtimePolicyConfig algorithm parameter overrides")
     p.add_argument("--resolved-config", default=None, help="write the resolved settings and sources to this JSON")
     p.add_argument("--dry-run", action="store_true", help="load the model, print the resolved configuration, exit")
     p.add_argument("--profile-dir", default=None,
@@ -136,6 +146,14 @@ def parse_args(argv=None):
             p.error(f"--{name.replace('_', '-')} must be finite and nonnegative")
     if args.capacity is not None and args.capacity < 1:
         p.error("--capacity must be positive")
+    if not 0 < args.default_budget_ms < float("inf"):
+        p.error("--default-budget-ms must be finite and positive")
+    try:
+        overrides = json.loads(args.scheduler_overrides)
+    except json.JSONDecodeError as exc:
+        p.error(f"--scheduler-overrides must be valid JSON: {exc}")
+    if not isinstance(overrides, dict):
+        p.error("--scheduler-overrides must be a JSON object")
     return args
 
 
@@ -246,6 +264,12 @@ def main(argv=None) -> None:
     # The views are decoded and resized in the frontends unless the model options say "gpu" (bitwise as the
     # reference services).
     model_options = apply_image_preprocess_device(json.loads(args.model_options), platform, default="cpu")
+    if "quantization_config" in model_options and "quantization" not in model_options:
+        from xinfer.models.layers.quantization.hifp8 import load_quantization_config
+
+        cfg = load_quantization_config(args.checkpoint, model_options["quantization_config"])
+        if cfg is not None and isinstance(cfg.get("quant_method"), str):
+            model_options["quantization"] = cfg["quant_method"]
     ops.registry.load_plugins()
     table = ops.registry.build_table(platform, backends=_op_backends(args.op_backends),
                                      reference_only=args.reference_ops)
@@ -258,11 +282,20 @@ def main(argv=None) -> None:
         stream_priorities=_per_stage(args.stream_priorities),
         max_running_requests=args.max_running_requests, max_queued_requests=args.max_queued_requests,
         per_robot_inflight=args.per_robot_inflight, cudagraphs=False if args.enforce_eager else None,
-        frontends=args.frontends, frontend_workers=args.frontend_workers, shm_buffers=args.shm_buffers)
-    quantization = model_options.get("quantization", "bf16")
+        frontends=args.frontends, frontend_workers=args.frontend_workers, shm_buffers=args.shm_buffers,
+        scheduler=args.scheduler, scheduler_profile=args.scheduler_profile,
+        default_budget_ms=args.default_budget_ms, schedule_trace_out=args.schedule_trace_out,
+        scheduler_overrides=json.loads(args.scheduler_overrides))
+    quantization = getattr(model, "quantization", None)
+    if quantization is None:
+        quantization = model_options.get("quantization")
+    if quantization is None and "quantization_config" in model_options:
+        quantization = model_options["quantization_config"]
+    if quantization is None:
+        quantization = "bf16"
     tuned = {"auto": True, "none": None}[args.tuned] if args.tuned in ("auto", "none") else load_tuned(args.tuned)
     resolved = resolve(model, platform, model_name=args.model,
-                       quantization=quantization if isinstance(quantization, str) else None,
+                       quantization=quantization,
                        explicit=explicit, tuned=tuned)
     logger.info("model loaded in %.1fs on %s; ops %s", time.perf_counter() - started, platform.name,
                 {r["op"]: f"{r['backend']}:{r['library']}" if r["library"] else r["backend"] for r in table.report()})
@@ -304,6 +337,8 @@ def main(argv=None) -> None:
     options["metrics"] = engine_metrics is not None
     options["info"] = dict(_model_info(args, model, platform, quantization), capacity=args.capacity)
     options["request_timeout"] = args.request_timeout
+    options["scheduler"] = resolved.value("scheduler")
+    options["default_budget_ms"] = resolved.value("default_budget_ms")
     reader = ShmReader(register_cuda=platform.is_cuda)
     reader_lock = threading.Lock()
     ready = threading.Semaphore(0)
@@ -350,16 +385,30 @@ def main(argv=None) -> None:
 
         while True:
             try:
-                kind, request_id, robot, packed = pipe.recv()
+                raw_msg = pipe.recv()
             except (EOFError, OSError):
                 return
+            if len(raw_msg) == 5:
+                kind, request_id, robot, packed, meta = raw_msg
+            else:
+                kind, request_id, robot, packed = raw_msg
+                meta = None
             if kind == "ready":
                 ready.release()
+                continue
+            if kind == "disconnect":
+                engine.disconnect_robot(robot)
                 continue
             try:
                 with reader_lock:
                     tensors = reader.unpack(packed)
-                future = engine.submit(PreparedRequest(tensors), robot=robot)
+                submit_kwargs = {}
+                if isinstance(meta, dict):
+                    if meta.get("received_at") is not None:
+                        submit_kwargs["arrival_s"] = meta["received_at"]
+                    if meta.get("budget_ms") is not None:
+                        submit_kwargs["budget_ms"] = meta["budget_ms"]
+                future = engine.submit(PreparedRequest(tensors), robot=robot, **submit_kwargs)
             except Exception as exc:  # noqa: BLE001
                 with send_lock:
                     pipe.send((request_id, INTERNAL_ERROR, repr(exc)))

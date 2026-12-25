@@ -54,6 +54,11 @@ class Policy:
         cudagraphs: bool | CUDAGraphConfig | None = None,
         stream_priorities: Mapping[str, int] | None = None,
         image_preprocess_device: str | None = None,
+        scheduler: str | None = None,
+        scheduler_profile: str | None = None,
+        default_budget_ms: float | None = None,
+        schedule_trace_out: str | None = None,
+        scheduler_overrides: Mapping[str, Any] | None = None,
         **model_options: Any,
     ):
         """Load ``model`` from ``checkpoint`` and build its engine.
@@ -94,6 +99,12 @@ class Policy:
         model_cls = get_model_class(model)
         model_options = apply_image_preprocess_device(
             {**model_options, "image_preprocess_device": image_preprocess_device}, self.platform)
+        if "quantization_config" in model_options and "quantization" not in model_options:
+            from xinfer.models.layers.quantization.hifp8 import load_quantization_config
+
+            cfg = load_quantization_config(checkpoint, model_options["quantization_config"])
+            if cfg is not None and isinstance(cfg.get("quant_method"), str):
+                model_options["quantization"] = cfg["quant_method"]
         with ops.use_ops(self.op_table):
             self.model = model_cls.from_checkpoint(
                 checkpoint, device=self.platform.device, ops=self.op_table, **model_options
@@ -104,12 +115,25 @@ class Policy:
         self._prepare = connect(self.model.input_processor())
         try:
             self._finish = self.model.output_processor()
-            quantization = getattr(self.model, "quantization", model_options.get("quantization", "bf16"))
+            quantization = getattr(self.model, "quantization", None)
+            if quantization is None:
+                quantization = model_options.get("quantization")
+            if quantization is None and "quantization_config" in model_options:
+                quantization = model_options["quantization_config"]
+            if quantization is None:
+                quantization = "bf16"
             self.resolved = _engine_factory.resolve_config(
                 self.model, self.platform, model_name=model,
-                quantization=quantization if isinstance(quantization, str) else None,
-                explicit=ExplicitSettings(cudagraphs=None if cudagraphs is None else bool(cudagraphs),
-                                          stream_priorities=stream_priorities or {}))
+                quantization=quantization,
+                explicit=ExplicitSettings(
+                    cudagraphs=None if cudagraphs is None else bool(cudagraphs),
+                    stream_priorities=stream_priorities or {},
+                    scheduler=scheduler,
+                    scheduler_profile=scheduler_profile,
+                    default_budget_ms=default_budget_ms,
+                    schedule_trace_out=schedule_trace_out,
+                    scheduler_overrides=scheduler_overrides or {},
+                ))
             graph_policy = cudagraphs if isinstance(cudagraphs, CUDAGraphConfig) else None
             self.engine = _engine_factory.create_engine(self.platform, self.model,
                                                         self.resolved.engine_config(graph_policy))

@@ -1,0 +1,132 @@
+{
+  "schema_version": 2,
+  "target": {
+    "model": "wall-oss-1.0-nano",
+    "arch": "sm120",
+    "device_type": "cuda",
+    "quantization": "mxfp8",
+    "device_name": "NVIDIA GeForce RTX 5090",
+    "compute_units": 170,
+    "hw_stream_priorities": true
+  },
+  "measured": {
+    "method": "benchmarks/rt_calibrate.py",
+    "commit": "645b0b2",
+    "date": "2026-12-25",
+    "timestamp_utc": "2026-12-25T12:45:24.758267+00:00",
+    "iters": 40,
+    "evidence": "sm120 mxfp8 graphed"
+  },
+  "stages": {
+    "vision": {
+      "timings_ms": {
+        "1": {
+          "p50": 1.8814,
+          "p95": 1.888,
+          "p99": 1.8912,
+          "mean": 1.8824,
+          "cv": 0.00186
+        }
+      }
+    },
+    "prefill": {
+      "timings_ms": {
+        "1": {
+          "p50": 4.2758,
+          "p95": 4.3116,
+          "p99": 4.3156,
+          "mean": 4.2738,
+          "cv": 0.00588
+        }
+      }
+    },
+    "action": {
+      "timings_ms": {
+        "1": {
+          "p50": 2.1432,
+          "p95": 2.1473,
+          "p99": 2.1611,
+          "mean": 2.1435,
+          "cv": 0.00224
+        },
+        "2": {
+          "p50": 2.49,
+          "p95": 2.4932,
+          "p99": 2.5034,
+          "mean": 2.49,
+          "cv": 0.00165
+        },
+        "3": {
+          "p50": 3.0941,
+          "p95": 3.0999,
+          "p99": 3.1011,
+          "mean": 3.0937,
+          "cv": 0.00113
+        },
+        "4": {
+          "p50": 3.3807,
+          "p95": 3.3844,
+          "p99": 3.3937,
+          "mean": 3.3813,
+          "cv": 0.00094
+        }
+      }
+    }
+  },
+  "interference_matrix": {
+    "vision||vision": {
+      "p50": 2.9654,
+      "p95": 3.0772,
+      "p99": 3.0865,
+      "alpha": 1.5762
+    },
+    "vision||prefill": {
+      "p50": 4.0833,
+      "p95": 4.1155,
+      "p99": 4.1219,
+      "alpha": 2.1704
+    },
+    "vision||action": {
+      "p50": 2.3462,
+      "p95": 2.3984,
+      "p99": 2.4094,
+      "alpha": 1.2471
+    },
+    "prefill||vision": {
+      "p50": 6.0309,
+      "p95": 6.2113,
+      "p99": 6.2282,
+      "alpha": 1.4105
+    },
+    "prefill||prefill": {
+      "p50": 7.4469,
+      "p95": 7.5625,
+      "p99": 7.5662,
+      "alpha": 1.7416
+    },
+    "prefill||action": {
+      "p50": 5.4628,
+      "p95": 5.5423,
+      "p99": 5.5632,
+      "alpha": 1.2776
+    },
+    "action||vision": {
+      "p50": 3.7514,
+      "p95": 3.8146,
+      "p99": 3.832,
+      "alpha": 1.7503
+    },
+    "action||prefill": {
+      "p50": 3.7285,
+      "p95": 3.753,
+      "p99": 3.755,
+      "alpha": 1.7397
+    },
+    "action||action": {
+      "p50": 2.4224,
+      "p95": 2.4276,
+      "p99": 2.4277,
+      "alpha": 1.1303
+    }
+  }
+}

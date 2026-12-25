@@ -1,0 +1,138 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 510" width="1080" height="510">
+  <defs>
+    <style>
+      .bg { fill: #ffffff; }
+      .title { font: 700 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+      .sub { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #475569; }
+      .h2 { font: 700 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+      .lbl { font: 600 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #1e293b; }
+      .txt { font: 400 10.2px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #334155; }
+      .mono { font: 500 9.8px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #0f172a; }
+      .small { font: 400 9.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #64748b; }
+      .badge { font: 700 10px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #ffffff; }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 8.5 5 L 0 8.8 z" fill="#475569" style="fill: #475569;"/>
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 8.5 5 L 0 8.8 z" fill="#1d4ed8" style="fill: #1d4ed8;"/>
+    </marker>
+    <marker id="arrowTeal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 8.5 5 L 0 8.8 z" fill="#0f766e" style="fill: #0f766e;"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1080" height="510" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" style="fill: #ffffff; stroke: #e2e8f0;"/>
+  <text x="24" y="32" class="title" fill="#0f172a" style="fill: #0f172a;">Figure 1. Unified Four-Plane Scheduler Architecture (FIFO &amp; DAG-RTOS Across All Architectures × Models × Precisions)</text>
+  <text x="24" y="51" class="sub" fill="#475569" style="fill: #475569;">Strict decoupling of pure measured JSON profiles, dimensionless algorithms/policies, policy-agnostic dispatch mechanism, and hardware calibration tools</text>
+
+  <!-- Plane 1: Pure JSON Profiles -->
+  <rect x="24" y="70" width="242" height="352" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5" style="fill: #f8fafc; stroke: #cbd5e1;"/>
+  <rect x="24" y="70" width="242" height="30" rx="8" fill="#0f766e" style="fill: #0f766e;"/>
+  <text x="36" y="89" class="badge" fill="#ffffff" style="fill: #ffffff;">PLANE 1 · PURE JSON PROFILES (v2)</text>
+
+  <text x="36" y="118" class="mono" fill="#0f172a" style="fill: #0f172a;">xinfer/profiles/scheduler/</text>
+  <text x="36" y="132" class="mono" fill="#0f766e" style="fill: #0f766e;">  &lt;model&gt;/&lt;arch&gt;-&lt;quant&gt;.json</text>
+
+  <rect x="34" y="144" width="222" height="108" rx="6" fill="#ffffff" stroke="#99f6e4" stroke-width="1.2" style="fill: #ffffff; stroke: #99f6e4;"/>
+  <text x="44" y="162" class="lbl" fill="#0f766e" style="fill: #0f766e;">Strictly Measured Data Only</text>
+  <text x="44" y="178" class="txt" fill="#334155" style="fill: #334155;">• target: model, arch, quant, CUs</text>
+  <text x="44" y="193" class="txt" fill="#334155" style="fill: #334155;">• stages: C(v, B) p50/p95/p99/CV</text>
+  <text x="44" y="208" class="txt" fill="#334155" style="fill: #334155;">• interference_matrix: I(u||v), α</text>
+  <text x="44" y="223" class="txt" fill="#334155" style="fill: #334155;">• Zero PyYAML · Zero policy knobs</text>
+  <text x="44" y="238" class="txt" fill="#b91c1c" style="fill: #b91c1c;">• Rejects unknown/override keys</text>
+
+  <rect x="34" y="262" width="222" height="148" rx="6" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2" style="fill: #ffffff; stroke: #cbd5e1;"/>
+  <text x="44" y="280" class="lbl" fill="#1e293b" style="fill: #1e293b;">10 Bundled Calibrated Profiles</text>
+  <text x="44" y="297" class="mono" fill="#1d4ed8" style="fill: #1d4ed8;">RTX 5090 (sm120):</text>
+  <text x="44" y="311" class="txt" fill="#334155" style="fill: #334155;">  1.0-Nano: bf16, mxfp8, nvfp4</text>
+  <text x="44" y="325" class="txt" fill="#334155" style="fill: #334155;">  0.5:      bf16</text>
+  <text x="44" y="344" class="mono" fill="#0f766e" style="fill: #0f766e;">Ascend 950DT (ascend950dt9582):</text>
+  <text x="44" y="358" class="txt" fill="#334155" style="fill: #334155;">  1.0-Nano: bf16, mxfp8, hifp8</text>
+  <text x="44" y="372" class="txt" fill="#334155" style="fill: #334155;">  0.5:      bf16, mxfp8, hifp8</text>
+  <text x="44" y="394" class="small" fill="#64748b" style="fill: #64748b;">Unseen tuples → online EWMA fallback</text>
+
+  <!-- Plane 2: Unified Policy & DAG Math -->
+  <rect x="294" y="70" width="356" height="352" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5" style="fill: #f8fafc; stroke: #cbd5e1;"/>
+  <rect x="294" y="70" width="356" height="30" rx="8" fill="#1d4ed8" style="fill: #1d4ed8;"/>
+  <text x="306" y="89" class="badge" fill="#ffffff" style="fill: #ffffff;">PLANE 2 · WEIGHTED TaskDAG &amp; UNIFIED POLICIES</text>
+
+  <rect x="306" y="112" width="332" height="74" rx="6" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2" style="fill: #eff6ff; stroke: #93c5fd;"/>
+  <text x="316" y="130" class="lbl" fill="#1d4ed8" style="fill: #1d4ed8;">TaskDAG G = (V, E, C, I)  [xinfer/engine/scheduler/dag.py]</text>
+  <text x="316" y="146" class="txt" fill="#1e293b" style="fill: #1e293b;">• Binds arbitrary StageGraph + ExecutionProfile + online EWMA</text>
+  <text x="316" y="161" class="txt" fill="#1e293b" style="fill: #1e293b;">• O(1) cached GraphRegime: κ_v, superadditivity, Pareto batching</text>
+  <text x="316" y="176" class="txt" fill="#1e293b" style="fill: #1e293b;">• Zero hardcoded stage, model, architecture, or precision names</text>
+
+  <!-- Policy Protocol Box -->
+  <rect x="306" y="196" width="332" height="34" rx="6" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.3" style="fill: #ffffff; stroke: #1d4ed8;"/>
+  <text x="316" y="217" class="mono" fill="#1d4ed8" style="fill: #1d4ed8;">SchedulerPolicy: admit() · decide_dispatch() · tier()</text>
+
+  <!-- FifoPolicy -->
+  <rect x="306" y="242" width="154" height="168" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1.3" style="fill: #ffffff; stroke: #94a3b8;"/>
+  <rect x="306" y="242" width="154" height="24" rx="6" fill="#475569" style="fill: #475569;"/>
+  <text x="316" y="258" class="badge" fill="#ffffff" style="fill: #ffffff;">FifoPolicy (fifo.py)</text>
+  <text x="316" y="282" class="txt" fill="#334155" style="fill: #334155;">• O(1) FIFO admission</text>
+  <text x="316" y="298" class="txt" fill="#334155" style="fill: #334155;">• Reverse-topo drain</text>
+  <text x="316" y="314" class="txt" fill="#334155" style="fill: #334155;">• Zero-wait batching</text>
+  <text x="316" y="330" class="txt" fill="#334155" style="fill: #334155;">• No ActiveLedger cost</text>
+  <text x="316" y="346" class="txt" fill="#334155" style="fill: #334155;">• Works on CPU/CUDA/</text>
+  <text x="316" y="360" class="txt" fill="#334155" style="fill: #334155;">  Ascend/RPU identically</text>
+  <text x="316" y="388" class="mono" fill="#0f766e" style="fill: #0f766e;">P50: 1.6–2.4 µs/tick</text>
+
+  <!-- RealtimeDAGPolicy -->
+  <rect x="470" y="242" width="168" height="168" rx="6" fill="#ffffff" stroke="#2563eb" stroke-width="1.3" style="fill: #ffffff; stroke: #2563eb;"/>
+  <rect x="470" y="242" width="168" height="24" rx="6" fill="#2563eb" style="fill: #2563eb;"/>
+  <text x="478" y="258" class="badge" fill="#ffffff" style="fill: #ffffff;">RealtimeDAGPolicy</text>
+  <text x="478" y="282" class="txt" fill="#334155" style="fill: #334155;">• EDF + progress drain</text>
+  <text x="478" y="298" class="txt" fill="#334155" style="fill: #334155;">• Pareto batch-vs-par</text>
+  <text x="478" y="314" class="txt" fill="#334155" style="fill: #334155;">• Shared-slack RTA</text>
+  <text x="478" y="330" class="txt" fill="#334155" style="fill: #334155;">• Phase blocking guard</text>
+  <text x="478" y="346" class="txt" fill="#334155" style="fill: #334155;">• N=1 fastpath + holds</text>
+  <text x="478" y="362" class="txt" fill="#334155" style="fill: #334155;">• Dimensionless config</text>
+  <text x="478" y="388" class="mono" fill="#1d4ed8" style="fill: #1d4ed8;">P50: 4.7–22.4 µs/tick</text>
+
+  <!-- Plane 3: Dispatch Mechanism -->
+  <rect x="678" y="70" width="378" height="352" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5" style="fill: #f8fafc; stroke: #cbd5e1;"/>
+  <rect x="678" y="70" width="378" height="30" rx="8" fill="#7c3aed" style="fill: #7c3aed;"/>
+  <text x="690" y="89" class="badge" fill="#ffffff" style="fill: #ffffff;">PLANE 3 · POLICY-AGNOSTIC DISPATCH MECHANISM</text>
+
+  <rect x="690" y="112" width="354" height="148" rx="6" fill="#ffffff" stroke="#c4b5fd" stroke-width="1.2" style="fill: #ffffff; stroke: #c4b5fd;"/>
+  <text x="700" y="130" class="lbl" fill="#6d28d9" style="fill: #6d28d9;">DispatchKernel  [xinfer/engine/scheduler/kernel.py]</text>
+  <text x="700" y="148" class="txt" fill="#334155" style="fill: #334155;">• IngressQueue: FIFO deque (fifo) or EDF min-heap (realtime)</text>
+  <text x="700" y="164" class="txt" fill="#334155" style="fill: #334155;">• VertexRunQueue: non-blocking device-event dependency gating</text>
+  <text x="700" y="180" class="txt" fill="#334155" style="fill: #334155;">• ActiveLedger: continuous-progress interference &amp; RTA check</text>
+  <text x="700" y="196" class="txt" fill="#334155" style="fill: #334155;">• WakeupMultiplexer: deadline-aligned sleep (zero GIL spin)</text>
+  <text x="700" y="212" class="txt" fill="#334155" style="fill: #334155;">• ScheduleTrace: thread-safe JSONL + HW event timeline log</text>
+  <text x="700" y="232" class="small" fill="#64748b" style="fill: #64748b;">Shared identically by Engine._step() for both fifo &amp; realtime</text>
+  <text x="700" y="246" class="small" fill="#64748b" style="fill: #64748b;">Zero duplicate scheduler branches in Engine core</text>
+
+  <rect x="690" y="270" width="354" height="140" rx="6" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2" style="fill: #ffffff; stroke: #cbd5e1;"/>
+  <text x="700" y="288" class="lbl" fill="#1e293b" style="fill: #1e293b;">Engine Execution &amp; Platform Lowering</text>
+  <text x="700" y="306" class="txt" fill="#334155" style="fill: #334155;">• Direct static-buffer merge (zero-copy into graph pool slots)</text>
+  <text x="700" y="322" class="txt" fill="#334155" style="fill: #334155;">• Single pinned D2H batch copy + composite _CompletionFence</text>
+  <text x="700" y="338" class="txt" fill="#334155" style="fill: #334155;">• Shape-bucketed batched GPU JPEG + B=1..4 actions</text>
+  <text x="700" y="358" class="mono" fill="#6d28d9" style="fill: #6d28d9;">Logical tier ("high"/"normal") → Platform stream:</text>
+  <text x="700" y="374" class="txt" fill="#334155" style="fill: #334155;">  CUDA sm120: HW prio [-1, 0] · Ascend 950DT: 0 (no HW prio)</text>
+  <text x="700" y="390" class="txt" fill="#334155" style="fill: #334155;">  CPU / RPU: logical fallback · Zero C++/CUDA/NPU kernel rebuilds</text>
+
+  <!-- Plane 4: Measurement & Calibration Bar -->
+  <rect x="24" y="438" width="1032" height="54" rx="8" fill="#fefce8" stroke="#eab308" stroke-width="1.3" style="fill: #fefce8; stroke: #eab308;"/>
+  <rect x="24" y="438" width="236" height="54" rx="8" fill="#ca8a04" style="fill: #ca8a04;"/>
+  <text x="38" y="462" class="badge" fill="#ffffff" style="fill: #ffffff;">PLANE 4 · MEASUREMENT &amp; BENCH</text>
+  <text x="38" y="478" class="small" fill="#fef9c3" style="fill: #fef9c3;">Zero policy tuning in profiles</text>
+
+  <text x="276" y="460" class="mono" fill="#0f172a" style="fill: #0f172a;">benchmarks/rt_calibrate.py</text>
+  <text x="276" y="478" class="txt" fill="#475569" style="fill: #475569;">Disjoint-stream graph SOLO + INTERF → JSON v2</text>
+
+  <text x="560" y="460" class="mono" fill="#0f172a" style="fill: #0f172a;">benchmarks/rt_eval.py</text>
+  <text x="560" y="478" class="txt" fill="#475569" style="fill: #475569;">Point, heterog, bursty &amp; CPU µs microbench</text>
+
+  <text x="812" y="460" class="mono" fill="#0f172a" style="fill: #0f172a;">tools/rt_timeline_compare.py</text>
+  <text x="812" y="478" class="txt" fill="#475569" style="fill: #475569;">Theory DAG sim vs HW ScheduleTrace MAE</text>
+
+  <!-- Arrows -->
+  <line x1="266" y1="150" x2="294" y2="150" stroke="#0f766e" stroke-width="2" marker-end="url(#arrowTeal)" style="stroke: #0f766e;"/>
+  <line x1="650" y1="213" x2="678" y2="213" stroke="#1d4ed8" stroke-width="2" marker-end="url(#arrowBlue)" style="stroke: #1d4ed8;"/>
+  <path d="M 380 438 L 380 426 L 145 426 L 145 422" fill="none" stroke="#ca8a04" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#arrow)" style="fill: none; stroke: #ca8a04;"/>
+  <path d="M 920 422 L 920 438" fill="none" stroke="#6d28d9" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#arrow)" style="fill: none; stroke: #6d28d9;"/>
+</svg>

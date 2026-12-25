@@ -30,6 +30,7 @@ from typing import Any
 from xinfer.config.tuned import TunedTable, find_tuned
 from xinfer.engine.core import EngineConfig
 from xinfer.engine.cudagraph import CUDAGraphConfig
+from xinfer.engine.scheduler import SCHEDULER_KINDS, ExecutionProfile, find_profile, load_profile
 
 DEFAULT_LANES = 2  # per stage, without a tuned value
 DEFAULT_MAX_RUNNING_REQUESTS = 32
@@ -41,6 +42,8 @@ DEFAULT_FRONTENDS = 2
 # connections' requests at once (docs/configuration.md).
 DEFAULT_FRONTEND_WORKERS = 4
 DEFAULT_FINAL_STAGE_PRIORITY = -1  # one level above ordinary streams, bounded by the runtime's reported range
+DEFAULT_SCHEDULER = "fifo"
+DEFAULT_BUDGET_MS = 150.0
 
 
 @dataclass(frozen=True)
@@ -87,6 +90,11 @@ class ExplicitSettings:
     frontend_workers: int | None = None
     shm_buffers: int | None = None
     stream_priorities: Mapping[str, int] = field(default_factory=dict)
+    scheduler: str | None = None
+    scheduler_profile: str | Path | ExecutionProfile | None = None
+    default_budget_ms: float | None = None
+    schedule_trace_out: str | None = None
+    scheduler_overrides: Mapping[str, Any] = field(default_factory=dict)
 
 
 class ConfigError(ValueError):
@@ -109,6 +117,11 @@ class ResolvedConfig:
     settings: dict[str, Setting]
     stages: tuple[str, ...]
     tuned: TunedTable | None = None
+    model_name: str | None = None
+    quantization: Any = None
+    scheduler_profile: ExecutionProfile | None = None
+    schedule_trace_out: str | None = None
+    scheduler_overrides: Mapping[str, Any] = field(default_factory=dict)
 
     def value(self, name: str) -> Any:
         """Return the value of setting ``name`` (``KeyError`` if there is none)."""
@@ -123,9 +136,14 @@ class ResolvedConfig:
 
         Returns:
             An ``EngineConfig`` with lanes per stage, ``max_batch`` per stage set to the largest resolved
-            batch size, the request limits and the graph policy (``None`` for eager execution).
+            batch size, the request limits, scheduler settings, and the graph policy (``None`` for eager execution).
         """
         value = self.value
+        sched = value("scheduler") if "scheduler" in self.settings else DEFAULT_SCHEDULER
+        budget_ms = value("default_budget_ms") if "default_budget_ms" in self.settings else DEFAULT_BUDGET_MS
+        prof: str | Path | ExecutionProfile | None = self.scheduler_profile
+        if prof is None and "scheduler_profile" in self.settings:
+            prof = value("scheduler_profile")
         return EngineConfig(
             lanes={s: value(f"lanes.{s}") for s in self.stages},
             stream_priorities={s: value(f"stream_priorities.{s}") for s in self.stages},
@@ -134,6 +152,13 @@ class ResolvedConfig:
             max_queued_requests=value("max_queued_requests"),
             per_robot_inflight=value("per_robot_inflight"),
             cudagraphs=(cudagraph_config or CUDAGraphConfig()) if value("cudagraphs") else None,
+            scheduler=sched,
+            scheduler_profile=prof,
+            default_budget_ms=float(budget_ms),
+            schedule_trace_out=self.schedule_trace_out,
+            scheduler_overrides=dict(self.scheduler_overrides),
+            model_name=self.model_name,
+            quantization=self.quantization,
         )
 
     def rows(self) -> list[dict]:
@@ -241,7 +266,7 @@ def apply_image_preprocess_device(model_options: Mapping[str, Any], platform,
     return options
 
 
-def resolve(model, platform, *, model_name: str, quantization: str | None = None,
+def resolve(model, platform, *, model_name: str, quantization: Any = None,
             explicit: ExplicitSettings | None = None, cpus: int | None = None,
             tuned: TunedTable | None | bool = True) -> ResolvedConfig:
     """Resolve the runtime settings of one engine process for ``model`` on ``platform``.
@@ -290,7 +315,8 @@ def resolve(model, platform, *, model_name: str, quantization: str | None = None
     for name, spec in model.shape_buckets().items():
         out[f"shape_buckets.{name}"] = Setting(asdict(spec), "model:bucket policy")
     if tuned is True:
-        tuned = find_tuned(model_name, platform.capabilities.arch, quantization)
+        tuned = find_tuned(model_name, platform.capabilities.arch,
+                           quantization if isinstance(quantization, str) else None)
     tuned = tuned or None
 
     def chosen(name, value, default, source="default"):
@@ -303,6 +329,49 @@ def resolve(model, platform, *, model_name: str, quantization: str | None = None
                                          DEFAULT_MAX_RUNNING_REQUESTS)
     out["max_queued_requests"] = chosen("max_queued_requests", explicit.max_queued_requests,
                                         DEFAULT_MAX_QUEUED_REQUESTS)
+
+    if explicit.scheduler is not None:
+        sched = str(explicit.scheduler).strip().lower()
+        if sched not in SCHEDULER_KINDS:
+            raise ConfigError(f"unknown scheduler {explicit.scheduler!r}; expected one of {SCHEDULER_KINDS}")
+        out["scheduler"] = Setting(sched, "explicit")
+    else:
+        sched = DEFAULT_SCHEDULER
+        out["scheduler"] = Setting(sched, "default")
+
+    if explicit.default_budget_ms is not None:
+        bms = float(explicit.default_budget_ms)
+        if not math.isfinite(bms) or bms <= 0.0:
+            raise ConfigError(f"default_budget_ms must be finite and positive, got {explicit.default_budget_ms!r}")
+        out["default_budget_ms"] = Setting(bms, "explicit")
+    else:
+        out["default_budget_ms"] = Setting(DEFAULT_BUDGET_MS, "default")
+
+    loaded_profile: ExecutionProfile | None = None
+    if explicit.scheduler_profile is not None:
+        if isinstance(explicit.scheduler_profile, ExecutionProfile):
+            loaded_profile = explicit.scheduler_profile
+            out["scheduler_profile"] = Setting(loaded_profile.name, "explicit")
+        else:
+            p = Path(explicit.scheduler_profile)
+            if not p.is_file():
+                raise ConfigError(f"scheduler execution profile not found: {p}")
+            try:
+                loaded_profile = load_profile(p)
+            except (OSError, ValueError) as exc:
+                raise ConfigError(f"invalid scheduler execution profile {p}: {exc}") from exc
+            out["scheduler_profile"] = Setting(str(p), "explicit")
+    elif sched == "realtime":
+        found_path = (
+            find_profile(model_name, platform.capabilities.arch, quantization)
+            if quantization is not None
+            else None
+        )
+        if found_path is not None and found_path.is_file():
+            loaded_profile = load_profile(found_path)
+            out["scheduler_profile"] = Setting(loaded_profile.name, loaded_profile.source)
+        else:
+            out["scheduler_profile"] = Setting(None, "online:ewma")
 
     unknown = (set(explicit.lanes) | set(explicit.max_batch) | set(explicit.stream_priorities)) - set(stages)
     if unknown:
@@ -324,8 +393,7 @@ def resolve(model, platform, *, model_name: str, quantization: str | None = None
     for stage in stages:
         if stage not in explicit.stream_priorities:
             final = priorities and not model.stage_graph.consumers(stage)
-            default_priority = (max(bounds[0], min(DEFAULT_FINAL_STAGE_PRIORITY, bounds[1]))
-                                if final and bounds is not None else 0)
+            default_priority = platform.capabilities.lower_stage_priority("high" if final else "normal")
             out[f"stream_priorities.{stage}"] = Setting(
                 default_priority, "default:final stage" if final and default_priority != 0 else "default")
             continue
@@ -338,6 +406,7 @@ def resolve(model, platform, *, model_name: str, quantization: str | None = None
             raise ConfigError(f"stream_priorities.{stage}={priority} is outside {platform.name}'s range {bounds}")
         out[f"stream_priorities.{stage}"] = Setting(priority, "explicit")
 
+    default_batches = getattr(capabilities, "default_batch_sizes", {}) or {}
     for stage in stages:
         allowed = sorted(set(capabilities.batch_sizes.get(stage, (1,))) | {1})
         if stage in explicit.max_batch:
@@ -345,6 +414,14 @@ def resolve(model, platform, *, model_name: str, quantization: str | None = None
             if limit > allowed[-1]:
                 raise ConfigError(f"stage {stage} supports batch sizes {allowed}, not {limit}")
             out[f"batch_sizes.{stage}"] = Setting([b for b in allowed if b <= limit], "explicit")
+        elif sched != "realtime" and tuned is not None and stage in tuned.max_batch:
+            limit = _positive(f"tuned max_batch.{stage}", tuned.max_batch[stage])
+            if limit > allowed[-1]:
+                raise ConfigError(f"stage {stage} supports batch sizes {allowed}, not {limit}")
+            out[f"batch_sizes.{stage}"] = Setting([b for b in allowed if b <= limit], tuned.source)
+        elif sched != "realtime" and stage in default_batches:
+            default_allowed = sorted((set(default_batches[stage]) & set(allowed)) | {1})
+            out[f"batch_sizes.{stage}"] = Setting(default_allowed, "model:default sizes")
         elif allowed == [1]:
             out[f"batch_sizes.{stage}"] = Setting([1], "model:declares B1 only")
         else:
@@ -369,4 +446,13 @@ def resolve(model, platform, *, model_name: str, quantization: str | None = None
     per_frontend = math.ceil(out["max_running_requests"].value / out["frontends"].value)
     out["shm_buffers"] = chosen("shm_buffers", explicit.shm_buffers, per_frontend,
                                 "default:one per running request")
-    return ResolvedConfig(out, stages, tuned)
+    return ResolvedConfig(
+        out,
+        stages,
+        tuned,
+        model_name=model_name,
+        quantization=quantization,
+        scheduler_profile=loaded_profile,
+        schedule_trace_out=explicit.schedule_trace_out,
+        scheduler_overrides=dict(explicit.scheduler_overrides),
+    )

@@ -7,6 +7,8 @@
 | `benchmarks/request_latency.py` | 进程内服务的模型的单请求时延，不经过网络 |
 | `benchmarks/robot_load.py` | 虚拟机器人经网络对运行中的服务测得的时延 |
 | `benchmarks/performance.py` | [性能表](performance.zh-CN.md)中的一行：按该表的口径运行上面两项 |
+| `benchmarks/rt_calibrate.py` | 纯 Schema v2 JSON 阶段耗时与并发干扰画像校准（`xinfer/profiles/scheduler/`） |
+| `benchmarks/rt_eval.py` | FIFO 与 DAG-RTOS 并发点、混合关键性、突发过载及 CPU 派发微基准评测（[指南](realtime_scheduler.zh-CN.md)） |
 
 结果不纳入 Git。
 

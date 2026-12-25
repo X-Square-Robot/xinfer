@@ -13,12 +13,26 @@ from typing import Any, ClassVar
 import torch
 from torch import nn
 
-from xinfer.models.layers.basic import _meta_param
-from xinfer.models.layers.quantization import QuantConfig, quant_config
+from xinfer.models.layers.basic import Linear, _meta_param
+from xinfer.models.layers.quantization import (
+    QuantConfig,
+    Unquantized,
+    process_weights,
+    quant_config,
+    use_quant,
+)
+from xinfer.models.layers.quantization.hifp8 import (
+    ALLOWED_HIFP8_OPTIONS,
+    HiFP8,
+    load_quantization_config,
+    normalize_hifp8_config,
+    resolve_prequantized_config,
+)
 from xinfer.models.layers.image_pack import ImagePack
 from xinfer.models.layers.qwen3_5 import ActionLayer, AdaptiveRMSNorm, PrefillLayer, prompt_keep_mask
 from xinfer.models.layers.vision.qwen3_5_vit import Qwen35VisionTower
 from xinfer.loader import SafetensorsCheckpoint, Source, load_mapped
+from xinfer.loader.hifp8 import prepare_prequantized_targets
 from xinfer.models.interface import HandoffSpec, OutputSpec, Stage, StageGraph, TensorSpec, VLAModel
 from xinfer.models.processing import view_inputs
 from xinfer.models.wallx.optimized import QUANT_METHODS, OptimizedPrefill, OptimizedVision
@@ -27,12 +41,19 @@ from xinfer.ops import active_ops, use_ops
 
 DTYPE = torch.bfloat16
 NUMERICS = ("optimized", "reference")
-QUANT_GROUPS = ("vision", "prefill")  # stages whose GEMMs may run quantized
+QUANT_GROUPS = ("vision", "prefill")  # stages whose GEMMs may run quantized in mxfp8/nvfp4
+QUANT_GROUPS_ALL = ("vision", "prefill", "action")
+# Calibrated Per-Tensor Static HiFP8 preset: Prefill and Action enable HiFP8 Cube Attention
+# (QK-Norm keeps softmax logits bounded), while Vision attention stays on BF16 FIA V5.
 QUANT_PRESETS = {
     "bf16": QuantConfig(),
     "mxfp8": QuantConfig(groups={group: "mxfp8" for group in QUANT_GROUPS}),
     # the Wall-X NVFP4 recipe: amax weight scales in the ViT, MSE weight scales with a global scale in the prompt stream
     "nvfp4": QuantConfig(groups={"vision": "nvfp4", "prefill": "nvfp4_mse"}),
+    "hifp8": QuantConfig(
+        groups={"vision": "hifp8", "prefill": "hifp8", "action": "hifp8"},
+        options={"hifp8": {"quantize_attention": True}},
+    ),
 }
 
 
@@ -112,12 +133,14 @@ class WallXQwen35(VLAModel, nn.Module):
     config_class: ClassVar[type]
 
     def __init__(self, config, checkpoint=None, *, embedding_rows: int, processing=None,
-                 numerics: str = "optimized", quant=None):
+                 numerics: str = "optimized", quant=None, hf8_opts: dict | None = None):
         nn.Module.__init__(self)
         quant = dict(quant or {})
+        self._quant_groups = quant
+        self._hf8_opts = dict(hf8_opts or {})
         if numerics not in NUMERICS:
             raise ValueError(f"numerics must be one of {NUMERICS}, got {numerics!r}")
-        if quant and numerics != "optimized":
+        if quant and numerics != "optimized" and "hifp8" not in quant.values():
             raise ValueError("quantized GEMMs need numerics='optimized'")
         self.config, self.checkpoint, self.processing, self.numerics = config, checkpoint, processing, numerics
         g = self.geometry
@@ -129,9 +152,12 @@ class WallXQwen35(VLAModel, nn.Module):
         self.register_buffer("inv_freq", text_inverse_frequencies(g.rotary_dim, g.rope_theta), persistent=False)
         self._op_table = active_ops()
         if numerics == "optimized":
-            self.vision = OptimizedVision(g.vision, quant=quant.get("vision"))
-            self.prefill_stack = OptimizedPrefill(g, quant=quant.get("prefill"))
-            self.action = self.build_optimized_action()
+            self.vision = OptimizedVision(g.vision, quant=quant.get("vision"), hf8_opts=self._hf8_opts)
+            self.prefill_stack = OptimizedPrefill(g, quant=quant.get("prefill"), hf8_opts=self._hf8_opts)
+            if quant.get("action") is not None or self._hf8_opts:
+                self.action = self.build_optimized_action(quant=quant.get("action"), hf8_opts=self._hf8_opts)
+            else:
+                self.action = self.build_optimized_action()
             return
         self.vision = Qwen35VisionTower(g.vision)
         attention = (g.num_attention_heads, g.num_key_value_heads, g.head_dim)
@@ -159,7 +185,7 @@ class WallXQwen35(VLAModel, nn.Module):
         """The flow head, built on the "meta" device under the active op table."""
         raise NotImplementedError
 
-    def build_optimized_action(self) -> nn.Module:
+    def build_optimized_action(self, quant: str | None = None, *, hf8_opts: dict | None = None) -> nn.Module:
         """The optimized composition's action stage (it uses ``self.flow_head``)."""
         raise NotImplementedError
 
@@ -174,46 +200,121 @@ class WallXQwen35(VLAModel, nn.Module):
     # ------------------------------------------------------------------ load
     @classmethod
     def from_checkpoint(cls, path, *, device, ops=None, processing=None, numerics="optimized", quantization=None,
-                        **_ignored):
-        """Load a checkpoint directory (configuration, ``model.safetensors``).
+                        quantization_config=None, **_ignored):
+        """Load a checkpoint directory (configuration, ``model.safetensors``)."""
+        prequant_cfg = load_quantization_config(path, quantization_config)
+        if prequant_cfg is not None:
+            quant = resolve_prequantized_config(path, prequant_cfg, quantization, QUANT_PRESETS, QUANT_GROUPS_ALL)
+        else:
+            quant = normalize_hifp8_config(quant_config(quantization, QUANT_PRESETS))
 
-        Args:
-            path: Checkpoint directory.
-            device: Target device.
-            ops: Not read here: the layers bind the op table active (``xinfer.ops.use_ops``) when the model is
-                built.
-            processing: ``ProcessingConfig``, dict or ``None``, kept for the processors.
-            numerics: ``"optimized"`` or ``"reference"``.
-            quantization: ``None`` or ``"bf16"``; ``"mxfp8"`` (the GEMMs of the ViT blocks and the prompt stream in
-                MXFP8, the action stage BF16; their weights are quantized after loading); ``"nvfp4"`` (the GEMMs of the
-                ViT blocks and merger in NVFP4 with amax weight scales, those of the prompt stream except the DeltaNet
-                z/b/a projection with MSE weight scales, the action stage BF16); or a ``QuantConfig`` or dict mapping
-                the groups ``"vision"`` and ``"prefill"`` to ``"bf16"``, ``"mxfp8"``, ``"nvfp4"`` or ``"nvfp4_mse"``.
+        uses_hf8 = "hifp8" in quant.groups.values() or quant.default == "hifp8"
+        if not uses_hf8:
+            if (quant.default != "bf16" or quant.options or not set(quant.groups).issubset(QUANT_GROUPS)
+                    or not set(quant.groups.values()).issubset({"bf16", "mxfp8", "nvfp4", "nvfp4_mse"})):
+                raise ValueError(f"{cls.__name__} runs in BF16 with optional {'/'.join(QUANT_METHODS)} GEMMs in "
+                                 f"{QUANT_GROUPS}; quantization {quantization!r} is not supported")
+            hf8_opts: dict = {}
+            stages = {group: quant.method_for(group) for group in QUANT_GROUPS if quant.method_for(group) != "bf16"}
+        else:
+            if (quant.default != "bf16"
+                    or not set(quant.groups).issubset(QUANT_GROUPS_ALL)
+                    or not set(quant.groups.values()).issubset({"bf16", "hifp8"})
+                    or not set(quant.options).issubset({"hifp8"})):
+                raise ValueError(f"{cls.__name__} quantization {quantization!r} is not supported")
+            raw_opts = quant.options.get("hifp8", {}) or {}
+            if not isinstance(raw_opts, dict) or not set(raw_opts).issubset(ALLOWED_HIFP8_OPTIONS):
+                raise ValueError(f"unsupported hifp8 quantization options {raw_opts!r}")
+            hf8_opts = dict(raw_opts)
+            if "quantization_config" in hf8_opts and prequant_cfg is None:
+                prequant_cfg = load_quantization_config(path, hf8_opts["quantization_config"])
+                if prequant_cfg is not None:
+                    quant = resolve_prequantized_config(path, prequant_cfg, quant, QUANT_PRESETS, QUANT_GROUPS_ALL)
+                    hf8_opts = dict(quant.options.get("hifp8", {}) or {})
 
-        Returns:
-            The model on ``device`` in eval mode, with ``load_report`` set.
+            dev_type = str(device).split(":", 1)[0]
+            if dev_type not in ("npu", "cpu"):
+                raise ValueError(f"HiFP8 quantization is Ascend-exclusive and not supported on {device!r}")
+            if dev_type == "cpu" and not (numerics == "reference" or bool(hf8_opts.get("allow_cpu", False))):
+                raise ValueError(
+                    f"HiFP8 quantization is Ascend-exclusive and requires an 'npu' device, got {device!r}"
+                )
+            quant = QuantConfig(default=quant.default, groups=dict(quant.groups), options={"hifp8": hf8_opts})
+            stages = {group: quant.method_for(group) for group in QUANT_GROUPS_ALL
+                      if quant.method_for(group) != "bf16"}
 
-        Raises:
-            ValueError: An unknown ``numerics`` or another quantization.
-        """
-        quant = quant_config(quantization, QUANT_PRESETS)
-        if (quant.default != "bf16" or quant.options or not set(quant.groups).issubset(QUANT_GROUPS)
-                or not set(quant.groups.values()).issubset({"bf16", *QUANT_METHODS})):
-            raise ValueError(f"{cls.__name__} runs in BF16 with optional {'/'.join(QUANT_METHODS)} GEMMs in "
-                             f"{QUANT_GROUPS}; quantization {quantization!r} is not supported")
-        stages = {group: quant.method_for(group) for group in QUANT_GROUPS if quant.method_for(group) != "bf16"}
         config = cls.config_class.load(path)
         checkpoint = SafetensorsCheckpoint(path)
-        rows = checkpoint.shape("model.language_model.embed_tokens.weight")[0]
-        model = cls(config, Path(path), embedding_rows=rows, processing=processing, numerics=numerics, quant=stages)
-        model.load_report = load_mapped(model, model.checkpoint_mapping(), checkpoint, device=device)
+        embed_key = "model.language_model.embed_tokens.weight"
+        rows = (checkpoint.shape(embed_key)[0] if embed_key in checkpoint
+                else checkpoint.shape(f"{embed_key}.weight_q")[0])
+
+        if numerics == "reference" and stages:
+            ref_groups = dict(stages)
+            if "vision" in ref_groups:
+                ref_groups["vision.patch_embed"] = "bf16"
+                ref_groups["vision.merger"] = "bf16"
+            if "action" in ref_groups:
+                ref_groups["action_expert"] = ref_groups.pop("action")
+            ref_hf8_opts = {**hf8_opts, "allow_cpu": True}
+            ref_opts = {**quant.options, "hifp8": ref_hf8_opts} if uses_hf8 else quant.options
+            with use_quant(QuantConfig(groups=ref_groups, options=ref_opts)):
+                model = cls(config, Path(path), embedding_rows=rows, processing=processing, numerics=numerics,
+                            quant=stages, hf8_opts=hf8_opts)
+        else:
+            model = cls(config, Path(path), embedding_rows=rows, processing=processing, numerics=numerics,
+                        quant=stages, hf8_opts=hf8_opts)
+        if numerics == "reference" and uses_hf8 and stages:
+            with use_ops(model._op_table):
+                for mod_name, mod in model.named_modules():
+                    if isinstance(mod, Linear):
+                        mod._quant_prefix = mod_name
+                        if _reference_hf8_excluded(mod_name):
+                            mod.quant = Unquantized()
+        model.quant_config = quant
+        if uses_hf8:
+            model.quantization = "hifp8"
+        elif isinstance(quantization, str):
+            model.quantization = quantization
+        mapping = model.checkpoint_mapping()
+        if prequant_cfg is not None:
+            mapping = prepare_prequantized_targets(model, mapping, checkpoint, prequant_cfg)
+        model.load_report = load_mapped(model, mapping, checkpoint, device=device)
         model = model.to(device).eval()
         if numerics == "optimized":
+            if uses_hf8:
+                for stage in (model.vision, model.prefill_stack, model.action):
+                    if getattr(stage, "quant", None) == "hifp8" and not any(
+                        name.endswith("_act_scale") for name, _ in stage.named_buffers()
+                    ):
+                        raise ValueError(
+                            "Calibrated Per-Tensor Static HiFP8 requires calibrated 'act_scale' buffers; "
+                            "export a calibrated checkpoint with tools/quantize_hifp8.py"
+                        )
             with use_ops(model._op_table):
                 model.action.prepare()
-                for stage in (model.vision, model.prefill_stack):
-                    if stage.quant is not None:
+                for stage in (model.vision, model.prefill_stack, model.action):
+                    if getattr(stage, "quant", None) is not None:
                         stage.quantize_weights()
+        elif stages:
+            with use_ops(model._op_table):
+                if uses_hf8:
+                    missing = []
+                    for mod_name, mod in model.named_modules():
+                        if isinstance(mod, Linear) and isinstance(mod.quant, HiFP8):
+                            mod._quant_prefix = mod_name
+                            try:
+                                mod.quant._act_scale(mod)
+                            except ValueError:
+                                missing.append(mod_name)
+                    if missing:
+                        raise ValueError(
+                            "Calibrated Per-Tensor Static HiFP8 requires calibrated 'act_scale' buffers for layers: "
+                            + ", ".join(missing[:8])
+                            + (f" (and {len(missing) - 8} more)" if len(missing) > 8 else "")
+                            + "; export a calibrated checkpoint with tools/quantize_hifp8.py"
+                        )
+                process_weights(model)
         return model
 
     # ------------------------------------------------------- model interface
@@ -301,6 +402,19 @@ class WallXQwen35(VLAModel, nn.Module):
                 slot = full.index(i)
                 kv[slot, 0].copy_(k.transpose(1, 2))
                 kv[slot, 1].copy_(v.transpose(1, 2))
+
+
+def _reference_hf8_excluded(name: str) -> bool:
+    """Keep patch/merger/AdaRMS/action-head and GDN alpha/beta projections in BF16/FP32."""
+    if name == "vision.patch_embed" or name.startswith("vision.merger."):
+        return True
+    if name.endswith(".dense") and ("action_layers." in name or "action_norm." in name):
+        return True
+    if name.startswith(("flow_head.", "action_head.")):
+        return True
+    if name.endswith((".in_a", ".in_b")):
+        return True
+    return False
 
 
 def reference_weight_mapping(model: WallXQwen35) -> dict[str, Source]:

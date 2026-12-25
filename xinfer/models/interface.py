@@ -265,6 +265,8 @@ class Capabilities:
     rtc_delay_range: tuple[int, int] | None = None  # inclusive, when rtc is True
     # Operators each stage calls, for the startup check of slow fallbacks.
     stage_ops: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    # Optional conservative batch-size defaults for untuned FIFO serving when a stage supports larger batches.
+    default_batch_sizes: Mapping[str, tuple[int, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

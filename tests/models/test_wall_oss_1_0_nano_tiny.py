@@ -6,6 +6,9 @@ returns its pinned rows unchanged, uncommanded dimensions move to the normalized
 padding gives, and the stages are deterministic. The optimized compositions stay close to the reference.
 """
 
+import json
+from pathlib import Path
+
 import numpy as np
 import pytest
 import torch
@@ -13,6 +16,7 @@ from safetensors.torch import save_file
 
 from xinfer import ops
 from xinfer.models.interface import PreparedRequest, StageBatch
+from xinfer.ops.reference import hifloat8 as ref_hf8
 from xinfer.platforms import resolve_platform
 
 from wall_oss_1_0_nano_checkpoint import D, H, write_checkpoint
@@ -149,7 +153,7 @@ def test_mxfp8_vision_dispatches_qkv_rope_split_via_op_table_and_fallback(tiny, 
     from functools import wraps
 
     from xinfer.models.wall_oss_1_0_nano.model import WallOSS10Nano
-    from xinfer.ops.backends.ascend import mxfp8_qkv_rope
+    from xinfer.ops.backends.ascend.mxfp8 import qkv_rope as mxfp8_qkv_rope
 
     monkeypatch.setattr(
         mxfp8_qkv_rope,
@@ -408,3 +412,100 @@ def test_prefill_with_as_many_tokens_as_kv_heads():
         model(h, cos, sin, cache, torch.ones(2))
     assert torch.equal(cache[0, 0], k.transpose(1, 2))
     assert torch.equal(cache[0, 1], v.transpose(1, 2))
+
+
+@pytest.mark.parametrize("device_arg,quant", [
+    ("cpu", "hifp8"),
+    ("cuda", "hifp8"),
+    ("rpu", "hifp8"),
+    ("cpu", "hifloat8"),
+    ("cpu", {"groups": {"vision": "hifp8", "prefill": "hifp8", "action": "hifp8"}}),
+])
+def test_hifp8_non_npu_rejected(tiny, device_arg, quant):
+    with pytest.raises(ValueError, match="Ascend-exclusive|quantization"):
+        type(tiny).from_checkpoint(tiny.checkpoint, device=device_arg, quantization=quant)
+
+
+def _write_nano_hifp8_ckpt(tiny, dst_dir: Path, *, quantize_attention: bool = True) -> Path:
+    from xinfer.loader import SafetensorsCheckpoint
+
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for p in Path(tiny.checkpoint).iterdir():
+        if p.is_file() and p.name != "model.safetensors":
+            (dst_dir / p.name).write_bytes(p.read_bytes())
+    raw = SafetensorsCheckpoint(tiny.checkpoint)
+    tensors, quantized_keys = {}, []
+    for k in raw.keys():
+        t = raw.get(k)
+        skip = (
+            t.ndim != 2 or not k.endswith(".weight")
+            or "embed_tokens" in k or "pos_embed" in k
+            or "patch_embed" in k or "layernorm_action" in k or "norm_action" in k
+            or "action_processor." in k
+            or "linear_attn.in_proj_b" in k or "linear_attn.in_proj_a" in k
+        )
+        if not skip:
+            q, s = ref_hf8.quantize_weight(t.to(torch.bfloat16), mode="mse")
+            tensors[f"{k}.weight_q"] = q
+            tensors[f"{k}.weight_scale"] = s
+            tensors[f"{k}.act_scale"] = torch.tensor([0.1], dtype=torch.float32)
+            quantized_keys.append(k)
+        else:
+            tensors[k] = t
+    save_file(tensors, str(dst_dir / "model.safetensors"))
+    qcfg = {
+        "schema_version": 1,
+        "quant_method": "hifp8",
+        "strategy": "calibrated_per_tensor_static",
+        "quantize_attention": quantize_attention,
+        "groups": {"vision": "hifp8", "prefill": "hifp8", "action": "hifp8"},
+        "quantized_keys": quantized_keys,
+    }
+    (dst_dir / "quantization_config.json").write_text(json.dumps(qcfg), encoding="utf-8")
+    return dst_dir
+
+
+def test_hifp8_static_prequantized_both_numerics_and_exclusions(tmp_path, tiny):
+    """Calibrated per-tensor static HiFP8 preserves BF16 in_a/in_b & action head in both numerics."""
+    from xinfer.models.wall_oss_1_0_nano.model import WallOSS10Nano
+
+    ckpt_dir = _write_nano_hifp8_ckpt(tiny, tmp_path / "static_hifp8", quantize_attention=True)
+    table = ops.registry.build_table(resolve_platform("cpu"))
+    for numerics in ("reference", "optimized"):
+        with ops.use_ops(table):
+            m = WallOSS10Nano.from_checkpoint(
+                ckpt_dir, device="cpu", numerics=numerics,
+                quantization={"options": {"hifp8": {"allow_cpu": True}}},
+            )
+            assert m.quantization == "hifp8"
+            assert m.quant_config.options["hifp8"]["quantize_attention"] is True
+            if numerics == "reference":
+                assert m.get_submodule("prefill_layers.0.mixer.in_a").quant.name == "bf16"
+                assert m.get_submodule("prefill_layers.0.mixer.in_b").quant.name == "bf16"
+                assert m.get_submodule("flow_head.w1").quant.name == "bf16"
+            out = _sample(m, _inputs(m))
+        assert out.shape == (1, H, D) and torch.isfinite(out).all()
+
+    # Toggle quantize_attention=False routes action/prefill attention to BF16 cache attention.
+    with ops.use_ops(table):
+        m_bf16_attn = WallOSS10Nano.from_checkpoint(
+            ckpt_dir, device="cpu", numerics="optimized",
+            quantization={"options": {"hifp8": {"allow_cpu": True, "quantize_attention": False}}},
+        )
+        assert m_bf16_attn.prefill_stack.quantize_attention is False
+        assert m_bf16_attn.action.quantize_attention is False
+        assert "gated_kvcache_attention" in m_bf16_attn.action.stage_ops
+        out = _sample(m_bf16_attn, _inputs(m_bf16_attn))
+    assert out.shape == (1, H, D) and torch.isfinite(out).all()
+
+
+def test_hifp8_requires_calibrated_act_scales(tiny):
+    from xinfer.models.wall_oss_1_0_nano.model import WallOSS10Nano
+
+    table = ops.registry.build_table(resolve_platform("cpu"))
+    with ops.use_ops(table), pytest.raises(ValueError, match="act_scale"):
+        WallOSS10Nano.from_checkpoint(
+            tiny.checkpoint, device="cpu", numerics="optimized",
+            quantization={"groups": {"vision": "hifp8", "prefill": "hifp8", "action": "hifp8"},
+                          "options": {"hifp8": {"allow_cpu": True}}},
+        )
