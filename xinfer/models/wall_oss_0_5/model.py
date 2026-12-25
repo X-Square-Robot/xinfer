@@ -32,9 +32,11 @@ from xinfer.models.layers.basic import Linear, RMSNorm
 from xinfer.models.layers.decoder import DecoderLayer
 from xinfer.models.layers.image_pack import ImagePack
 from xinfer.models.layers.quantization import QuantConfig
+from xinfer.models.layers.quantization.hifp8 import load_quantization_config
 from xinfer.models.layers.rotary import MRope, inverse_frequencies, mrope_cos_sin
 from xinfer.models.layers.vision.qwen2_5_vit import VisionTower, VisionTowerConfig
 from xinfer.loader import SafetensorsCheckpoint, Source, load_mapped
+from xinfer.loader.hifp8 import prepare_prequantized_targets
 from xinfer.models.interface import (
     Capabilities,
     CameraSpec,
@@ -262,7 +264,7 @@ class WallOSS05(VLAModel, nn.Module):
     # ------------------------------------------------------------------ load
     @classmethod
     def from_checkpoint(cls, path, *, device, ops=None, processing=None, norm_key="ex_normal", quantization=None,
-                        numerics="optimized", **_ignored):
+                        quantization_config=None, numerics="optimized", **_ignored):
         """Load a checkpoint: the weights through the composition's weight mapping and the action normalizer.
 
         Args:
@@ -273,7 +275,9 @@ class WallOSS05(VLAModel, nn.Module):
                 ``xinfer.ops.use_ops`` when the model is built, so callers build inside that context.
             processing: ``ProcessingConfig``, dict or ``None`` for the input processor.
             norm_key: Key suffix of the action statistics (``min.<key>``, ``delta.<key>``).
-            quantization: ``None`` or ``"bf16"`` (or ``"mxfp8"`` / ``QuantConfig`` on Ascend NPU).
+            quantization: ``None`` or ``"bf16"`` (or ``"mxfp8"`` / ``"hifp8"`` / ``QuantConfig`` on Ascend NPU).
+            quantization_config: Optional path or mapping for calibrated static HiFP8 checkpoints (auto-discovered
+                from ``quantization_config.json`` when present).
             numerics: ``"optimized"`` or ``"reference"``.
 
         Returns:
@@ -283,14 +287,38 @@ class WallOSS05(VLAModel, nn.Module):
             ValueError: Unsupported quantization/device combination, unknown ``numerics``, or an action normalizer
                 that does not match ``[action_horizon, action_dim]`` or ``[action_dim]``.
         """
-        quant = resolve_quant_config(quantization, device=device, numerics=numerics)
+        prequant_cfg = load_quantization_config(path, quantization_config)
+        if prequant_cfg is None and isinstance(quantization, QuantConfig):
+            raw_hf8 = quantization.options.get("hifp8") or quantization.options.get("hifloat8") or {}
+            if raw_hf8.get("quantization_config") is not None:
+                prequant_cfg = load_quantization_config(path, raw_hf8["quantization_config"])
+        quant = resolve_quant_config(
+            quantization,
+            device=device,
+            numerics=numerics,
+            prequant_cfg=prequant_cfg,
+            path=path,
+        )
+        if prequant_cfg is None and quant.options.get("hifp8", {}).get("quantization_config") is not None:
+            prequant_cfg = load_quantization_config(path, quant.options["hifp8"]["quantization_config"])
+        uses_hf8 = "hifp8" in {quant.default, *quant.groups.values()}
+        hf8_opts = quant.options.get("hifp8", {}) if uses_hf8 else {}
         config = WallOSS05Config.load(path)
         checkpoint = SafetensorsCheckpoint(path)
-        rows = checkpoint.shape("model.embed_tokens.weight")[0]
+        embed_key = "model.embed_tokens.weight"
+        rows = (
+            checkpoint.shape(embed_key)[0]
+            if embed_key in checkpoint
+            else checkpoint.shape(f"{embed_key}.weight_q")[0]
+        )
         model = cls(config, Path(path), embedding_rows=rows, processing=processing, numerics=numerics, quant=quant)
-        if isinstance(quantization, str):
+        if uses_hf8:
+            model.quantization = "hifp8"
+        elif isinstance(quantization, str):
             model.quantization = quantization
         mapping = (optimized_weight_mapping if numerics == "optimized" else weight_mapping)(model)
+        if prequant_cfg is not None:
+            mapping = prepare_prequantized_targets(model, mapping, checkpoint, prequant_cfg)
         ignore_prefixes = (
             ("action_preprocessor.normalizer_",)
             if any(k.startswith("action_preprocessor.normalizer_") for k in checkpoint.keys())
@@ -308,6 +336,18 @@ class WallOSS05(VLAModel, nn.Module):
             raise ValueError("action normalizer does not match the action horizon and dimension")
         model = model.to(device).eval()
         if numerics == "optimized":
+            if uses_hf8 and not hf8_opts.get("act_scales"):
+                for stage in (model.vision, model.prefill_stack, model.action):
+                    has_q = (
+                        getattr(stage, "_quant", None) is not None
+                        or getattr(stage, "_blocks_quant", None) is not None
+                        or getattr(stage, "_merger_quant", None) is not None
+                    )
+                    if has_q and not any(name.endswith("_act_scale") for name, _ in stage.named_buffers()):
+                        raise ValueError(
+                            "Calibrated Per-Tensor Static HiFP8 requires calibrated 'act_scale' buffers; "
+                            "export a calibrated checkpoint with tools/quantize_hifp8.py"
+                        )
             with use_ops(model._op_table):
                 for stage in (model.vision, model.prefill_stack, model.action):
                     stage.quantize_weights()
