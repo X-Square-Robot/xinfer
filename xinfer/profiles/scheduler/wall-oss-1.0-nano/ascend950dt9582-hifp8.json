@@ -1,0 +1,132 @@
+{
+  "schema_version": 2,
+  "target": {
+    "model": "wall-oss-1.0-nano",
+    "arch": "ascend950dt9582",
+    "device_type": "ascend",
+    "quantization": "hifp8",
+    "device_name": "Ascend950DT_9582",
+    "compute_units": 32,
+    "hw_stream_priorities": false
+  },
+  "measured": {
+    "method": "benchmarks/rt_calibrate.py",
+    "commit": "645b0b2",
+    "date": "2026-12-25",
+    "timestamp_utc": "2026-12-25T20:24:30.055771+00:00",
+    "iters": 30,
+    "evidence": "ascend950dt9582 hifp8 graphed"
+  },
+  "stages": {
+    "vision": {
+      "timings_ms": {
+        "1": {
+          "p50": 3.3152,
+          "p95": 3.3235,
+          "p99": 3.3245,
+          "mean": 3.3157,
+          "cv": 0.00126
+        }
+      }
+    },
+    "prefill": {
+      "timings_ms": {
+        "1": {
+          "p50": 4.9825,
+          "p95": 4.9935,
+          "p99": 4.9945,
+          "mean": 4.9831,
+          "cv": 0.00119
+        }
+      }
+    },
+    "action": {
+      "timings_ms": {
+        "1": {
+          "p50": 5.0501,
+          "p95": 5.0554,
+          "p99": 5.056,
+          "mean": 5.049,
+          "cv": 0.00091
+        },
+        "2": {
+          "p50": 7.0465,
+          "p95": 7.0571,
+          "p99": 7.0662,
+          "mean": 7.0466,
+          "cv": 0.00105
+        },
+        "3": {
+          "p50": 9.4067,
+          "p95": 9.4235,
+          "p99": 9.426,
+          "mean": 9.4086,
+          "cv": 0.0011
+        },
+        "4": {
+          "p50": 10.6415,
+          "p95": 10.6538,
+          "p99": 10.6572,
+          "mean": 10.6404,
+          "cv": 0.00087
+        }
+      }
+    }
+  },
+  "interference_matrix": {
+    "vision||vision": {
+      "p50": 4.5224,
+      "p95": 4.6297,
+      "p99": 4.6331,
+      "alpha": 1.3642
+    },
+    "vision||prefill": {
+      "p50": 5.6414,
+      "p95": 5.6585,
+      "p99": 5.6662,
+      "alpha": 1.7017
+    },
+    "vision||action": {
+      "p50": 3.6316,
+      "p95": 3.6398,
+      "p99": 3.6403,
+      "alpha": 1.0954
+    },
+    "prefill||vision": {
+      "p50": 6.1685,
+      "p95": 6.198,
+      "p99": 6.2002,
+      "alpha": 1.238
+    },
+    "prefill||prefill": {
+      "p50": 7.4292,
+      "p95": 7.4466,
+      "p99": 7.4513,
+      "alpha": 1.4911
+    },
+    "prefill||action": {
+      "p50": 5.244,
+      "p95": 5.2591,
+      "p99": 5.2624,
+      "alpha": 1.0525
+    },
+    "action||vision": {
+      "p50": 11.2987,
+      "p95": 11.3478,
+      "p99": 11.3493,
+      "alpha": 2.2373
+    },
+    "action||prefill": {
+      "p50": 14.0704,
+      "p95": 14.2085,
+      "p99": 14.2113,
+      "alpha": 2.7862
+    },
+    "action||action": {
+      "p50": 5.6711,
+      "p95": 5.7202,
+      "p99": 5.7506,
+      "alpha": 1.123
+    }
+  }
+}
