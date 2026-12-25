@@ -75,6 +75,15 @@ _DIRECTORIES = {
         "swiglu_mx_quant_bf16", "zc_rmsnorm_mx_quant",
     ),
     "bf16": (        "gdn_beta_decay", "gdn_gated_rmsnorm", "gdn_silu_qkv_norm",    ),
+    "hifp8": ("hf8_action_splitkv_reduce_gate_d256", "hf8_add_rmsnorm_keep_quant",
+        "hf8_cube_causal_prefill_d256", "hf8_cube_gated_kvcache_action_d256",
+        "hf8_cube_gated_kvcache_action_scan64_d256", "hf8_double_adarmsnorm_gated_residual_quant",
+        "hf8_gated_residual_modulated_rmsnorm_quant", "hf8_gdr_gate_rmsnorm_quant",
+        "hf8_gelu_static_quant", "hf8_gelu_tanh_static_quant", "hf8_layernorm_static_quant",
+        "hf8_modulated_rmsnorm_quant", "hf8_qkv_bias_rope_kvcache", "hf8_qkv_norm_rope_kvcache",
+        "hf8_qkv_norm_rope_kvcache_hf8", "hf8_qkv_norm_rope_prefill_hf8", "hf8_qkv_rope_split",
+        "hf8_quant_prompt_kv", "hf8_rmsnorm_static_quant", "hf8_scale_to_qparam",
+        "hf8_scale_to_qparam_bias", "hf8_smallm_cube", "hf8_static_quant", "hf8_swiglu_static_quant"),
 }
 
 _HEADER = """\
