@@ -33,8 +33,13 @@ def resolve(model, platform, *, model_name: str, quantization: str | None = None
         raise ConfigError("RPU configuration requires execution_model='explicit-completion', "
                           f"got {platform.capabilities.execution_model!r}")
     explicit = explicit or ExplicitSettings()
+    if explicit.scheduler is not None and str(explicit.scheduler).strip().lower() != "fifo":
+        raise ConfigError(
+            f"RPU single-submission execution supports scheduler='fifo' only, got {explicit.scheduler!r}"
+        )
     if tuned is True:
-        tuned = find_tuned(model_name, platform.capabilities.arch, quantization)
+        tuned = find_tuned(model_name, platform.capabilities.arch,
+                           quantization if isinstance(quantization, str) else None)
     tuned = tuned or None
     if tuned is not None:
         for stage in model.stage_graph:

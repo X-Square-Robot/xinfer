@@ -67,6 +67,10 @@ class RpuEngine:
             raise ValueError("RPU admission requires per_robot_inflight=1")
         if config.cudagraphs is not None:
             raise ValueError("RPU prepared executions do not use CUDA graph capture")
+        if str(config.scheduler).strip().lower() != "fifo":
+            raise ValueError(
+                f"RPU single-submission execution supports scheduler='fifo' only, got {config.scheduler!r}"
+            )
         if any(value != 1 for value in config.lanes.values()) or any(
                 value != 1 for value in config.max_batch.values()):
             raise ValueError("RPU supports one lane and batch size 1 per stage")
