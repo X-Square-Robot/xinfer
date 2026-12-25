@@ -4,8 +4,8 @@ English | [简体中文](wall_oss_0_5_validation.zh-CN.md)
 
 Navigation: [usage](wall_oss_0_5.md) · [design](wall_oss_0_5_design.md)
 
-The current state, validated on an RTX 5090 (power limit 575 W, flash-attn 2.8.3.post1) with an internal
-checkpoint. The eager BF16 reference, the checks against it and the optimized composition's results are from
+The sections below cover validation on an RTX 5090 (power limit 575 W, flash-attn 2.8.3.post1) and on [Ascend 950DT](#ascend-950dt) with an internal
+checkpoint. On the RTX 5090, the eager BF16 reference, the checks against it and the optimized composition's results are from
 torch 2.10.0+cu130, the other results from torch 2.9.1+cu130, except the reference composition on the default
 backends: its batching, padding and latency results are from torch 2.10.0+cu130 with its action stage on cuBLAS.
 
@@ -205,3 +205,11 @@ Assets: `XINFER_WALL_OSS_0_5_CHECKPOINT`, `XINFER_WALL_OSS_0_5_REFERENCE` (direc
 - `image_preprocess_device="gpu"` beyond the offline checks: closed-loop behaviour.
 - Thor (SM110).
 - Closed-loop task quality; this page covers numerical equivalence, the offline precision checks and speed.
+
+## Ascend 950DT
+
+Measured on Ascend 950DT (`ascend950dt9582`, CANN 9.3.0, PyTorch 2.10.0, TorchNPU and `xinfer_kernels_ascend.so`) with [wall_oss_0_5.env](../../examples/ascend/wall_oss_0_5.env). Closed-loop capacity uses CPU image preprocessing and 8 rounds of 80 requests per robot (first 20 excluded).
+
+| Composition | Vision | Prefill | Action | Stage sum | DVPP P50 | CPU P50 | Capacity (robots) | Server P50 / P95 | Peak throughput |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| BF16 | 13.17 ms | 15.66 ms | 7.33 ms | 36.17 ms | 40.0 ms | 41.6 ms | 5 | 113.3 / 131.5 ms | 30.7 req/s |

@@ -134,8 +134,26 @@ Single-accelerator measurements from `benchmarks/performance.py` using the produ
       <td>Ascend 950DT</td>
       <td>20.6 ms</td>
       <td>15</td>
-      <td>129 / 163 ms</td>
-      <td>83.9 req/s</td>
+      <td>129 / 164 ms</td>
+      <td>84.5 req/s</td>
+    </tr>
+    <tr>
+      <td>WALL-OSS-1.0-Nano</td>
+      <td>MXFP8 vision and prefill</td>
+      <td>Ascend 950DT</td>
+      <td>18.6 ms</td>
+      <td>19</td>
+      <td>117 / 151 ms</td>
+      <td>104.5 req/s</td>
+    </tr>
+    <tr>
+      <td>WALL-OSS-0.5</td>
+      <td>BF16</td>
+      <td>Ascend 950DT</td>
+      <td>40.0 ms</td>
+      <td>5</td>
+      <td>113 / 132 ms</td>
+      <td>30.7 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>

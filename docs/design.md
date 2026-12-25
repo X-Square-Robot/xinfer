@@ -123,7 +123,7 @@ Three layers take three words, and one object never takes two names inside one l
 
 | Layer | Word | Written as | Not used for |
 |---|---|---|---|
-| torch device | `npu` | device strings `npu:0`, the `torch.npu` / `torch_npu` API, `platforms/npu.py` (the module that resolves a torch device), `Platform.is_npu`, `NpuJpegDecoder` | backend or vendor identity |
+| torch device | `npu` | device strings `npu:0`, the `torch.npu` / `torch_npu` API, `platforms/npu/__init__.py` (the module that resolves a torch device), `Platform.is_npu`, `NpuJpegDecoder` | backend or vendor identity |
 | platform and backend | `ascend` | `PlatformCapabilities.device_type == "ascend"`, platform name `ascend-<arch>`, `xinfer/ops/backends/ascend/`, operator selection `ascend:kernels` | torch device strings |
 | toolchain | `cann` | prose and error text about DVPP, ACLNN and FIA; `load_npu_media` imports CANN's Python ACL | selectors of any kind |
 
@@ -134,7 +134,7 @@ Rules:
    backend package, a selection name — is `ascend`.
 3. The vendor software stack is `cann`, named only in prose and error messages, never as a selector.
 4. `Platform.name` is therefore `ascend-<arch>`, for example `ascend-950dt9582`, matching its `device_type` and
-   its backend. The `npu` in `Platform.is_npu` and in `platforms/npu.py` answers the device-layer question
+   its backend. The `npu` in `Platform.is_npu` and in `platforms/npu/__init__.py` answers the device-layer question
    "is this a torch NPU device", which is why those two keep it.
 5. External names keep their spelling: `npu-smi`, `torch_npu`, `ASCEND_HOME`, and vendor error text are quoted
    verbatim rather than normalised to the rule above.
@@ -804,7 +804,14 @@ XInfer/
 │   ├── platforms/
 │   │   ├── interface.py            # Platform, PlatformCaps
 │   │   ├── detect.py               # detects sm120 / sm110 / cpu, and discovers external platforms registered via the xinfer.platforms entry point
-│   │   ├── cuda.py                 # stream, event, graphs, memory budget; per-architecture capability table
+│   │   ├── devices.py              # device operations and JPEG decoder selection
+│   │   ├── cuda/
+│   │   │   ├── __init__.py         # CUDA discovery and capabilities
+│   │   │   └── jpeg.py             # nvImageCodec
+│   │   ├── npu/
+│   │   │   ├── __init__.py         # TorchNPU discovery and capabilities
+│   │   │   └── jpeg.py             # CANN DVPP VDEC and VPC
+│   │   ├── rpu/                    # RPU platform
 │   │   ├── cpu.py                  # reference platform (for tests): threads simulate async streams and events
 │   │   └── conformance.py          # platform contract suite, run by vendors in their own CI (§13.3)
 │   ├── ops/

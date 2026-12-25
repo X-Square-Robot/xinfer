@@ -4,9 +4,9 @@
 
 在 CUDA GPU 或昇腾 950DT NPU 上使用模型 ID `wall-oss-1.0-nano` 加载 BF16 WALL-OSS-1.0-Nano checkpoint。后者的构建与环境配置见[昇腾指南](../ascend950dt.zh-CN.md)，下文的命令以 `--device cuda` 为例。模型接收三路相机图像、桌面双臂机器人的状态和任务指令，每次预测双臂接下来 16 步的动作。实时分块（RTC）可固定上一轮预测中的部分动作，使相邻两轮预测在时间上重叠。
 
-RTX 5090 上的延迟、单卡服务容量和开环精度见[验证结果](wall_oss_1_0_nano_validation.zh-CN.md)。
+RTX 5090 与昇腾 950DT 上的延迟、单卡服务容量和开环精度见[验证结果](wall_oss_1_0_nano_validation.zh-CN.md)。
 
-在 CUDA 上使用低精度推理时，在下方的服务命令中加入 `--model-options '{"quantization":"mxfp8"}'`（或 `"nvfp4"`），或者向 `Policy` 传入 `quantization="mxfp8"`（或 `"nvfp4"`）。引擎读取同一份 checkpoint，在加载时量化视觉块和提示词投影层。动作阶段继续使用 BF16 计算组合。各阶段的选项、算子要求和验证方式见[模型设计](wall_oss_1_0_nano_design.zh-CN.md)（[MXFP8](wall_oss_1_0_nano_design.zh-CN.md#mxfp8)、[NVFP4](wall_oss_1_0_nano_design.zh-CN.md#nvfp4)）。
+在 CUDA 或昇腾 950DT 上使用低精度推理时，在下方的服务命令中加入 `--model-options '{"quantization":"mxfp8"}'`（CUDA SM120 也支持 `"nvfp4"`），或者向 `Policy` 传入 `quantization="mxfp8"`。引擎读取同一份 checkpoint，在加载时量化视觉块和提示词投影层。动作阶段继续使用 BF16 计算组合。各阶段的选项、算子要求和验证方式见[模型设计](wall_oss_1_0_nano_design.zh-CN.md)（[MXFP8](wall_oss_1_0_nano_design.zh-CN.md#mxfp8)、[NVFP4](wall_oss_1_0_nano_design.zh-CN.md#nvfp4)）。
 
 ## Checkpoint 要求
 

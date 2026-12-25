@@ -1,39 +1,27 @@
-"""Optional bias finishes from the in-tree native library.
+"""Row-tiled SIMD bias-add + BF16 cast finishes from the in-tree native library."""
 
-``XINFER_ASCEND_TILED_BIAS_EPILOGUE=1`` enables per-width row-tiled entries; it is off by
-default. They widen BF16 bias, add in FP32 and store with ROUND_R conversion.
-Launches use the current stream. Unsupported widths or row counts are
-handled by the caller's existing tail.
-"""
-import os
-from xinfer.ops.backends.ascend import _native
 import ctypes
 from threading import Lock
 
 import torch
 
-_LIB = None
+from xinfer.ops.backends.ascend import _native
+
 _ENTRIES = {}
-_REGISTRY = None
 _LOCK = Lock()
-
-
-
-def enabled():
-    return os.environ.get("XINFER_ASCEND_TILED_BIAS_EPILOGUE", "0") == "1"
-
-
-def _registry():
-    return {1280: ("bias_add_cast_simd_rows8_c1280", 8), 2048: ("bias_add_cast_simd_rows4_c2048", 4)}
+_ROUTES = {
+    1280: ("bias_add_cast_simd_rows8_c1280", 8),
+    2048: ("bias_add_cast_simd_rows4_c2048", 4),
+}
 
 
 def supported_cols():
-    return frozenset(_registry())
+    return frozenset(_ROUTES)
 
 
 def routes(rows, cols):
-    """True when (rows, cols) has a compiled entry and a complete row tiling."""
-    entry = _registry().get(cols)
+    """Return True when ``(rows, cols)`` matches a compiled SIMD bias-finish tile."""
+    entry = _ROUTES.get(cols)
     if entry is None:
         return False
     _, rows_per_tile = entry
@@ -44,7 +32,7 @@ def _entry(cols):
     with _LOCK:
         pair = _ENTRIES.get(cols)
         if pair is None:
-            name, _ = _registry()[cols]
+            name, _ = _ROUTES[cols]
             lib = _native.core_library()
             call = getattr(lib, f"xinfer_aot_{name}_call")
             call.restype = ctypes.c_int32
@@ -57,10 +45,10 @@ def _entry(cols):
 
 
 def finish(out, acc, bias, rows, cols):
-    """out[r,c] = rne(acc_f32[r,c] + bias_f32[c]); all tensors contiguous."""
+    """Compute ``out[r, c] = rne(acc_f32[r, c] + bias_f32[c])``."""
     if not routes(rows, cols):
         raise ValueError(f"tiled-bias-epilogue: no route for {rows}x{cols}")
-    name = _registry()[cols][0]
+    name = _ROUTES[cols][0]
     if _native.launch_kernel(name, (out, acc, bias), (rows,)):
         return
     call, err, name = _entry(cols)

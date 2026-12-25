@@ -35,39 +35,17 @@ def test_transposed_parameter_views_hit_the_same_copy_in_inference_mode():
     assert owner() is None and copied() is None and not _native._derived
 
 
-@pytest.mark.parametrize("mode", ["prepack", "splitk"])
-def test_packed_projection_weights_do_not_keep_the_model_alive(monkeypatch, mode):
-    monkeypatch.setattr(cann_projection, "_MX8_DOWN_MODE", mode)
-    monkeypatch.setattr(cann_projection, "_MX8_DOWN_SPLITK", 4)
-    projection = _projection()
-    generator = torch.Generator().manual_seed(4)
-    weight = torch.randn(6, 8, generator=generator)
-    x = torch.randn(3, 8, generator=generator)
-    owner = weakref.ref(weight)
-    if mode == "prepack":
-        expected = torch.mm(x, weight.t().contiguous())
-    else:
-        packed = weight.t().reshape(4, -1, 6).contiguous()
-        expected = torch.bmm(x.reshape(3, 4, -1).permute(1, 0, 2), packed).sum(0)
-    with torch.no_grad():
-        torch.testing.assert_close(projection._mx8_down(x, weight), expected, rtol=0, atol=0)
-        entries = tuple(entry[1] for entry in _native._derived.values())
-        torch.testing.assert_close(projection._mx8_down(x, weight), expected, rtol=0, atol=0)
-        assert len(entries) == 1 and next(iter(_native._derived.values()))[1] is entries[0]
-    del weight, entries
-    gc.collect()
-    assert owner() is None and not _native._derived
-
-
-def test_existing_kn_storage_is_not_retained_through_a_cached_alias(monkeypatch):
-    monkeypatch.setattr(cann_projection, "_MX8_DOWN_MODE", "prepack")
-    weight = torch.nn.Parameter(torch.ones(8, 6), requires_grad=False)
-    owner = weakref.ref(weight)
-    _projection()._mx8_down(torch.ones(3, 8), weight.t())
-    assert not _native._derived  # the requested layout is already a view; no derived allocation
-    del weight
-    gc.collect()
-    assert owner() is None
+@pytest.mark.parametrize("transpose", [False, True])
+def test_prefill_down_rounds_only_the_full_product_without_packing(monkeypatch, transpose):
+    # A small input isolates the rounding of the first two split-K partials.
+    monkeypatch.setattr(cann_projection, "_geometry", lambda x, w: (1, 2048, 11008))
+    x = torch.ones(1, 8, dtype=torch.bfloat16)
+    weight = torch.tensor([[256, 1, -256, 0, 0, 0, 0, 0]] * 2, dtype=x.dtype)
+    if transpose:
+        weight = weight.t().contiguous().t()
+    actual = _projection().gemm_epilogue(x, weight)
+    torch.testing.assert_close(actual, (x.float() @ weight.float().t()).bfloat16(), rtol=0, atol=0)
+    assert not _native._derived
 
 
 def test_factor_cache_cannot_reuse_old_values_for_new_owners_at_the_same_addresses():
@@ -158,6 +136,40 @@ def test_smallm_gateup_pack_follows_weight_lifetime_and_version(monkeypatch):
     assert owner() is None and packed() is None and not _native._derived
 
 
+@pytest.mark.parametrize("inference", [False, True])
+def test_gdn_convolution_sees_inplace_weight_updates(inference):
+    from xinfer.ops.backends.ascend import conv_gemm
+
+    with torch.inference_mode(inference):
+        weight = torch.arange(32, dtype=torch.bfloat16).reshape(8, 4)
+        first = conv_gemm._weight_rows(weight)
+        if not inference:
+            assert conv_gemm._weight_rows(weight) is first
+        weight.add_(2)
+        second = conv_gemm._weight_rows(weight)
+        assert second.is_contiguous() and torch.equal(second, weight.t())
+    del weight
+    gc.collect()
+    assert not _native._derived
+
+
+@pytest.mark.parametrize("bias", [torch.arange(32.0)[::2], torch.tensor([2.0]).expand(16)])
+def test_gdn_gate_preparation_packs_strided_fp32_bias(monkeypatch, bias):
+    from xinfer.ops.backends.ascend import gdn_vendor
+
+    def launch(name, tensors, scalars):
+        _, dt, beta, gpre = tensors
+        assert dt.is_contiguous() and torch.equal(dt, bias)
+        beta.zero_()
+        gpre.copy_(dt)
+        return True
+
+    monkeypatch.setattr(gdn_vendor, "_launch", launch)
+    values = torch.zeros(2, 2080, dtype=torch.bfloat16)
+    _, g = gdn_vendor.gdrprep(values, torch.zeros(16), bias, 2, 16, 128, torch.bfloat16)
+    torch.testing.assert_close(g, -torch.nn.functional.softplus(bias).expand(2, 16))
+
+
 def test_gdn_gate_preparation_follows_weight_lifetime_and_version(monkeypatch):
     from xinfer.ops.backends.ascend import gdn_vendor
 
@@ -187,7 +199,7 @@ def test_gdn_gate_preparation_follows_weight_lifetime_and_version(monkeypatch):
 
 @pytest.mark.parametrize("helper", ["action", "bias", "fused_rmsnorm", "buffered_add_rmsnorm"])
 def test_norm_and_bias_forms_follow_owner_lifetime_and_inplace_updates(helper):
-    from xinfer.ops.backends.ascend import cann_action, fused_rmsnorm, buffered_add_rmsnorm
+    from xinfer.ops.backends.ascend import buffered_add_rmsnorm, cann_action, fused_rmsnorm
 
     action = cann_action.CannAction.__new__(cann_action.CannAction)
     convert = {"action": action._one_plus, "bias": cann_projection._bias_fp32,
@@ -207,7 +219,7 @@ def test_norm_and_bias_forms_follow_owner_lifetime_and_inplace_updates(helper):
 
 
 def test_existing_fp32_norm_and_bias_forms_are_not_cached_as_their_own_owner():
-    from xinfer.ops.backends.ascend import fused_rmsnorm, buffered_add_rmsnorm
+    from xinfer.ops.backends.ascend import buffered_add_rmsnorm, fused_rmsnorm
 
     weight = torch.ones(8)
     for convert in (cann_projection._bias_fp32, fused_rmsnorm._weight32, buffered_add_rmsnorm._weight32):

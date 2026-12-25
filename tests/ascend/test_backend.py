@@ -32,6 +32,7 @@ def isolated_backend(monkeypatch):
     monkeypatch.setattr(registry_module, "registry", registry)
     monkeypatch.setattr(registry_module, "BUILTIN_MODULES", ())
     monkeypatch.setattr(_support, "xc", package)
+    monkeypatch.setattr(_support, "PLATFORMS", ())
     monkeypatch.setattr(_support, "bridge", lambda name: None)
 
     def load():
@@ -615,3 +616,41 @@ def test_dynamic_ffi_names_are_not_operator_exports_and_wrong_signatures_fail(is
     package.gemm_epilogue = PackedFunction()
     with pytest.raises(TypeError, match="gemm_epilogue.*Python operator signature"):
         load()
+
+
+def test_ascend_mxfp8_qkv_rope_split_respects_reference_only_and_epilogue_pins(isolated_backend, monkeypatch):
+    import sys
+
+    from xinfer.ops.backends.ascend import _mxfp8, gemm as ascend_gemm
+    from xinfer.ops.layout import mxfp8 as mxfp8_layout
+
+    registry, _, _ = isolated_backend
+    fake_npu = ModuleType("torch_npu")
+    fake_npu.__version__ = "0.0-test"
+    fake_npu.float8_e4m3fn = getattr(torch, "float8_e4m3fn", torch.uint8)
+    fake_npu.float8_e8m0fnu = torch.uint8
+    fake_npu.npu_dynamic_mx_quant = lambda *a, **k: pytest.fail("npu_dynamic_mx_quant called under reference")
+    fake_npu.npu_quant_matmul = lambda *a, **k: pytest.fail("npu_quant_matmul called under reference")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_support, "PLATFORMS", ("ascend950dt9582",))
+        mp.setitem(sys.modules, "torch_npu", fake_npu)
+        importlib.reload(_mxfp8)
+        importlib.reload(ascend_gemm)
+        plat = _platform("ascend", "ascend950dt9582")
+        assert registry.build_table(plat).selection("mxfp8_qkv_rope_split").backend == "ascend"
+        ref_table = registry.build_table(plat, reference_only=True)
+        pin_table = registry.build_table(plat, backends={"mxfp8_qkv_rope_epilogue": "reference"})
+        assert ref_table.selection("mxfp8_qkv_rope_split").backend == "reference"
+        assert pin_table.selection("mxfp8_qkv_rope_split").backend == "reference"
+
+        x_pair = ops.reference.mxfp8.quantize(torch.randn(2, 32, dtype=torch.bfloat16))
+        w_pair = ops.reference.mxfp8.quantize(torch.randn(24, 32, dtype=torch.bfloat16))
+        bias = torch.randn(24, dtype=torch.bfloat16)
+        cos, sin = torch.ones(2, 2), torch.zeros(2, 2)
+        expected = ops.reference.mxfp8.qkv_rope_split(x_pair, w_pair, bias, cos, sin, 2, 4)
+        for tbl in (ref_table, pin_table):
+            got = tbl.mxfp8_qkv_rope_split(x_pair, w_pair, bias, cos, sin, 2, 4)
+            assert all(torch.equal(a, b) for a, b in zip(got, expected))
+        assert mxfp8_layout.BLOCK == 32
+    importlib.reload(_mxfp8)

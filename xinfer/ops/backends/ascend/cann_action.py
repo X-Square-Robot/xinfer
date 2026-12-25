@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib
 import math
-import os
 from numbers import Integral, Real
 from threading import Lock
 
@@ -12,7 +10,6 @@ import torch
 import torch.nn.functional as F
 from xinfer.ops.backends.ascend import _native
 from xinfer.ops.backends.ascend.core import CORE
-from xinfer.ops.backends.ascend import action_gemm_m16
 
 
 _QKV_2B_CACHE_FINISH = None
@@ -44,7 +41,6 @@ def _qkv_2b_cache_finish_pair():
 
 _FLOAT_DTYPES = (torch.bfloat16, torch.float32)
 _INDEX_DTYPES = (torch.int32, torch.int64)
-_FP32_GLU_FINISH_ENV = "XINFER_ASCEND_ACTION_FP32_GLU_FINISH"
 
 
 def _check_tensor(tensor, name, device, shape, dtypes):
@@ -57,13 +53,6 @@ def _check_tensor(tensor, name, device, shape, dtypes):
         raise ValueError(
             f"{name} must have shape {shape}, dtype in {dtypes}, and device {device}"
         )
-
-
-def _finish_fp32_glu(projected):
-
-    output = torch.empty((projected.shape[0], 2560), dtype=torch.bfloat16, device=projected.device)
-    CORE.gemm_epilogue_glu(output, projected, 0, 2560)
-    return output
 
 
 class CannAction:
@@ -95,7 +84,6 @@ class CannAction:
             raise TypeError("accumulator must be a callable context manager factory")
         self._accumulator = accumulator
         self._precision = precision
-        self._use_fp32_glu_finish = os.environ.get(_FP32_GLU_FINISH_ENV) == "1"
         self._use_ada_rms = use_ada_rms
         self._use_qk_rms = use_qk_rms
         self._rms_norm = self._rotary = None
@@ -213,11 +201,6 @@ class CannAction:
         activation = self._matmul_input(x, weight, modulation, row_class, eps)
         with self._accumulator(activation, weight) as projected:
             y = self._finish_accumulation(projected, activation, x.shape[0], n)
-            if (self._use_fp32_glu_finish and self._precision == "bf16-round" and bias is None
-                    and x.shape in ((68, 1280), (76, 1280)) and weight.shape == (5120, 1280)
-                    and modulation.shape == (3, 3840) and row_class.dtype == torch.int32 and eps == 1e-6
-                    and y.is_contiguous() and y.data_ptr() % 32 == 0):
-                return _finish_fp32_glu(y)
             if bias is not None:
                 y = y + bias.float()
             gate, up = y.chunk(2, dim=1)
@@ -462,9 +445,8 @@ class CannAction:
                     (activation.shape[0], n),
                     (torch.float32,),
                 )
-                # BNSD [H, M, D] -- the kernel writes the head-major layout
-                # the ACLNN FIA query consumes, so the attention transpose is a view.
-                query = x.new_empty((num_heads, 16, head_dim))
+                # Token-major BSND [16, 2048] ([M, H, D]) -- matches the packed OpSpec return directly.
+                query = x.new_empty((16, num_heads * head_dim))
                 self._qkv_bias_rope_m16(
                     query, k_cache, v_cache, projected, bias, cos, sin, int(start)
                 )
@@ -523,25 +505,13 @@ class CannAction:
             eps,
             allow_gate=True,
         )
-        # action-gemm-m16 qkv blade (XINFER_ASCEND_ACTION_GEMM_M16=qkv, default off): the m16
-        # action QKV projection rides the bitwise Cube kernel; the route is
-        # lock-free with no shared buffers (the WALLOSS-QKV capacity win).
-        if (action_gemm_m16.enabled("qkv")
-                and (m, n, x.shape[1]) == (16, 2560, 1024)
-                and x.dtype == weight.dtype == torch.bfloat16
-                and x.is_contiguous() and weight.is_contiguous()
-                and x.device.type == "npu"):
-            projected_ctx = contextlib.nullcontext(action_gemm_m16.qkv_fp32(x, weight))
-        else:
-            projected_ctx = self._accumulator(x, weight)
-        with projected_ctx as y:
+        with self._accumulator(x, weight) as y:
             _check_tensor(y, "accumulator result", x.device, (m, n), (torch.float32,))
             # One AOT kernel applies per-head normalization and partial RoPE, appends K/V,
             # and stores Q head-major alongside the packed gate.
             finish = _qkv_2b_cache_finish_pair()
             if (
                 finish is not None
-                and os.environ.get("XINFER_ASCEND_ACTION_QKV_NORM_ROPE_CACHE", "0") == "1"
                 and (m, n, x.shape[1], num_heads, num_kv_heads, head_dim)
                 == (16, 5120, 1024, 8, 2, 256)
                 and float(eps) == 1e-6
@@ -646,7 +616,7 @@ class CannAction:
     ):
         """Project BF16 rows, apply FP32 bias and RoPE, and append BF16 K/V.
 
-        Return packed query rows ``[M, H*D]`` from both native and composed finishes.
+        Return packed query rows ``[M, H*D]`` directly in physical token-major BSND order.
         """
         m, n = self._check_qkv(
             x,
@@ -678,35 +648,26 @@ class CannAction:
                 and m % 4 == 0 and m > 16
                 and all(t.is_contiguous() for t in (projected, bias, cos, sin, k_cache, v_cache))
             ):
-                # The fused kernel writes Q in [H, M, D] order.
-                query = x.new_empty((num_heads, m, head_dim))
+                # Fused prefill kernel writes Q directly in token-major BSND [M, H, D] ([M, H*D]).
+                query = x.new_empty((m, num_heads * head_dim))
                 self._qkv_bias_rope_prefill(query, k_cache, v_cache, projected, bias, cos, sin, int(start))
-                return query.transpose(0, 1).reshape(m, num_heads * head_dim)
+                return query
             if (
-                (m, n, x.shape[1], num_heads, num_kv_heads, head_dim, start)
-                == (16, 2560, 1024, 16, 2, 128, 768)
-                and bias is not None and bias.dtype == torch.bfloat16 and cos.shape == (16, 64)
-                and all(t.is_contiguous() for t in (projected, bias, cos, sin, k_cache, v_cache))
-            ):
-                # The fused M16 epilogue rides the NV-named entry's cache-append
-                # form: input=FP32 accumulator, q/k_weight=K/V caches,
-                # rotary=start row, epsilon=0 (weight is not re-read).
-                query = x.new_empty((num_heads, m, head_dim))
-                CORE.action_qkv_gemm_norm_rope(
-                    query, projected, weight, bias, k_cache, v_cache, cos, sin,
-                    int(start), 0.0,
-                )
-                return query.transpose(0, 1).reshape(m, num_heads * head_dim)
-            if (
-                callable(self._qkv_bias_rope_m16)
-                and (m, n, x.shape[1], num_heads, num_kv_heads, head_dim)
+                (m, n, x.shape[1], num_heads, num_kv_heads, head_dim)
                 == (16, 2560, 1024, 16, 2, 128)
                 and bias is not None and bias.dtype == torch.bfloat16 and cos.shape == (16, 64)
                 and all(t.is_contiguous() for t in (projected, bias, cos, sin, k_cache, v_cache))
             ):
-                query = x.new_empty((num_heads, m, head_dim))
-                self._qkv_bias_rope_m16(query, k_cache, v_cache, projected, bias, cos, sin, int(start))
-                return query.transpose(0, 1).reshape(m, num_heads * head_dim)
+                # Fused M16 epilogue writes Q directly in token-major BSND [16, 2048] for any start >= 0.
+                query = x.new_empty((m, num_heads * head_dim))
+                if callable(self._qkv_bias_rope_m16):
+                    self._qkv_bias_rope_m16(query, k_cache, v_cache, projected, bias, cos, sin, int(start))
+                else:
+                    CORE.action_qkv_gemm_norm_rope(
+                        query, projected, weight, bias, k_cache, v_cache, cos, sin,
+                        int(start), 0.0,
+                    )
+                return query
             y = projected if bias is None else projected + bias.float()
             return self._write_qkv(
                 y,

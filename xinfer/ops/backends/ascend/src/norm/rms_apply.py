@@ -16,8 +16,11 @@
 # under the License.
 
 """Apply a supplied per-row FP32 reciprocal RMS to H2048 BF16 input.
-Compute (x * rstd) * (1 + weight) in FP32 vector lanes and round once to
-BF16 on store. The caller owns the statistics reduction."""
+
+Compute ``(x * rstd) * (1 + weight)`` in FP32 vector lanes and round once to
+BF16 on store without spilling the 6 KiB VF vector stack under CANN 9.3 BiSheng.
+The caller owns the statistics reduction.
+"""
 
 import tilelang.ascend.language as T
 
@@ -28,30 +31,10 @@ LANES = 64
 
 
 def apply_rstd(width=WIDTH):
-    W = width
-    R = ROWS
-    L = LANES
+    w_cols = width
+    rows_tile = ROWS
+    lanes = LANES
 
-    body_lines = []
-    for c in range(W // L):
-        off = f"r * {W} + {c * L}"
-        body_lines.append(f's0_{c} = T.simd.vld(x_ub[{off}], dist="UNPK_B16")')
-    apply_lines = []
-    for c in range(W // L):
-        apply_lines.append(f'sr_{c} = T.simd.vcvt(s0_{c}, "float32", part=0)')
-        apply_lines.append(f'wv_{c} = T.simd.vld(w32_ub[{c * L}])')
-        apply_lines.append(
-            f'v_{c} = T.simd.vmul(T.simd.vmul(sr_{c}, inv, m), wv_{c}, m)')
-    store_lines = []
-    for c in range(W // L):
-        store_lines.append(
-            f'T.simd.vsts(out_ub[r * {W} + {c * L}],'
-            f' T.simd.vcvt(v_{c}, "bfloat16", round="ROUND_R"), dist="PK_B32")')
-    loads_x = "\n".join(f"                            {ln}" for ln in body_lines)
-    applies_text = "\n".join(f"                            {ln}" for ln in apply_lines)
-    stores_text = "\n".join(f"                            {ln}" for ln in store_lines)
-
-    template = f"""
     @T.prim_func
     def main(
         xh: T.handle,
@@ -76,22 +59,22 @@ def apply_rstd(width=WIDTH):
         x = T.match_buffer(xh, (rows * x_stride,), "bfloat16")
         residual = T.match_buffer(rh, (rows * residual_stride,), "bfloat16")
         summed = T.match_buffer(sh, (rows * sum_stride,), "bfloat16")
-        weight = T.match_buffer(wh, (W * weight_words,), "uint16")
+        weight = T.match_buffer(wh, (w_cols * weight_words,), "uint16")
         output = T.match_buffer(yh, (rows * output_stride,), "bfloat16")
         stats = T.match_buffer(ih, (rows, stats_stride), "float32")
         with T.Kernel(CORES) as core:
-            x_ub = T.alloc_shared((R * W,), "bfloat16")
-            out_ub = T.alloc_shared((R * W,), "bfloat16")
-            w_raw = T.alloc_shared((W * 2,), "uint16")
-            w32_ub = T.alloc_shared((W,), "float32")
-            r_ub = T.alloc_shared((R,), "float32")
-            T.annotate_buffer_versions({{x_ub: 2, out_ub: 1}})
+            x_ub = T.alloc_shared((rows_tile * w_cols,), "bfloat16")
+            out_ub = T.alloc_shared((rows_tile * w_cols,), "bfloat16")
+            w_raw = T.alloc_shared((w_cols * 2,), "uint16")
+            w32_ub = T.alloc_shared((w_cols,), "float32")
+            r_ub = T.alloc_shared((rows_tile,), "float32")
+            T.annotate_buffer_versions({x_ub: 2, out_ub: 1})
             if weight_words == 1:
-                T.copy(weight[:W], w_raw[:W])
+                T.copy(weight[:w_cols], w_raw[:w_cols])
             else:
-                T.copy(weight[: W * 2], w_raw)
+                T.copy(weight[: w_cols * 2], w_raw)
             with T.SimtVF(threads=256):
-                for col in T.Parallel(W):
+                for col in T.Parallel(w_cols):
                     if weight_words == 1:
                         w32_ub[col] = T.reinterpret(
                             "float32", T.cast(w_raw[col], "uint32") << 16
@@ -104,36 +87,32 @@ def apply_rstd(width=WIDTH):
                         )
                     if centered != 0:
                         w32_ub[col] = w32_ub[col] + T.float32(1)
-            for step in T.Pipelined(T.ceildiv(rows, CORES * R), num_stages=2):
-                r0 = (step * CORES + core) * R
+            for step in T.Pipelined(T.ceildiv(rows, CORES * rows_tile), num_stages=2):
+                r0 = (step * CORES + core) * rows_tile
                 if r0 < rows:
-                    base = r0 * W
-                    T.copy(x[base : base + R * W], x_ub)
+                    base = r0 * w_cols
+                    T.copy(x[base : base + rows_tile * w_cols], x_ub)
                     with T.SimtVF(threads=256):
-                        for r in T.Parallel(R):
+                        for r in T.Parallel(rows_tile):
                             r_ub[r] = stats[r0 + r, 0]
                     with T.SimdVF():
                         m = T.simd.pset(32)
-                        for r in range(R):
+                        for r in T.serial(rows_tile):
                             inv = T.simd.vdup(r_ub[r], "float32")
-{loads_x}
-{applies_text}
-{stores_text}
-                    T.copy(out_ub, output[base : base + R * W])
-"""
+                            for c in T.serial(w_cols // lanes):
+                                off = r * w_cols + c * lanes
+                                s0 = T.simd.vld(x_ub[off], dist="UNPK_B16")
+                                sr = T.simd.vcvt(s0, "float32", part=0)
+                                wv = T.simd.vld(w32_ub[c * lanes])
+                                v = T.simd.vmul(T.simd.vmul(sr, inv, m), wv, m)
+                                T.simd.vsts(
+                                    out_ub[off],
+                                    T.simd.vcvt(v, "bfloat16", round="ROUND_R"),
+                                    dist="PK_B32",
+                                )
+                    T.copy(out_ub, output[base : base + rows_tile * w_cols])
 
-    template = chr(10).join(
-        line[4:] if line.startswith("    ") else line for line in template.split(chr(10))
-    )
-    namespace = {"T": T, "W": W, "R": R, "L": L, "CORES": CORES}
-    source_name = f"<rms-apply-vec-{width}>"
-    import linecache
-    linecache.cache[source_name] = (
-        len(template), None,
-        [line + chr(10) for line in template.split(chr(10))], source_name
-    )
-    exec(compile(template, source_name, "exec"), namespace)
-    return namespace["main"]
+    return main
 
 
 def build_programs():

@@ -7,7 +7,7 @@
 namespace xinfer::build_info {
 
 // Comma-separated SoCs this library was compiled for (e.g. "ascend950dt9582"). The SoC string is the vendor's
-// device name normalized to lowercase alphanumerics, the same string xinfer/platforms/npu.py derives from
+// device name normalized to lowercase alphanumerics, the same string xinfer/platforms/npu/__init__.py derives from
 // torch_npu's device properties and reports as the platform's arch, so a registered kernel matches its platform
 // exactly. Kernels exist only for these SoCs; the Python loader (../_native.py) registers nothing for a library
 // that reports none.

@@ -113,7 +113,7 @@ def environment(npu: bool = False) -> dict:
             ascend_jit_available = find_spec("tilelang.ascend.torch_exchange") is not None
         except ImportError:
             ascend_jit_available = False
-        jit_source = Path(_native.__file__).parent / "src" / "gemm" / "g2112_tilelang.py"
+        jit_source = Path(_native.__file__).parent / "src" / "gemm" / "jit_projections.py"
         result["tilelang"] = dict(version=tilelang_version, ascend_available=ascend_jit_available,
                                   jit_source=str(jit_source.resolve()),
                                   jit_source_sha256=hashlib.sha256(jit_source.read_bytes()).hexdigest(),

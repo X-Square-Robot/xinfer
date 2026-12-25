@@ -145,6 +145,66 @@ def test_bf16_vision_uses_the_selected_projection_op(tiny, split_vision_ops):
     assert set(stages["vision"]) & {"qkv_rope_split", "qkv_rope_epilogue"} == {"qkv_rope_split"}
 
 
+def test_mxfp8_vision_dispatches_qkv_rope_split_via_op_table_and_fallback(tiny, monkeypatch):
+    from functools import wraps
+
+    from xinfer.models.wall_oss_1_0_nano.model import WallOSS10Nano
+    from xinfer.ops.backends.ascend import mxfp8_qkv_rope
+
+    monkeypatch.setattr(
+        mxfp8_qkv_rope,
+        "qkv_rope_split",
+        lambda *args, **kwargs: pytest.fail("direct ascend mxfp8_qkv_rope.qkv_rope_split bypassed op table"),
+    )
+
+    # 1. reference_only selects reference:mxfp8_qkv_rope_split cleanly.
+    ref_calls = []
+
+    def record_ref(implementation):
+        def call(*args, **kwargs):
+            if implementation.op in ("mxfp8_qkv_rope_split", "mxfp8_qkv_rope_epilogue"):
+                ref_calls.append((implementation.op, implementation.backend))
+            return implementation.function(*args, **kwargs)
+
+        return call
+
+    ref_table = ops.registry.build_table(resolve_platform("cpu"), reference_only=True).wrapped(record_ref)
+    with ops.use_ops(ref_table):
+        model = WallOSS10Nano.from_checkpoint(tiny.checkpoint, device="cpu", quantization="mxfp8")
+    _run(model, "vision", _inputs(model))
+    assert ref_calls and set(ref_calls) == {("mxfp8_qkv_rope_split", "reference")}
+    assert "mxfp8_qkv_rope_split" in model.capabilities().stage_ops["vision"]
+
+    # 2. Pinning mxfp8_qkv_rope_epilogue routes mxfp8_qkv_rope_split through that selected packed fallback.
+    registry = ops.OpRegistry()
+    for name in ops.registry.names():
+        registry.define(ops.registry.spec(name))
+    epi_ref = registry.spec("mxfp8_qkv_rope_epilogue").reference
+    split_ref = registry.spec("mxfp8_qkv_rope_split").reference
+    epi_calls, split_calls = [], []
+
+    @wraps(epi_ref)
+    def custom_epilogue(*args, **kwargs):
+        epi_calls.append(args[5])
+        return epi_ref(*args, **kwargs)
+
+    @wraps(split_ref)
+    def custom_split(*args, **kwargs):
+        split_calls.append(args[5])
+        return split_ref(*args, **kwargs)
+
+    registry.add("mxfp8_qkv_rope_epilogue", custom_epilogue, backend="test-epi", platforms=("cpu",),
+                 contract=ops.Contract(numerics="bitwise"))
+    registry.add("mxfp8_qkv_rope_split", custom_split, backend="test-split", platforms=("cpu",),
+                 contract=ops.Contract(numerics="bitwise"))
+    pinned = registry.build_table(resolve_platform("cpu"), backends={"mxfp8_qkv_rope_epilogue": "test-epi"})
+    assert pinned.selection("mxfp8_qkv_rope_split").backend == "test-epi"
+    with ops.use_ops(pinned):
+        pinned_model = WallOSS10Nano.from_checkpoint(tiny.checkpoint, device="cpu", quantization="mxfp8")
+    _run(pinned_model, "vision", _inputs(pinned_model))
+    assert epi_calls and not split_calls
+
+
 def test_bf16_prefill_uses_the_selected_split_and_layer_norms(tiny):
     from xinfer.models.wall_oss_1_0_nano.model import WallOSS10Nano
 

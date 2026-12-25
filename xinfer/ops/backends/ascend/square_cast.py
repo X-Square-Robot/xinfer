@@ -1,77 +1,20 @@
-"""SQUARE_CAST mount (kernel launchers + the plain-finish Matmul route for the XINFER_ASCEND_SQUARE_CAST class).
-
-Route points (all envelope-guarded with fail-safe fallback to the released chains):
-
-``qksq``    — GDN prefill qk stats pre-pass in glue.cann_gated_delta_net
-              (gdn_layout branch): ONE kernel writes f32(RNE_bf16(qk*qk)) over the
-              strided qk window of x_t; the aclnn ReduceSum/Adds/Rsqrt that
-              follow read bit-identical bits (replaces aclnnMul + the sum's
-              implicit bf16->f32 cast kernel).
-``rawsq``   — GDN gdrtailmix raw stats pre-pass: Cast(raw f32) + Square in ONE
-              kernel writing RNE_f32(a*a); aclnn Mean/Adds/Rsqrt unchanged and
-              bit-identical (replaces aclnnInplaceCopy_Cast + aclnnPow).
-``finplain``— the plain-finish prefill GEMMs ([P,K]x[N,K], no bias/residual/
-              activation) ride a single bf16 aclnnMatmul instead of the FP32
-              Mm + Cast pair. Probed bitwise on all production (m, k, n)
-              shapes (12/12 zero flips): both kernels accumulate FP32 and
-              round once in the final store (the 2b-m16 precedent, widened).
-
-Bitwise contract: qksq/rawsq/finplain are bit-identical to the released chains.
-Every route keeps the consumers' operand contracts unchanged.
-Route counters land in $XINFER_ASCEND_SQUARE_CAST_STATS[-pidN].json at shutdown.
-"""
+"""Fused BF16-to-FP32 square pre-pass kernels for Gated DeltaNet RMS statistics."""
 
 from __future__ import annotations
 
-import atexit
 import ctypes
-import json
-import os
 
 import torch
 
 from xinfer.ops.backends.ascend import _native
 
-FAMILIES = ("qksq", "rawsq", "finplain")
-_ENABLED = None
-_LIB = None
-_BROKEN = set()
-_STATS = {f: [0, 0] for f in FAMILIES}
-
-
-def enabled(family: str) -> bool:
-    global _ENABLED
-    if _ENABLED is None:
-        raw = os.environ.get("XINFER_ASCEND_SQUARE_CAST", "off").strip().lower()
-        if raw in ("", "off", "0", "false", "no"):
-            _ENABLED = frozenset()
-        elif raw in ("1", "all", "on"):
-            _ENABLED = frozenset(FAMILIES)
-        else:
-            wanted = {t.strip() for t in raw.split(",")}
-            unknown = wanted - set(FAMILIES)
-            if unknown:
-                raise RuntimeError(f"XINFER_ASCEND_SQUARE_CAST unknown families: {sorted(unknown)}")
-            _ENABLED = frozenset(wanted)
-    return family in _ENABLED and family not in _BROKEN
-
-
-def _break(family):
-    _BROKEN.add(family)
-    _STATS[family][1] += 1
-
-
-def _lib():
-    return _native.core_library()
-
 
 def _entry(name, pointers, scalars):
-    call = getattr(_lib(), f"xinfer_aot_{name}_call")
+    lib = _native.core_library()
+    call = getattr(lib, f"xinfer_aot_{name}_call")
     call.restype = ctypes.c_int32
-    call.argtypes = [ctypes.c_void_p] * pointers + [ctypes.c_int64] * scalars + [
-        ctypes.c_void_p
-    ]
-    err = getattr(_lib(), f"xinfer_aot_{name}_get_last_error")
+    call.argtypes = [ctypes.c_void_p] * pointers + [ctypes.c_int64] * scalars + [ctypes.c_void_p]
+    err = getattr(lib, f"xinfer_aot_{name}_get_last_error")
     err.restype = ctypes.c_char_p
     return call, err
 
@@ -94,30 +37,8 @@ def _launch(name, tensors, scalars):
     return True
 
 
-def _routed(family):
-    _STATS[family][0] += 1
-
-
-def dump_stats():
-    base = os.environ.get("XINFER_ASCEND_SQUARE_CAST_STATS")
-    if not base:
-        return
-    try:
-        with open(base + f"-pid{os.getpid()}.json", "w") as fh:
-            json.dump({k: dict(routed=v[0], fell_back=v[1]) for k, v in _STATS.items()}, fh)
-    except Exception:
-        pass
-
-
-# ---------------------------------------------------------------- kernels --
-
-
 def qksq(x_t, tokens, two_hk, dk):
-    """sq[1, tokens, two_hk, dk] f32 = f32(RNE_bf16(qk*qk)); qk = x_t rows' window.
-
-    Bitwise equal to cast(mul(qk, qk)) -- the aclnn ReduceSum input bits do
-    not change. Returns None (caller falls back) on any envelope miss.
-    """
+    """Compute ``f32(RNE_bf16(qk * qk))`` over the strided QK window of ``x_t``."""
     width = x_t.shape[-1]
     qcols = two_hk * dk
     if not (
@@ -130,16 +51,11 @@ def qksq(x_t, tokens, two_hk, dk):
     sq = torch.empty(tokens * qcols, dtype=torch.float32, device=x_t.device)
     if not _launch("qksq_c6144", (sq, x_t.view(-1)), (tokens,)):
         return None
-    _routed("qksq")
     return sq.view(1, tokens, two_hk, dk)
 
 
 def rawsq(out, tokens, hv, dv):
-    """sq[tokens*hv, dv] f32 = RNE_f32(raw_f32 ** 2); raw = out.view(-1, dv).
-
-    Bitwise equal to out.view(-1, dv).float().pow(2) elementwise. The aclnn
-    Mean/Adds/Rsqrt that follow read the same bits.
-    """
+    """Compute ``RNE_f32(float32(raw) ** 2)`` over ``out.view(-1, dv)``."""
     total = tokens * hv
     if not (
         out.dtype == torch.bfloat16 and out.is_contiguous()
@@ -151,14 +67,4 @@ def rawsq(out, tokens, hv, dv):
     sq = torch.empty(total * dv, dtype=torch.float32, device=out.device)
     if not _launch("rawsq_r128", (sq, out.view(-1)), (total,)):
         return None
-    _routed("rawsq")
     return sq.view(total, dv)
-
-
-atexit.register(dump_stats)
-
-
-def finplain(x, weight_t):
-    """Single bf16 Matmul for the plain-finish envelope (hook D route)."""
-    _routed("finplain")
-    return torch.matmul(x, weight_t)

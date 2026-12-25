@@ -91,17 +91,6 @@ void apply_rstd_c2048(TensorView out, TensorView x, TensorView rstd, TensorView 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(apply_rstd_c2048, xinfer::aot::norm_glue::apply_rstd_c2048);
 
 extern "C" {
-int32_t xinfer_aot_mulcast_c6144_call(void*, void*, void*, int64_t, void* stream);
-const char* xinfer_aot_mulcast_c6144_get_last_error();
-}
-
-void mulcast_c6144(TensorView out, TensorView g, TensorView acc, int64_t rows) {
-  xinfer::aot::glue::Launch("mulcast_c6144", xinfer_aot_mulcast_c6144_call,
-                            xinfer_aot_mulcast_c6144_get_last_error, out, g, acc, rows);
-}
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(mulcast_c6144, xinfer::aot::norm_glue::mulcast_c6144);
-
-extern "C" {
 int32_t xinfer_aot_normprep_c2048_call(void*, void*, void*, void*, int64_t, void* stream);
 const char* xinfer_aot_normprep_c2048_get_last_error();
 }

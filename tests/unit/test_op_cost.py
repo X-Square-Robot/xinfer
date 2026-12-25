@@ -100,6 +100,7 @@ FORMULA_CASES = {
                                  OpCost(4 * 16 * 2 * 4 * 5 * 10, 1280 + 8 + 2 * 1280, 1280, "bf16")),
     "flow_velocity_euler": ((VALUES, STREAM, t(4, 32), 0.1), OpCost(2 * 6 * 4 * 32, 96 + 384 + 256, 96, "bf16")),
 }
+FORMULA_CASES["mxfp8_qkv_rope_split"] = FORMULA_CASES["mxfp8_qkv_rope_epilogue"]
 FORMULA_CASES["qkv_rope_split"] = FORMULA_CASES["qkv_rope_epilogue"]
 
 

@@ -122,7 +122,7 @@
 
 | 层 | 用词 | 出现在 | 不用于 |
 |---|---|---|---|
-| torch 设备 | `npu` | 设备串 `npu:0`、`torch.npu` / `torch_npu` 接口、`platforms/npu.py`（解析 torch 设备的模块）、`Platform.is_npu`、`NpuJpegDecoder` | 后端或厂商标识 |
+| torch 设备 | `npu` | 设备串 `npu:0`、`torch.npu` / `torch_npu` 接口、`platforms/npu/__init__.py`（解析 torch 设备的模块）、`Platform.is_npu`、`NpuJpegDecoder` | 后端或厂商标识 |
 | 平台与后端 | `ascend` | `PlatformCapabilities.device_type == "ascend"`、平台名 `ascend-<arch>`、`xinfer/ops/backends/ascend/`、算子选择 `ascend:kernels` | torch 设备串 |
 | 工具链 | `cann` | 关于 DVPP、ACLNN、FIA 的正文与错误文本；`load_npu_media` 导入 CANN 的 Python ACL | 任何选择器 |
 
@@ -132,7 +132,7 @@
 2. 标识"由哪块硬件、哪个后端来服务"的东西——`device_type`、平台名、后端包、选择名——用 `ascend`。
 3. 厂商软件栈用 `cann`，只出现在正文与错误信息里，从不作为选择器。
 4. 因此 `Platform.name` 是 `ascend-<arch>`，例如 `ascend-950dt9582`，与它的 `device_type` 和后端一致。
-   `Platform.is_npu` 与 `platforms/npu.py` 里的 `npu` 回答的是设备层的问题"这是不是一个 torch NPU 设备"，
+   `Platform.is_npu` 与 `platforms/npu/__init__.py` 里的 `npu` 回答的是设备层的问题"这是不是一个 torch NPU 设备"，
    所以这两处保留 `npu`。
 5. 外部名字保持原拼写：`npu-smi`、`torch_npu`、`ASCEND_HOME` 与厂商错误文本按原样引用，不按上述规则改写。
 
@@ -801,7 +801,14 @@ XInfer/
 │   ├── platforms/
 │   │   ├── interface.py            # Platform、PlatformCaps
 │   │   ├── detect.py               # 识别 sm120 / sm110 / cpu，并发现经 xinfer.platforms 入口注册的外部平台
-│   │   ├── cuda.py                 # stream、event、图、显存预算；按架构的能力表
+│   │   ├── devices.py              # 设备操作和 JPEG 解码器选择
+│   │   ├── cuda/
+│   │   │   ├── __init__.py         # CUDA 设备发现与能力
+│   │   │   └── jpeg.py             # nvImageCodec
+│   │   ├── npu/
+│   │   │   ├── __init__.py         # TorchNPU 设备发现与能力
+│   │   │   └── jpeg.py             # CANN DVPP VDEC 和 VPC
+│   │   ├── rpu/                    # RPU 平台
 │   │   ├── cpu.py                  # 参考平台（测试用）：线程模拟异步 stream 与 event
 │   │   └── conformance.py          # 平台契约套件，厂商在自己的 CI 中运行（§13.3）
 │   ├── ops/

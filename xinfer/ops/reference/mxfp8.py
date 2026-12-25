@@ -415,3 +415,17 @@ def qkv_rope_epilogue(x, weight, bias: torch.Tensor, cos: torch.Tensor, sin: tor
     """
     return bf16_qkv_rope_epilogue(dequantize(*x), dequantize(*weight), bias, cos, sin, num_heads,
                                   head_dim).to(torch.bfloat16)
+
+
+def qkv_rope_split(x, weight, bias: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, num_heads: int,
+                   head_dim: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``qkv_rope_epilogue`` as three ``[M, H, D]`` tensors, with no prescribed storage strides."""
+    return qkv_rope_split_from(qkv_rope_epilogue, x, weight, bias, cos, sin, num_heads, head_dim)
+
+
+def qkv_rope_split_from(project, x, weight, bias: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
+                        num_heads: int, head_dim: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Bind a packed rotary projection and return its three attention views."""
+    rows = x[0].shape[0]
+    out = project(x, weight, bias, cos, sin, num_heads, head_dim)
+    return out.view(rows, 3, num_heads, head_dim).unbind(1)

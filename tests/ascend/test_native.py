@@ -11,7 +11,7 @@ import pytest
 
 from xinfer import ops
 from xinfer.ops.backends.ascend import _native, _support
-from xinfer.ops.backends.ascend.src.gemm import g2112_tilelang
+from xinfer.ops.backends.ascend.src.gemm import jit_projections
 from xinfer.ops.registry import OpRegistry
 
 SOURCE = Path(__file__).parents[2] / "xinfer/ops/backends/ascend/_native.py"
@@ -136,4 +136,4 @@ def test_vendor_registration_version_is_independent_of_the_native_library(monkey
 def test_projection_reuses_the_source_jit_factory():
     from xinfer.ops.backends.ascend import cann_projection
 
-    assert cann_projection.accumulator_route is g2112_tilelang.accumulator_route
+    assert cann_projection.accumulator_route is jit_projections.accumulator_route

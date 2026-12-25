@@ -1,5 +1,5 @@
 """Ascend projection layout, launch support and composed operators."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -61,16 +61,37 @@ def test_expanded_rotary_tables_are_shared_only_while_sources_are_valid():
     torch.testing.assert_close(second[0], torch.full((5, 8), 0.5), rtol=0, atol=0)
 
 
+def test_gdn_split_scales_the_fp32_accumulator_before_rounding(monkeypatch):
+    from xinfer.ops.backends.ascend import _projection_layout as layout, finishbf16, projection_norm_epilogue
+
+    x = torch.zeros(1, 2048, dtype=torch.bfloat16)
+    x[0, :2] = torch.tensor([1, 1 / 256])
+    weight = torch.ones(1, 2048, dtype=x.dtype).expand(8224, -1)
+    scale = torch.tensor([1.5])
+    acc = torch.full((1, 8224), 1 + 1 / 256)
+    projection = SimpleNamespace(accumulator=lambda x, w: nullcontext(acc))
+
+    def launch(name, tensors, scalars):
+        left, right, product, rows = tensors
+        scaled = product.float() * rows[:, None]
+        left.copy_(scaled[:, :6144])
+        right.copy_(scaled[:, 6144:])
+        return True
+
+    for module in (finishbf16, projection_norm_epilogue):
+        monkeypatch.setattr(module, "_flat", lambda t: True)
+        monkeypatch.setattr(module, "_launch", launch)
+    split = layout.gemm_split(x, weight, 6144, scale, projection)
+    torch.testing.assert_close(torch.cat(split, dim=1), (acc * 1.5).bfloat16(), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("split_size", [4096, 7168])
-def test_other_split_points_bypass_both_fixed_width_kernels(monkeypatch, split_size):
-    from xinfer.ops.backends.ascend import _projection_layout as layout, gemm
+def test_other_split_points_bypass_the_fixed_width_kernel(monkeypatch, split_size):
+    from xinfer.ops.backends.ascend import gemm
 
     def unexpected(*args):
         pytest.fail("a fixed-width ZBA path was selected for a different split")
 
-    monkeypatch.setattr(layout.finishbf16, "enabled", lambda family: True)
-    monkeypatch.setattr(layout.finishbf16, "zbasplit_bf16", unexpected)
-    monkeypatch.setattr(layout.projection_norm_epilogue, "enabled", lambda family: True)
     monkeypatch.setattr(gemm, "cann_projection", SimpleNamespace(accumulator=unexpected))
     monkeypatch.setattr(gemm, "gemm_epilogue", reference.gemm_epilogue)
     x = torch.tensor([[1.0], [2.0]], dtype=torch.bfloat16)
@@ -84,23 +105,21 @@ def test_other_split_points_bypass_both_fixed_width_kernels(monkeypatch, split_s
 def test_fused_projection_execution_errors_do_not_fall_back(monkeypatch):
     from xinfer.ops.backends.ascend import _projection_layout as layout
 
-    monkeypatch.setattr(layout.finishbf16, "enabled", lambda family: True)
-
     def fail(*args):
         raise RuntimeError("launch failed")
 
-    monkeypatch.setattr(layout.finishbf16, "zbasplit_bf16", fail)
+    monkeypatch.setattr(layout.projection_norm_epilogue, "zbasplit", fail)
+    projection = SimpleNamespace(accumulator=lambda x, w: nullcontext(torch.ones(5, 8224)))
     with pytest.raises(RuntimeError, match="launch failed"):
-        layout.gemm_split(torch.ones(5, 16), torch.ones(8224, 16), 6144, torch.ones(5), None)
+        layout.gemm_split(torch.ones(5, 16), torch.ones(8224, 16), 6144, torch.ones(5), projection)
 
 
 def test_composite_projection_does_not_activate_previously_unselected_fusions(monkeypatch):
-    from xinfer.ops.backends.ascend import gemm, fused_rmsnorm
+    from xinfer.ops.backends.ascend import fused_rmsnorm, gemm
 
     def unselected(*args, **kwargs):
         pytest.fail("the composite operator activated an unselected fusion")
 
-    monkeypatch.setattr(fused_rmsnorm, "enabled", lambda family: True)
     monkeypatch.setattr(fused_rmsnorm, "gemm_add_rmsnorm", unselected)
     monkeypatch.setattr(gemm, "cann_projection", SimpleNamespace(
         _stable_contiguous=lambda weight: weight.contiguous(), gemm_add_rms_norm=unselected))
@@ -190,7 +209,6 @@ def test_m16_qkv_native_and_composed_finishes_both_return_packed_rows(monkeypatc
     width = q_width + 2 * kv_width
     projected = torch.arange(rows, dtype=torch.float32)[:, None] + torch.arange(width) / 32
     expected_q, expected_k, expected_v = projected.bfloat16().split((q_width, kv_width, kv_width), dim=1)
-    expected_head_major_q = expected_q.view(rows, heads, head_dim).transpose(0, 1)
     expected_k = expected_k.view(rows, kv_heads, head_dim).transpose(0, 1)
     expected_v = expected_v.view(rows, kv_heads, head_dim).transpose(0, 1)
     calls = []
@@ -204,7 +222,8 @@ def test_m16_qkv_native_and_composed_finishes_both_return_packed_rows(monkeypatc
         calls.append(name)
         assert scalars == (start + rows, start)
         q, keys, values, *_ = tensors
-        q.view(heads, rows, head_dim).copy_(expected_head_major_q)
+        assert q.is_contiguous() and q.shape == (rows, q_width)
+        q.copy_(expected_q)
         keys[:, start:].copy_(expected_k)
         values[:, start:].copy_(expected_v)
 

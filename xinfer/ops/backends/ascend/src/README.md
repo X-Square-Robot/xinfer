@@ -1,9 +1,9 @@
 # Ascend kernel library
 
-The Wall-OSS and Wall-X 2B AOT entries build into `xinfer_kernels_ascend.so`, next to
+The WALL-OSS-0.5 and WALL-OSS-1.0-Nano AOT entries build into `xinfer_kernels_ascend.so`, next to
 the Python backend. TVM-FFI and the C-ABI launch adapters use the same library.
 
-The in-tree JIT entries compile during warmup.
+Optional JIT projection entries (`gemm/jit_projections.py`) compile during warmup when the TileLang compiler is available in the runtime environment and fall back to AOT / CANN projections otherwise.
 
 ## Build
 
@@ -32,15 +32,18 @@ are needed. The TileLang compiler and standard Ascend SDK remain toolchain depen
 | Directory | Operations |
 |---|---|
 | `gemm` | projections and fused projection finishes |
-| `attn` | attention and gated activation |
+| `attn` | unified split-KV cache attention (`attention_kvcache`) and gated packing |
 | `gdn` | Gated DeltaNet preparation and convolution |
 | `norm` | normalization and rotary/split layouts |
+| `mxfp8` | MXFP8 group-scale quantization and fused quantization epilogues |
+| `bf16` | BF16 fused epilogues such as GDN gate, Q/K norm and gated RMSNorm |
 | `denoise` | flow input and output |
 | `elem`, `finish` | elementwise and GEMM epilogues |
 | `common` | CANN bridges and build information |
 
 The build links the entries listed in `CMakeLists.txt`. The backend adapters
-define the launch ABIs and supported layouts. Kernel names describe their
+define the launch ABIs and supported layouts. Each per-operator Python module
+under a family directory (such as `mxfp8/quantize.py`) exports `build_programs()`. Kernel names describe their
 operation and, where needed, their specialization: `m16` means 16 rows,
 `h1024` a hidden width of 1024, and `rows8` an eight-row tile.
 FIA V5 names the version of the CANN API.

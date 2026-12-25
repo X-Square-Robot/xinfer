@@ -260,6 +260,8 @@ def test_gemm_family_glu_and_qkv_rope_forms():
     want = reference.qkv_rope_epilogue(mxfp8.dequantize(*x), mxfp8.dequantize(*wqkv), bias, angles.cos(),
                                        angles.sin(), 2, 32)
     assert torch.equal(out, want.bfloat16())
+    q, k, v = mxfp8.qkv_rope_split(x, wqkv, bias, angles.cos(), angles.sin(), 2, 32)
+    assert torch.equal(torch.stack((q, k, v), 1).reshape_as(out), out)
 
 
 def test_gemm_family_norms_quantize_the_bf16_norm():
