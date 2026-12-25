@@ -72,8 +72,27 @@ def qkv_rope_split(x_pair, weight_pair, bias, cos, sin, num_heads, head_dim):
     Always returns a 3-tuple (never ``None``).  Safe to capture in NPUGraph after warmup.
     """
     num_heads, head_dim = int(num_heads), int(head_dim)
+    if num_heads <= 0 or head_dim <= 0:
+        raise ValueError(f"mxfp8_qkv_rope_split: num_heads={num_heads} and head_dim={head_dim} must be positive")
     a_q, a_scales = x_pair
-    rows = a_q.shape[0]
+    if a_q.ndim != 2:
+        raise ValueError(f"mxfp8_qkv_rope_split: expected 2-D input activation, got shape {tuple(a_q.shape)}")
+    rows, k = a_q.shape
+    expected_w_shape = (3 * num_heads * head_dim, k)
+    if rows > 0 or weight_pair is not None:
+        if (
+            not (isinstance(weight_pair, (tuple, list)) and len(weight_pair) == 2)
+            or not isinstance(weight_pair[0], torch.Tensor)
+            or tuple(weight_pair[0].shape) != expected_w_shape
+        ):
+            got = (
+                tuple(weight_pair[0].shape)
+                if isinstance(weight_pair, (tuple, list))
+                and len(weight_pair) == 2
+                and isinstance(weight_pair[0], torch.Tensor)
+                else type(weight_pair).__name__
+            )
+            raise ValueError(f"mxfp8_qkv_rope_split: weight shape must be {expected_w_shape}, got {got}")
     if rows == 0:
         return tuple(torch.empty((0, num_heads, head_dim), dtype=torch.bfloat16, device=a_q.device) for _ in range(3))
 

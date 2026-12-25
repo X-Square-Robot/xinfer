@@ -330,3 +330,44 @@ def test_cpu_fallback_pure_torch_without_matmul_mock(num_heads, head_dim, partia
     expected = rope_qk_heads(y_ref, cos, sin, num_heads, head_dim).to(torch.bfloat16)
     for got, exp in zip(trip, expected.view(rows, 3, num_heads, head_dim).unbind(1)):
         assert torch.allclose(got.float(), exp.reshape(rows, num_heads, head_dim).float(), rtol=1e-3, atol=1e-4)
+
+
+@pytest.mark.parametrize("bad_w_shape", ((256, 128), (512, 128), (384, 64)))
+def test_rejects_weight_shape_mismatch_before_matmul_cpu(monkeypatch, bad_w_shape):
+    rows, k, num_heads, head_dim = 4, 128, 2, 64
+    x_pair = reference_mx.quantize(torch.randn((rows, k), dtype=torch.bfloat16))
+    weight_pair = reference_mx.quantize(torch.randn(bad_w_shape, dtype=torch.bfloat16))
+    angles = torch.randn((rows, head_dim // 2), dtype=torch.float32)
+    cos, sin = angles.cos(), angles.sin()
+
+    matmul_calls = []
+    launch_calls = []
+    monkeypatch.setattr(_mxfp8, "_mx_matmul", lambda *args, **kwargs: matmul_calls.append(args))
+    monkeypatch.setattr(mxfp8_qkv_rope._aot, "launch", lambda *args, **kwargs: launch_calls.append(args))
+
+    with pytest.raises(ValueError, match="weight shape"):
+        mxfp8_qkv_rope.qkv_rope_split(x_pair, weight_pair, None, cos, sin, num_heads, head_dim)
+    assert matmul_calls == []
+    assert launch_calls == []
+
+
+@pytest.mark.parametrize("bad_w_shape", ((256, 128), (384, 256)))
+@pytest.mark.parametrize("use_bias", (False, True))
+def test_rejects_weight_shape_mismatch_before_matmul_npu(npu950, monkeypatch, bad_w_shape, use_bias):
+    dev = npu950
+    rows, k, num_heads, head_dim = 4, 128, 2, 64
+    x_pair = _mxfp8.quantize(torch.randn((rows, k), dtype=torch.bfloat16, device=dev))
+    weight_pair = _mxfp8.quantize(torch.randn(bad_w_shape, dtype=torch.bfloat16, device=dev))
+    bias = torch.randn((3 * num_heads * head_dim,), dtype=torch.bfloat16, device=dev) if use_bias else None
+    angles = torch.randn((rows, head_dim // 2), dtype=torch.float32, device=dev)
+    cos, sin = angles.cos(), angles.sin()
+
+    matmul_calls = []
+    launch_calls = []
+    monkeypatch.setattr(_mxfp8, "_mx_matmul", lambda *args, **kwargs: matmul_calls.append(args))
+    monkeypatch.setattr(mxfp8_qkv_rope._aot, "launch", lambda *args, **kwargs: launch_calls.append(args))
+
+    with pytest.raises(ValueError, match="weight shape"):
+        mxfp8_qkv_rope.qkv_rope_split(x_pair, weight_pair, bias, cos, sin, num_heads, head_dim)
+    assert matmul_calls == []
+    assert launch_calls == []
