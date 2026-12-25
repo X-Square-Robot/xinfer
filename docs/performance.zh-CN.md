@@ -126,3 +126,7 @@ BF16 并发数据来自 11 月 13 日的测试，使用 SM120 算子版本 `7336
 ## 昇腾 950DT
 
 数据基于昇腾 950DT（`ascend950dt9582`，CANN 9.3.0、PyTorch 2.10.0、TorchNPU 与 `xinfer_kernels_ascend.so`）使用 [examples/ascend/](../examples/ascend/) 配方以及带校准的逐张量静态 HiFP8 checkpoint（`tools/quantize_hifp8.py`：一维 MSE 权重缩放、变精度余量平衡输出 MSE 静态激活校准与门控代数 SwiGLU 均衡）测得。表中单请求 P50 采用 NPU DVPP 图像解码与缩放（`image_preprocess_device="gpu"`），WALL-OSS-1.0-Nano 覆盖全部 216 条录制请求（在 `benchmarks/performance.py` 默认 50 次子集上，HiFP8 为 `18.0 ms`、MXFP8 为 `18.4 ms`、BF16 为 `21.1 ms`），WALL-OSS-0.5 在 `flow` + `rtc` 上测 50 次（`H=16, M_vit=2112, P=768`；在 `benchmarks/performance.py` 中，HiFP8 为 `29.5 ms`、MXFP8 为 `33.1 ms`、BF16 为 `44.8 ms`）。使用 CPU 图像预处理（`image_preprocess_device="cpu"`）时，WALL-OSS-1.0-Nano 单请求 P50 为 38.4 ms（BF16）、37.5 ms（MXFP8）和 35.8 ms（HiFP8），WALL-OSS-0.5 为 46.6 ms（BF16）、34.2 ms（MXFP8）和 32.8 ms（HiFP8）。闭环并发压测使用 DVPP 图像预处理（`"image_preprocess_device":"gpu"`，与 `examples/ascend/*.env` 一致）和带 RTC 的合成观测，每档运行 8 轮、每台机器人每轮 80 次请求（剔除前 20 次）；WALL-OSS-0.5 BF16 容量列报告零欠载线性服务容量，优化版 MXFP8 在 9 台处达到 1.5× 拐点（50.0 req/s），带校准的逐张量静态 HiFP8 在 10 台处达到 1.5× 拐点、11 台仍零欠载，并达峰值 58.6 req/s。构建、配方与 `msprof` 剖析细节见[昇腾指南](ascend950dt.zh-CN.md)、[HiFP8 指南](hifp8.zh-CN.md)和[昇腾 950DT HiFP8 技术报告](ascend950dt_hifp8_report.zh-CN.md)。
+
+## 统一实时调度器
+
+`xinfer-serve` 默认启用统一图论 DAG-RTOS 调度器（`--scheduler realtime`），由 `xinfer/profiles/scheduler/` 下 10 组实机校准的纯 Schema v2 JSON 画像驱动；`--scheduler fifo` 复用完全一致的 `DispatchKernel`。RTX 5090（`sm120`）与昇腾 950DT（`bf16`、`mxfp8` 及带校准的逐张量静态 HiFP8）上完整的 FIFO 与 DAG-RTOS 时延、混合关键性、突发过载、CPU 调度开销及硬件 `ScheduleTrace` 对齐基准数据见[实时调度器指南](realtime_scheduler.zh-CN.md)。

@@ -24,7 +24,7 @@
 
 - **实时分块（RTC）**　机器人执行当前动作段时，即可根据新观测预测下一段。
 - **单机器人极低时延**　WALL-OSS-1.0-Nano BF16 在 RTX 5090 上的单请求 P50 为 20.1 ms。
-- **单卡服务多机器人**　通过细粒度的分阶段调度，不同请求的推理阶段可在多个 CUDA stream 上异步并发执行。
+- **单卡服务多机器人**　通过统一 `DispatchKernel` 内核与纯 JSON 实测画像，在全部硬件架构、模型与量化精度上同构驱动 FIFO 与[实时图论 DAG-RTOS](docs/realtime_scheduler.zh-CN.md)调度器。
 - **低精度量化**　支持按层组对线性层使用 HiFP8（`HiFloat8`）、MXFP8 或 NVFP4。
 - **多硬件后端**　NVIDIA RTX 5090、Jetson Thor、昇腾 950DT、HUIXI-AI Rhino RPU（R1，适配中）。
 - **高性能算子库**　使用优化融合算子，可选 FlashAttention，也可接入其他算子库。
@@ -225,7 +225,7 @@ WALL-OSS-0.5 需要使用[内部 checkpoint 布局](docs/models/wall_oss_0_5.zh-
 | 任务 | 指南 |
 |---|---|
 | 部署 | [服务](docs/serving.zh-CN.md) · [配置](docs/configuration.zh-CN.md) · [监控指标](docs/metrics.zh-CN.md) |
-| 优化 | [算子](docs/kernels.zh-CN.md) · [RPU 算子](docs/rpu_ops.zh-CN.md) · [量化](docs/quantization.zh-CN.md) · [HiFP8](docs/hifp8.zh-CN.md) · [昇腾 950DT HiFP8 报告](docs/ascend950dt_hifp8_report.zh-CN.md) · [精度](docs/precision.zh-CN.md) · [性能剖析](docs/profiling.zh-CN.md) |
+| 优化 | [算子](docs/kernels.zh-CN.md) · [RPU 算子](docs/rpu_ops.zh-CN.md) · [量化](docs/quantization.zh-CN.md) · [HiFP8](docs/hifp8.zh-CN.md) · [昇腾 950DT HiFP8 报告](docs/ascend950dt_hifp8_report.zh-CN.md) · [实时调度器](docs/realtime_scheduler.zh-CN.md) · [精度](docs/precision.zh-CN.md) · [性能剖析](docs/profiling.zh-CN.md) |
 | 扩展 | [架构与设计](docs/design.zh-CN.md) · [模型接口](xinfer/models/interface.py) |
 
 ## 引用

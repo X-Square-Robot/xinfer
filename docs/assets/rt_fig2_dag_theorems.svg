@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 470" width="1080" height="470">
+  <defs>
+    <style>
+      .title { font: 700 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+      .sub { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #475569; }
+      .lbl { font: 700 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+      .txt { font: 400 10.3px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #334155; }
+      .mono { font: 600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #1d4ed8; }
+      .badge { font: 700 9.8px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #ffffff; }
+      .small { font: 400 9.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #64748b; }
+    </style>
+    <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 8.5 5 L 0 8.8 z" fill="#475569" style="fill: #475569;"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1080" height="470" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" style="fill: #ffffff; stroke: #e2e8f0;"/>
+  <text x="24" y="32" class="title" fill="#0f172a" style="fill: #0f172a;">Figure 2. Graph-Theoretic Concurrency Regimes &amp; Pareto Dominance Derived Purely from Measured G = (V, E, C, I)</text>
+  <text x="24" y="51" class="sub" fill="#475569" style="fill: #475569;">Every scheduling decision (κ_v, batch-vs-parallel dominance, coalescing window, and RTA admission) is computed from calibrated JSON profiles with zero platform hacks</text>
+
+  <!-- Card 1: Reverse-Topo Sub-Deadlines -->
+  <rect x="24" y="72" width="504" height="178" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.4" style="fill: #f8fafc; stroke: #cbd5e1;"/>
+  <rect x="24" y="72" width="504" height="28" rx="8" fill="#1d4ed8" style="fill: #1d4ed8;"/>
+  <text x="36" y="90" class="badge" fill="#ffffff" style="fill: #ffffff;">1. REVERSE-TOPOLOGICAL CRITICAL PATH &amp; SUB-DEADLINES</text>
+
+  <!-- Mini DAG diagram -->
+  <rect x="44" y="116" width="84" height="32" rx="6" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.3" style="fill: #eff6ff; stroke: #3b82f6;"/>
+  <text x="64" y="136" class="lbl" fill="#1e3a8a" style="fill: #1e3a8a;">v0 (src)</text>
+  <line x1="128" y1="132" x2="170" y2="132" stroke="#475569" stroke-width="1.5" marker-end="url(#arr)" style="stroke: #475569;"/>
+
+  <rect x="172" y="116" width="88" height="32" rx="6" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.3" style="fill: #eff6ff; stroke: #3b82f6;"/>
+  <text x="190" y="136" class="lbl" fill="#1e3a8a" style="fill: #1e3a8a;">v1 (mid)</text>
+  <line x1="260" y1="132" x2="302" y2="132" stroke="#475569" stroke-width="1.5" marker-end="url(#arr)" style="stroke: #475569;"/>
+
+  <rect x="304" y="116" width="96" height="32" rx="6" fill="#fef2f2" stroke="#dc2626" stroke-width="1.5" style="fill: #fef2f2; stroke: #dc2626;"/>
+  <text x="316" y="136" class="lbl" fill="#991b1b" style="fill: #991b1b;">v_s (sink)</text>
+  <text x="412" y="136" class="small" fill="#dc2626" style="fill: #dc2626;">tier="high"</text>
+
+  <text x="42" y="172" class="mono" fill="#1d4ed8" style="fill: #1d4ed8;">L_99(v) = max_{w ∈ out(v)} [ C_99(w, 1) + L_99(w) ],  L_99(v_s) = 0</text>
+  <text x="42" y="191" class="mono" fill="#1d4ed8" style="fill: #1d4ed8;">d_i(v)  = D_i - L_99(v)   (per-vertex EDF sub-deadline)</text>
+  <text x="42" y="212" class="txt" fill="#334155" style="fill: #334155;">• Works on any chain, diamond, or multi-sink StageGraph without stage names.</text>
+  <text x="42" y="229" class="txt" fill="#334155" style="fill: #334155;">• Sink drain priority yields to upstream iff min_up_dl + drain_band &lt; min_sink_dl.</text>
+
+  <!-- Card 2: Pareto Batch-vs-Parallel Dominance -->
+  <rect x="552" y="72" width="504" height="178" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.4" style="fill: #f8fafc; stroke: #cbd5e1;"/>
+  <rect x="552" y="72" width="504" height="28" rx="8" fill="#0f766e" style="fill: #0f766e;"/>
+  <text x="564" y="90" class="badge" fill="#ffffff" style="fill: #ffffff;">2. PARETO BATCH-VS-PARALLEL DOMINANCE &amp; CONCURRENCY κ_v</text>
+
+  <text x="568" y="122" class="mono" fill="#0f766e" style="fill: #0f766e;">batch_dominates_parallel(v, B):  C_50(v, B) / B &lt; (1 - ε) · 0.5 · I_50(v || v)</text>
+  <text x="568" y="141" class="mono" fill="#0f766e" style="fill: #0f766e;">w_pareto(v, b → b') = min(w_max, ((b' - b) / b') · [C(v,1) - ΔC / (b' - b)])</text>
+
+  <rect x="568" y="152" width="228" height="84" rx="6" fill="#ffffff" stroke="#99f6e4" stroke-width="1.1" style="fill: #ffffff; stroke: #99f6e4;"/>
+  <text x="578" y="169" class="lbl" fill="#0f766e" style="fill: #0f766e;">Ascend 950DT WALL-OSS-0.5 (HiFP8)</text>
+  <text x="578" y="185" class="txt" fill="#334155" style="fill: #334155;">• 0.5·I(A||A) = 3.70 ms/req (α=1.10)</text>
+  <text x="578" y="200" class="txt" fill="#334155" style="fill: #334155;">• B=4: 16.60/4 = 4.15 ms/req (slower!)</text>
+  <text x="578" y="215" class="txt" fill="#0f766e" style="fill: #0f766e;">→ Auto-selects κ=2 parallel B=1!</text>
+  <text x="578" y="229" class="small" fill="#64748b" style="fill: #64748b;">-30.8% P50 / -21.7% P99 vs FIFO @ N=10</text>
+
+  <rect x="808" y="152" width="234" height="84" rx="6" fill="#ffffff" stroke="#93c5fd" stroke-width="1.1" style="fill: #ffffff; stroke: #93c5fd;"/>
+  <text x="818" y="169" class="lbl" fill="#1d4ed8" style="fill: #1d4ed8;">RTX 5090 / Ascend 1.0-Nano</text>
+  <text x="818" y="185" class="txt" fill="#334155" style="fill: #334155;">• 0.5·I(A||A) = 1.21 ms (5090 MXFP8)</text>
+  <text x="818" y="200" class="txt" fill="#334155" style="fill: #334155;">• B=2: 1.25 (par wins) · B=4: 0.85 (win!)</text>
+  <text x="818" y="215" class="txt" fill="#1d4ed8" style="fill: #1d4ed8;">→ Parallel B=1 at low Q, B=3/4 at Q≥3</text>
+  <text x="818" y="229" class="small" fill="#64748b" style="fill: #64748b;">Zero useless holds when pred inactive</text>
+
+  <!-- Card 3: Continuous-Progress ActiveLedger & Shared-Slack RTA -->
+  <rect x="24" y="268" width="504" height="178" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.4" style="fill: #f8fafc; stroke: #cbd5e1;"/>
+  <rect x="24" y="268" width="504" height="28" rx="8" fill="#7c3aed" style="fill: #7c3aed;"/>
+  <text x="36" y="286" class="badge" fill="#ffffff" style="fill: #ffffff;">3. CONTINUOUS-PROGRESS ActiveLedger &amp; SHARED-SLACK RTA</text>
+
+  <text x="42" y="318" class="mono" fill="#6d28d9" style="fill: #6d28d9;">p_e(t + Δt) = min(1, p_e(t) + Δt / C_conc(v_e, B_e, partners(t)))</text>
+  <text x="42" y="338" class="mono" fill="#6d28d9" style="fill: #6d28d9;">Δ_ind(h ← c) = (1 - p_h) · [C_conc(h, P ∪ {c}) - C_conc(h, P)]</text>
+  <text x="42" y="358" class="mono" fill="#6d28d9" style="fill: #6d28d9;">Admit c iff ∀ active urgent sink h: Δ_ind(h ← c) ≤ Slack_h - ε_safe</text>
+
+  <text x="42" y="384" class="txt" fill="#334155" style="fill: #334155;">• Protects urgent sinks from slack-class co-execution interference (mixed-criticality).</text>
+  <text x="42" y="401" class="txt" fill="#334155" style="fill: #334155;">• Same-priority saturated pipelines bypass RTA gate to preserve 100% throughput.</text>
+  <text x="42" y="418" class="txt" fill="#334155" style="fill: #334155;">• Zero extra timing-event flush overhead when calibrated JSON profile is loaded.</text>
+
+  <!-- Card 4: Non-Preemptive EDF Blocking Guard + Phase Forecaster -->
+  <rect x="552" y="268" width="504" height="178" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.4" style="fill: #f8fafc; stroke: #cbd5e1;"/>
+  <rect x="552" y="268" width="504" height="28" rx="8" fill="#b45309" style="fill: #b45309;"/>
+  <text x="564" y="286" class="badge" fill="#ffffff" style="fill: #ffffff;">4. PHASE-LOCKED ARRIVAL FORECASTER &amp; BLOCKING GUARD</text>
+
+  <text x="568" y="318" class="mono" fill="#b45309" style="fill: #b45309;">T̂_r = median(Δt_r)  (locks when MAD / median ≤ 0.15 over ≥4 arrivals)</text>
+  <text x="568" y="338" class="mono" fill="#b45309" style="fill: #b45309;">Yield slack c if (D_u - t_fin(c)) - W_99(u) &lt; margin  ∧  Slack_c - w ≥ margin</text>
+
+  <text x="568" y="366" class="txt" fill="#334155" style="fill: #334155;">• Prevents non-preemptive priority inversion on idle accelerators before urgent waves.</text>
+  <text x="568" y="383" class="txt" fill="#334155" style="fill: #334155;">• Automatically tightens implicit request deadlines to min(budget, T̂_r - headroom).</text>
+  <text x="568" y="400" class="txt" fill="#334155" style="fill: #334155;">• Bounded by max_defer_ms (22 ms) so slack traffic never starves.</text>
+  <text x="568" y="418" class="txt" fill="#0f766e" style="fill: #0f766e;">• Result (Ascend 950DT HiFP8 N=16 mixed): Urgent DMR 19.5% → 0.0% (-40.6% P50).</text>
+</svg>

@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 430" width="1080" height="430">
+  <defs>
+    <style>
+      .title { font: 700 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+      .sub { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #475569; }
+      .lbl { font: 600 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #1e293b; }
+      .txt { font: 400 10.2px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #334155; }
+      .mono { font: 600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #0f172a; }
+      .badge { font: 700 9.8px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #ffffff; }
+      .small { font: 400 9.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #64748b; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1080" height="430" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" style="fill: #ffffff; stroke: #e2e8f0;"/>
+  <text x="24" y="32" class="title" fill="#0f172a" style="fill: #0f172a;">Figure 4. Theory-vs-Measured Hardware ScheduleTrace Fidelity (tools/rt_timeline_compare.py)</text>
+  <text x="24" y="51" class="sub" fill="#475569" style="fill: #475569;">Deterministic replay of the weighted TaskDAG interference model vs live CUDA &amp; Ascend 950DT hardware timing-event traces (100% stage match)</text>
+
+  <!-- Left Panel: RTX 5090 sm120 MXFP8 N=20 -->
+  <rect x="24" y="70" width="506" height="338" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.4" style="fill: #f8fafc; stroke: #cbd5e1;"/>
+  <rect x="24" y="70" width="506" height="28" rx="8" fill="#1d4ed8" style="fill: #1d4ed8;"/>
+  <text x="36" y="88" class="badge" fill="#ffffff" style="fill: #ffffff;">RTX 5090 (sm120) · WALL-OSS-1.0-Nano MXFP8 · N=20 (6,600 / 6,600 MATCHED)</text>
+
+  <!-- Stage Duration & Start Alignment Bars -->
+  <text x="40" y="122" class="lbl" fill="#1e293b" style="fill: #1e293b;">Stage Duration: Measured HW P50 vs Theory DAG Model (ms)</text>
+
+  <!-- Vision (scale 10ms = 240px, x0=132) -->
+  <text x="40" y="150" class="mono" fill="#1e293b" style="fill: #1e293b;">vision</text>
+  <rect x="132" y="136" width="68" height="12" rx="2" fill="#2563eb" style="fill: #2563eb;"/>
+  <text x="206" y="146" class="mono" fill="#1d4ed8" style="fill: #1d4ed8;">HW 2.84 ms (start MAE 0.55 ms)</text>
+  <rect x="132" y="150" width="98" height="12" rx="2" fill="#93c5fd" style="fill: #93c5fd;"/>
+  <text x="236" y="160" class="txt" fill="#475569" style="fill: #475569;">Theory 4.08 ms (dur MAE 0.67 ms)</text>
+
+  <!-- Prefill -->
+  <text x="40" y="194" class="mono" fill="#1e293b" style="fill: #1e293b;">prefill</text>
+  <rect x="132" y="180" width="119" height="12" rx="2" fill="#0f766e" style="fill: #0f766e;"/>
+  <text x="257" y="190" class="mono" fill="#0f766e" style="fill: #0f766e;">HW 4.96 ms (start MAE 0.59 ms)</text>
+  <rect x="132" y="194" width="131" height="12" rx="2" fill="#5eead4" style="fill: #5eead4;"/>
+  <text x="269" y="204" class="txt" fill="#475569" style="fill: #475569;">Theory 5.46 ms (dur MAE 0.55 ms · 10.8%)</text>
+
+  <!-- Action -->
+  <text x="40" y="238" class="mono" fill="#1e293b" style="fill: #1e293b;">action</text>
+  <rect x="132" y="224" width="89" height="12" rx="2" fill="#7c3aed" style="fill: #7c3aed;"/>
+  <text x="227" y="234" class="mono" fill="#6d28d9" style="fill: #6d28d9;">HW 3.70 ms (start MAE 0.75 ms)</text>
+  <rect x="132" y="238" width="90" height="12" rx="2" fill="#c4b5fd" style="fill: #c4b5fd;"/>
+  <text x="228" y="248" class="txt" fill="#475569" style="fill: #475569;">Theory 3.75 ms (dur MAE 0.30 ms · 7.9%!)</text>
+
+  <!-- Lane Distribution Box -->
+  <rect x="40" y="268" width="474" height="124" rx="6" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.1" style="fill: #ffffff; stroke: #cbd5e1;"/>
+  <text x="52" y="288" class="lbl" fill="#1d4ed8" style="fill: #1d4ed8;">Measured Hardware Lane Balance &amp; Timeline Summary (N=20, 111 req/s)</text>
+  <text x="52" y="308" class="mono" fill="#334155" style="fill: #334155;">vision_0: 2199 · vision_1: 1     (single-lane sufficient @ 1.88 ms)</text>
+  <text x="52" y="325" class="mono" fill="#334155" style="fill: #334155;">prefill_0: 1341 · prefill_1: 859 (dual-lane parallel, α_PP = 1.74)</text>
+  <text x="52" y="342" class="mono" fill="#334155" style="fill: #334155;">action_0: 1228 · action_1: 972   (dual-lane parallel, α_AA = 1.13)</text>
+  <text x="52" y="364" class="txt" fill="#0f766e" style="fill: #0f766e;">• Sub-millisecond prediction error across all 3 stages (0.30–0.67 ms dur MAE).</text>
+  <text x="52" y="380" class="txt" fill="#0f766e" style="fill: #0f766e;">• Zero stage-wait bubbles: de_vis→ds_pre P50 = 0.01 ms, de_pre→ds_act = 0.01 ms.</text>
+
+  <!-- Right Panel: Ascend 950DT HiFP8 N=12 -->
+  <rect x="550" y="70" width="506" height="338" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.4" style="fill: #f8fafc; stroke: #cbd5e1;"/>
+  <rect x="550" y="70" width="506" height="28" rx="8" fill="#0f766e" style="fill: #0f766e;"/>
+  <text x="562" y="88" class="badge" fill="#ffffff" style="fill: #ffffff;">ASCEND 950DT · WALL-OSS-1.0-Nano Calibrated Static HiFP8 · N=12 (3,240 MATCHED)</text>
+
+  <text x="566" y="122" class="lbl" fill="#1e293b" style="fill: #1e293b;">Stage Duration: Measured HW P50 vs Theory DAG Model (ms)</text>
+
+  <!-- Scale 10ms = 210px, x0=658 -->
+  <!-- Vision -->
+  <text x="566" y="150" class="mono" fill="#1e293b" style="fill: #1e293b;">vision</text>
+  <rect x="658" y="136" width="84" height="12" rx="2" fill="#2563eb" style="fill: #2563eb;"/>
+  <text x="748" y="146" class="mono" fill="#1d4ed8" style="fill: #1d4ed8;">HW 3.99 ms (start MAE 0.46 ms)</text>
+  <rect x="658" y="150" width="76" height="12" rx="2" fill="#93c5fd" style="fill: #93c5fd;"/>
+  <text x="740" y="160" class="txt" fill="#475569" style="fill: #475569;">Theory 3.63 ms (dur MAE 0.71 ms · 12.3%)</text>
+
+  <!-- Prefill -->
+  <text x="566" y="194" class="mono" fill="#1e293b" style="fill: #1e293b;">prefill</text>
+  <rect x="658" y="180" width="117" height="12" rx="2" fill="#0f766e" style="fill: #0f766e;"/>
+  <text x="781" y="190" class="mono" fill="#0f766e" style="fill: #0f766e;">HW 5.58 ms (start MAE 1.02 ms)</text>
+  <rect x="658" y="194" width="110" height="12" rx="2" fill="#5eead4" style="fill: #5eead4;"/>
+  <text x="774" y="204" class="txt" fill="#475569" style="fill: #475569;">Theory 5.24 ms (dur MAE 0.61 ms · 8.7%!)</text>
+
+  <!-- Action -->
+  <text x="566" y="238" class="mono" fill="#1e293b" style="fill: #1e293b;">action</text>
+  <rect x="658" y="224" width="186" height="12" rx="2" fill="#7c3aed" style="fill: #7c3aed;"/>
+  <text x="850" y="234" class="mono" fill="#6d28d9" style="fill: #6d28d9;">HW 8.87 ms (start MAE 2.25)</text>
+  <rect x="658" y="238" width="119" height="12" rx="2" fill="#c4b5fd" style="fill: #c4b5fd;"/>
+  <text x="783" y="248" class="txt" fill="#475569" style="fill: #475569;">Theory 5.67 ms (pairwise; 3-way A||P||V)</text>
+
+  <!-- Lane Distribution Box -->
+  <rect x="566" y="268" width="474" height="124" rx="6" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.1" style="fill: #ffffff; stroke: #cbd5e1;"/>
+  <text x="578" y="288" class="lbl" fill="#0f766e" style="fill: #0f766e;">Measured Hardware Lane Balance &amp; Timeline Summary (N=12, 66.5 req/s)</text>
+  <text x="578" y="308" class="mono" fill="#334155" style="fill: #334155;">vision_0: 885 · vision_1: 195   (dual-lane parallel, α_VV = 1.36)</text>
+  <text x="578" y="325" class="mono" fill="#334155" style="fill: #334155;">prefill_0: 775 · prefill_1: 305 (dual-lane parallel, α_PP = 1.49)</text>
+  <text x="578" y="342" class="mono" fill="#334155" style="fill: #334155;">action_0: 638 · action_1: 442   (dual-lane parallel, α_AA = 1.12)</text>
+  <text x="578" y="364" class="txt" fill="#0f766e" style="fill: #0f766e;">• Upstream vision &amp; prefill match within 0.61–0.71 ms MAE (8.7%–12.3% MAPE).</text>
+  <text x="578" y="380" class="txt" fill="#0f766e" style="fill: #0f766e;">• Action HW duration reflects 3-way Cube/Vector overlap when hw_prio=false.</text>
+</svg>

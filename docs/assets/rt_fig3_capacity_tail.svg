@@ -1,0 +1,163 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 572" width="1080" height="572">
+  <defs>
+    <style>
+      .title { font: 700 15.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+      .sub { font: 400 11.2px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #475569; }
+      .lbl { font: 600 10.3px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #1e293b; }
+      .val { font: 700 9.6px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #475569; }
+      .valBad { font: 700 9.6px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #b91c1c; }
+      .valGood { font: 700 9.6px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #0f766e; }
+      .valBlue { font: 700 9.6px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #1d4ed8; }
+      .valPurp { font: 700 9.6px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #6d28d9; }
+      .badge { font: 700 9.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #ffffff; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1080" height="572" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" style="fill: #ffffff; stroke: #e2e8f0;"/>
+  <text x="24" y="30" class="title" fill="#0f172a" style="fill: #0f172a;">Figure 3. Refreshed Hardware Evaluation: Unified FIFO vs DAG-RTOS on RTX 5090 &amp; Ascend 950DT</text>
+  <text x="24" y="49" class="sub" fill="#475569" style="fill: #475569;">Measured live with pure Schema v2 JSON profiles (zero platform policy overrides) and shape-bucketed GPU JPEG decode; lower is better</text>
+
+  <!-- Clean non-overlapping Legend right-aligned on header row 1 -->
+  <rect x="782" y="18" width="12" height="11" rx="2" fill="#94a3b8" style="fill: #94a3b8;"/>
+  <text x="799" y="27" class="lbl" fill="#334155" style="fill: #334155;">FIFO Baseline</text>
+  <rect x="898" y="18" width="12" height="11" rx="2" fill="#2563eb" style="fill: #2563eb;"/>
+  <text x="915" y="27" class="lbl" fill="#1d4ed8" style="fill: #1d4ed8;">Realtime DAG-RTOS</text>
+
+  <!-- Panel A: Ascend 950DT WALL-OSS-0.5 (All 3 Precisions) -->
+  <rect x="24" y="68" width="506" height="232" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.3" style="fill: #f8fafc; stroke: #cbd5e1;"/>
+  <rect x="24" y="68" width="506" height="26" rx="8" fill="#0f766e" style="fill: #0f766e;"/>
+  <text x="36" y="85" class="badge" fill="#ffffff" style="fill: #ffffff;">A. ASCEND 950DT · WALL-OSS-0.5 (ALL 3 PRECISIONS, SERVER P99 ms)</text>
+
+  <!-- Bars Panel A (scale: 200ms -> 200px, x0=180, right max = 380 + 135 = 515 < 530) -->
+  <text x="36" y="122" class="lbl" fill="#1e293b" style="fill: #1e293b;">HiFP8 · N=8 (44 rps)</text>
+  <rect x="180" y="108" width="113" height="11" rx="2" fill="#94a3b8" style="fill: #94a3b8;"/>
+  <text x="299" y="117" class="val" fill="#475569" style="fill: #475569;">113.2 (P50 99.1)</text>
+  <rect x="180" y="121" width="88" height="11" rx="2" fill="#0f766e" style="fill: #0f766e;"/>
+  <text x="274" y="130" class="valGood" fill="#0f766e" style="fill: #0f766e;">88.4 (-21.9%, P50 65.1)</text>
+
+  <text x="36" y="162" class="lbl" fill="#1e293b" style="fill: #1e293b;">HiFP8 · N=10 (55 rps)</text>
+  <rect x="180" y="148" width="149" height="11" rx="2" fill="#94a3b8" style="fill: #94a3b8;"/>
+  <text x="335" y="157" class="valBad" fill="#b91c1c" style="fill: #b91c1c;">149.2 (3.4% DMR)</text>
+  <rect x="180" y="161" width="117" height="11" rx="2" fill="#0f766e" style="fill: #0f766e;"/>
+  <text x="303" y="170" class="valGood" fill="#0f766e" style="fill: #0f766e;">116.8 (-21.7%, 0% DMR)</text>
+
+  <text x="36" y="202" class="lbl" fill="#1e293b" style="fill: #1e293b;">MXFP8 · N=8 (44 rps)</text>
+  <rect x="180" y="188" width="135" height="11" rx="2" fill="#94a3b8" style="fill: #94a3b8;"/>
+  <text x="321" y="197" class="val" fill="#475569" style="fill: #475569;">135.4 (0.4% DMR)</text>
+  <rect x="180" y="201" width="113" height="11" rx="2" fill="#2563eb" style="fill: #2563eb;"/>
+  <text x="299" y="210" class="valBlue" fill="#1d4ed8" style="fill: #1d4ed8;">112.6 (-16.8%, 0% DMR)</text>
+
+  <text x="36" y="242" class="lbl" fill="#1e293b" style="fill: #1e293b;">BF16 · N=4 (22 rps)</text>
+  <rect x="180" y="228" width="102" height="11" rx="2" fill="#94a3b8" style="fill: #94a3b8;"/>
+  <text x="288" y="237" class="val" fill="#475569" style="fill: #475569;">101.9 (P50 88.6)</text>
+  <rect x="180" y="241" width="98" height="11" rx="2" fill="#2563eb" style="fill: #2563eb;"/>
+  <text x="284" y="250" class="valBlue" fill="#1d4ed8" style="fill: #1d4ed8;">98.2 (-3.7%, P50 79.9)</text>
+
+  <text x="36" y="282" class="lbl" fill="#1e293b" style="fill: #1e293b;">BF16 · N=6 (33 rps)</text>
+  <rect x="180" y="268" width="189" height="11" rx="2" fill="#94a3b8" style="fill: #94a3b8;"/>
+  <text x="375" y="277" class="val" fill="#475569" style="fill: #475569;">188.8 (gap 39.4)</text>
+  <rect x="180" y="281" width="170" height="11" rx="2" fill="#2563eb" style="fill: #2563eb;"/>
+  <text x="356" y="290" class="valBlue" fill="#1d4ed8" style="fill: #1d4ed8;">170.2 (-9.8%, gap 9.9)</text>
+
+  <!-- Panel B: Ascend 950DT WALL-OSS-1.0-Nano -->
+  <rect x="550" y="68" width="506" height="232" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.3" style="fill: #f8fafc; stroke: #cbd5e1;"/>
+  <rect x="550" y="68" width="506" height="26" rx="8" fill="#1d4ed8" style="fill: #1d4ed8;"/>
+  <text x="562" y="85" class="badge" fill="#ffffff" style="fill: #ffffff;">B. ASCEND 950DT · WALL-OSS-1.0-NANO (HiFP8 / MXFP8 / BF16, P99 ms)</text>
+
+  <!-- Scale: 120ms -> 165px, x0=730 -->
+  <text x="562" y="122" class="lbl" fill="#1e293b" style="fill: #1e293b;">HiFP8 Mixed N=16 Urg</text>
+  <rect x="730" y="108" width="139" height="11" rx="2" fill="#94a3b8" style="fill: #94a3b8;"/>
+  <text x="875" y="117" class="valBad" fill="#b91c1c" style="fill: #b91c1c;">100.9 (19.5% DMR)</text>
+  <rect x="730" y="121" width="97" height="11" rx="2" fill="#0f766e" style="fill: #0f766e;"/>
+  <text x="833" y="130" class="valGood" fill="#0f766e" style="fill: #0f766e;">70.3 (-30.3%, 0% DMR)</text>
+
+  <text x="562" y="162" class="lbl" fill="#1e293b" style="fill: #1e293b;">HiFP8 Burst 12+6 (100 rps)</text>
+  <rect x="730" y="148" width="162" height="11" rx="2" fill="#94a3b8" style="fill: #94a3b8;"/>
+  <text x="898" y="157" class="valBad" fill="#b91c1c" style="fill: #b91c1c;">117.8 (no recov)</text>
+  <rect x="730" y="161" width="127" height="11" rx="2" fill="#0f766e" style="fill: #0f766e;"/>
+  <text x="863" y="170" class="valGood" fill="#0f766e" style="fill: #0f766e;">92.2 (-21.7%, 0.0s rec)</text>
+
+  <text x="562" y="202" class="lbl" fill="#1e293b" style="fill: #1e293b;">HiFP8 · N=20 DVPP (111 rps)</text>
+  <rect x="730" y="188" width="159" height="11" rx="2" fill="#94a3b8" style="fill: #94a3b8;"/>
+  <text x="895" y="197" class="val" fill="#475569" style="fill: #475569;">115.5 (P50 80.2)</text>
+  <rect x="730" y="201" width="136" height="11" rx="2" fill="#0f766e" style="fill: #0f766e;"/>
+  <text x="872" y="210" class="valGood" fill="#0f766e" style="fill: #0f766e;">98.8 (-14.4%, P50 70.7)</text>
+
+  <text x="562" y="242" class="lbl" fill="#1e293b" style="fill: #1e293b;">MXFP8 · N=8 (45 rps)</text>
+  <rect x="730" y="228" width="85" height="11" rx="2" fill="#94a3b8" style="fill: #94a3b8;"/>
+  <text x="821" y="237" class="val" fill="#475569" style="fill: #475569;">62.0 (gap 16.2)</text>
+  <rect x="730" y="241" width="66" height="11" rx="2" fill="#2563eb" style="fill: #2563eb;"/>
+  <text x="802" y="250" class="valBlue" fill="#1d4ed8" style="fill: #1d4ed8;">47.8 (-23.0%, gap 6.2)</text>
+
+  <text x="562" y="282" class="lbl" fill="#1e293b" style="fill: #1e293b;">BF16 · N=12 (66 rps)</text>
+  <rect x="730" y="268" width="152" height="11" rx="2" fill="#94a3b8" style="fill: #94a3b8;"/>
+  <text x="888" y="277" class="val" fill="#475569" style="fill: #475569;">110.4 (P50 82.5)</text>
+  <rect x="730" y="281" width="131" height="11" rx="2" fill="#2563eb" style="fill: #2563eb;"/>
+  <text x="867" y="290" class="valBlue" fill="#1d4ed8" style="fill: #1d4ed8;">95.1 (-13.9%, P50 72.0)</text>
+
+  <!-- Panel C: RTX 5090 (sm120) Fleet, Mixed-Criticality & Bursty -->
+  <rect x="24" y="318" width="506" height="234" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.3" style="fill: #f8fafc; stroke: #cbd5e1;"/>
+  <rect x="24" y="318" width="506" height="26" rx="8" fill="#7c3aed" style="fill: #7c3aed;"/>
+  <text x="36" y="335" class="badge" fill="#ffffff" style="fill: #ffffff;">C. RTX 5090 (sm120) · WALL-OSS-1.0-NANO &amp; 0.5 (GPU-JPEG, SERVER P99 ms)</text>
+
+  <!-- Scale: 220ms -> 176px, x0=194 -->
+  <text x="36" y="372" class="lbl" fill="#1e293b" style="fill: #1e293b;">Nano MXFP8 · N=1</text>
+  <rect x="194" y="358" width="33" height="11" rx="2" fill="#94a3b8" style="fill: #94a3b8;"/>
+  <text x="233" y="367" class="val" fill="#475569" style="fill: #475569;">41.1 (P50 25.5)</text>
+  <rect x="194" y="371" width="26" height="11" rx="2" fill="#2563eb" style="fill: #2563eb;"/>
+  <text x="226" y="380" class="valBlue" fill="#1d4ed8" style="fill: #1d4ed8;">33.0 (-19.7%, P50 25.4)</text>
+
+  <text x="36" y="411" class="lbl" fill="#1e293b" style="fill: #1e293b;">Nano MXFP8 · N=28 (154 rps)</text>
+  <rect x="194" y="397" width="75" height="11" rx="2" fill="#94a3b8" style="fill: #94a3b8;"/>
+  <text x="275" y="406" class="val" fill="#475569" style="fill: #475569;">93.5 (P50 63.3)</text>
+  <rect x="194" y="410" width="71" height="11" rx="2" fill="#2563eb" style="fill: #2563eb;"/>
+  <text x="271" y="419" class="valBlue" fill="#1d4ed8" style="fill: #1d4ed8;">89.2 (-4.6%, P50 62.0)</text>
+
+  <text x="36" y="450" class="lbl" fill="#1e293b" style="fill: #1e293b;">Nano MXFP8 · Burst 18+10</text>
+  <rect x="194" y="436" width="63" height="11" rx="2" fill="#94a3b8" style="fill: #94a3b8;"/>
+  <text x="263" y="445" class="val" fill="#475569" style="fill: #475569;">78.5 (post 69.5)</text>
+  <rect x="194" y="449" width="58" height="11" rx="2" fill="#2563eb" style="fill: #2563eb;"/>
+  <text x="258" y="458" class="valBlue" fill="#1d4ed8" style="fill: #1d4ed8;">72.4 (-7.8%, post 61.4)</text>
+
+  <text x="36" y="489" class="lbl" fill="#1e293b" style="fill: #1e293b;">0.5 BF16 · N=4 (GPU-JPEG)</text>
+  <rect x="194" y="475" width="102" height="11" rx="2" fill="#94a3b8" style="fill: #94a3b8;"/>
+  <text x="302" y="484" class="val" fill="#475569" style="fill: #475569;">127.6 (P50 109.9)</text>
+  <rect x="194" y="488" width="97" height="11" rx="2" fill="#7c3aed" style="fill: #7c3aed;"/>
+  <text x="297" y="497" class="valPurp" fill="#6d28d9" style="fill: #6d28d9;">121.2 (-5.0%, P50 99.1)</text>
+
+  <text x="36" y="528" class="lbl" fill="#1e293b" style="fill: #1e293b;">0.5 BF16 · N=5 (26 rps)</text>
+  <rect x="194" y="514" width="175" height="11" rx="2" fill="#94a3b8" style="fill: #94a3b8;"/>
+  <text x="375" y="523" class="val" fill="#475569" style="fill: #475569;">219.0 (gap 44.0)</text>
+  <rect x="194" y="527" width="158" height="11" rx="2" fill="#7c3aed" style="fill: #7c3aed;"/>
+  <text x="358" y="536" class="valPurp" fill="#6d28d9" style="fill: #6d28d9;">198.0 (-9.6%, gap 10.2)</text>
+
+  <!-- Panel D: Scheduler CPU Dispatch Overhead Microbenchmark -->
+  <rect x="550" y="318" width="506" height="234" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.3" style="fill: #f8fafc; stroke: #cbd5e1;"/>
+  <rect x="550" y="318" width="506" height="26" rx="8" fill="#b45309" style="fill: #b45309;"/>
+  <text x="562" y="335" class="badge" fill="#ffffff" style="fill: #ffffff;">D. SCHEDULER CPU DISPATCH OVERHEAD (decide_dispatch P50 µs · LOWER IS BETTER)</text>
+
+  <!-- Scale: 30us -> 150px (5px/us), x0=730 -> max bar 112px -> x=842 + 190 = 1032 < 1056! -->
+  <text x="562" y="374" class="lbl" fill="#1e293b" style="fill: #1e293b;">Ascend Host · FIFO (N=1..16)</text>
+  <rect x="730" y="363" width="11" height="14" rx="2" fill="#94a3b8" style="fill: #94a3b8;"/>
+  <text x="747" y="374" class="val" fill="#475569" style="fill: #475569;">1.60–2.13 µs (P99 2.22 µs)</text>
+
+  <text x="562" y="407" class="lbl" fill="#1e293b" style="fill: #1e293b;">Ascend Host · RT (N=1 idle)</text>
+  <rect x="730" y="396" width="23" height="14" rx="2" fill="#0f766e" style="fill: #0f766e;"/>
+  <text x="759" y="407" class="valGood" fill="#0f766e" style="fill: #0f766e;">4.68 µs (P99 4.89 µs · N=1 fastpath)</text>
+
+  <text x="562" y="440" class="lbl" fill="#1e293b" style="fill: #1e293b;">Ascend Host · RT (N=8 act)</text>
+  <rect x="730" y="429" width="73" height="14" rx="2" fill="#0f766e" style="fill: #0f766e;"/>
+  <text x="809" y="440" class="valGood" fill="#0f766e" style="fill: #0f766e;">14.68 µs (P99 15.22 µs)</text>
+
+  <text x="562" y="473" class="lbl" fill="#1e293b" style="fill: #1e293b;">Ascend Host · RT (N=16 co)</text>
+  <rect x="730" y="462" width="85" height="14" rx="2" fill="#0f766e" style="fill: #0f766e;"/>
+  <text x="821" y="473" class="valGood" fill="#0f766e" style="fill: #0f766e;">16.96 µs (P99 18.18 µs · &lt;0.15%)</text>
+
+  <text x="562" y="506" class="lbl" fill="#1e293b" style="fill: #1e293b;">RTX 5090 Host · FIFO (N=1..16)</text>
+  <rect x="730" y="495" width="12" height="14" rx="2" fill="#94a3b8" style="fill: #94a3b8;"/>
+  <text x="748" y="506" class="val" fill="#475569" style="fill: #475569;">1.60–2.35 µs (P99 2.95 µs)</text>
+
+  <text x="562" y="537" class="lbl" fill="#1e293b" style="fill: #1e293b;">RTX 5090 Host · RT (N=1/8/16)</text>
+  <rect x="730" y="526" width="112" height="14" rx="2" fill="#2563eb" style="fill: #2563eb;"/>
+  <text x="848" y="537" class="valBlue" fill="#1d4ed8" style="fill: #1d4ed8;">6.26 / 18.3 / 22.4 µs P50</text>
+</svg>

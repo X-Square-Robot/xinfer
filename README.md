@@ -24,7 +24,7 @@
 
 - **Real-time chunking (RTC).** Predict the next action chunk from a new observation while the robot executes the current one.
 - **Ultra-low single-robot latency.** WALL-OSS-1.0-Nano in BF16 measured 20.1 ms P50 per request on an RTX 5090.
-- **Multi-robot serving on one accelerator.** Fine-grained stage scheduling lets inference stages from different requests overlap asynchronously on multiple CUDA streams.
+- **Multi-robot serving on one accelerator.** A unified `DispatchKernel` drives both FIFO and [real-time DAG-RTOS](docs/realtime_scheduler.md) scheduling across all architectures, models, and precisions with pure JSON execution profiles.
 - **Low-precision quantization.** Apply HiFP8 (`HiFloat8`), MXFP8, or NVFP4 to selected groups of linear layers.
 - **Hardware backends.** NVIDIA RTX 5090, Jetson Thor, Ascend 950DT, and HUIXI-AI Rhino RPU (R1) support in development.
 - **High-performance kernels.** Use optimized fused kernels and optional FlashAttention, or plug in another kernel library.
@@ -225,7 +225,7 @@ See the [benchmark guide](docs/benchmark.md) for commands and the [Nano validati
 | Task | Guides |
 |---|---|
 | Deploy | [Serving](docs/serving.md) · [Configuration](docs/configuration.md) · [Metrics](docs/metrics.md) |
-| Optimize | [Kernels](docs/kernels.md) · [RPU operators](docs/rpu_ops.md) · [Quantization](docs/quantization.md) · [HiFP8](docs/hifp8.md) · [Ascend 950DT HiFP8 Report](docs/ascend950dt_hifp8_report.md) · [Precision](docs/precision.md) · [Profiling](docs/profiling.md) |
+| Optimize | [Kernels](docs/kernels.md) · [RPU operators](docs/rpu_ops.md) · [Quantization](docs/quantization.md) · [HiFP8](docs/hifp8.md) · [Ascend 950DT HiFP8 Report](docs/ascend950dt_hifp8_report.md) · [Real-time scheduler](docs/realtime_scheduler.md) · [Precision](docs/precision.md) · [Profiling](docs/profiling.md) |
 | Extend | [Architecture and design](docs/design.md) · [Model interface](xinfer/models/interface.py) |
 
 ## Citation
