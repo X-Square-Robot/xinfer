@@ -69,7 +69,7 @@ CUDA kernel library for this GPU: docs/kernels.md
 
 ## 昇腾
 
-[昇腾后端](../xinfer/ops/backends/ascend/) 按算子类别注册实现并构建 `xinfer_kernels_ascend.so`。构建和使用方法见[昇腾指南](ascend950dt.zh-CN.md)。
+[昇腾后端](../xinfer/ops/backends/ascend/) 按独立子目录组织 BF16、MXFP8（`1×128`，`src/mxfp8/` 下 10 个运行时动态形状 AscendC SIMD 内核与加载期 `FRACTAL_NZ` 权重）与带校准的逐张量静态 HiFP8（`hifp8/`，共 24 个内核：8 个 TileLang `.py` 向量核 + 11 个 `STATIC_ASCENDC` 高频向量 `.asc` 核 + 5 个 `STATIC_ASCENDC` Cube `.asc` 核）算子并构建为 `xinfer_kernels_ascend.so`。构建与使用方法见[昇腾指南](ascend950dt.zh-CN.md)和 [HiFP8 指南](hifp8.zh-CN.md)。
 
 ## 通用 GEMM 调优
 

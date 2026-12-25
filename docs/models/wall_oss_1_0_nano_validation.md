@@ -2,7 +2,7 @@
 
 English | [简体中文](wall_oss_1_0_nano_validation.zh-CN.md)
 
-The sections below report BF16 measurements on an NVIDIA GeForce RTX 5090 (the November 13 single-request latency and serving capacity run, and earlier per-stage and BF16-sampler accuracy checks), followed by BF16 and MXFP8 validation on [Ascend 950DT](#ascend-950dt). See the [performance table](../performance.md) and [model guide](wall_oss_1_0_nano.md).
+The sections below report BF16 measurements on an NVIDIA GeForce RTX 5090 (the November 13 single-request latency and serving capacity run, and earlier per-stage and BF16-sampler accuracy checks), followed by BF16, MXFP8, and HiFP8 validation on [Ascend 950DT](#ascend-950dt). See the [performance table](../performance.md), [HiFP8 guide](../hifp8.md), and [model guide](wall_oss_1_0_nano.md).
 
 ## Single request and serving capacity
 
@@ -45,11 +45,12 @@ The full-checkpoint runs used separately held weights and captured observations.
 
 ## Ascend 950DT
 
-Measured on Ascend 950DT (`ascend950dt9582`, CANN 9.3.0, PyTorch 2.10.0, TorchNPU and `xinfer_kernels_ascend.so`) with [wall_oss_1_0_nano.env](../../examples/ascend/wall_oss_1_0_nano.env) and [wall_oss_1_0_nano_mxfp8.env](../../examples/ascend/wall_oss_1_0_nano_mxfp8.env). Closed-loop capacity uses CPU image preprocessing and 8 rounds of 80 requests per robot (first 20 excluded).
+Measured on Ascend 950DT (`ascend950dt9582`, CANN 9.3.0, PyTorch 2.10.0, TorchNPU and `xinfer_kernels_ascend.so`, `H=16`) with [wall_oss_1_0_nano.env](../../examples/ascend/wall_oss_1_0_nano.env), [wall_oss_1_0_nano_mxfp8.env](../../examples/ascend/wall_oss_1_0_nano_mxfp8.env), and [wall_oss_1_0_nano_hifp8.env](../../examples/ascend/wall_oss_1_0_nano_hifp8.env) (`Calibrated Per-Tensor Static HiFP8`: 1D MSE weight scaling, tapered-headroom balanced Output-MSE static `act_scale`, gated algebraic SwiGLU balancing, and `quantize_attention=True` Cube Attention via `tools/quantize_hifp8.py`). Single-request DVPP and CPU P50 cover all 216 recorded requests (`benchmarks/performance.py` 50-run subset: `18.0 ms` HiFP8 / `18.4 ms` MXFP8 / `21.1 ms` BF16). Closed-loop capacity uses DVPP image preprocessing (`"image_preprocess_device":"gpu"`) and 8 rounds of 80 requests per robot (first 20 excluded).
 
 | Composition | Vision | Prefill | Action | Stage sum | DVPP P50 | CPU P50 | Capacity (robots) | Server P50 / P95 | Peak throughput |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| BF16 | 4.52 ms | 8.72 ms | 5.51 ms | 18.75 ms | 20.6 ms | 36.0 ms | 15 | 129.1 / 164.5 ms | 84.5 req/s |
-| MXFP8 (vision, prefill) | 3.78 ms | 7.33 ms | 5.50 ms | 16.61 ms | 18.6 ms | 33.2 ms | 19 | 116.8 / 150.9 ms | 104.5 req/s |
+| BF16 | 4.47 ms | 6.74 ms | 5.48 ms | 16.69 ms | 23.7 ms | 38.4 ms | 14 | 84.6 / 137.7 ms | 79.8 req/s |
+| MXFP8 (1×128, V+P) | 3.67 ms | 4.99 ms | 5.50 ms | 14.16 ms | 21.0 ms | 37.5 ms | 17 | 78.7 / 119.1 ms | 95.7 req/s |
+| Calibrated Per-Tensor Static HiFP8 (+Cube Attn) | 3.33 ms | 4.98 ms | 5.14 ms | 13.44 ms | 18.0 ms | 35.8 ms | 20 | 65.5 / 129.3 ms | 111.9 req/s |
 
-On the precision gate against the BF16 reference composition, MXFP8 measured relative L2 differences of 0.032–0.072 with `all_deterministic=True` and zero graph captures after warmup.
+On 40 open-source LIBERO trajectories against BF16 reference, all-3-stage + Cube Attention Calibrated Per-Tensor Static HiFP8 stays tightly aligned with BF16-action optimized `MXFP8 (1×128, V+P)` across unwrapped MAE (`0.05316` vs `0.04908`), RMSE (`0.22589` vs `0.21775`), Relative L2 (`0.22640` vs `0.21825`), and cosine similarity (`0.97406` vs `0.97599`), exceeds MXFP8 mean activation SQNR (`31.58 dB` vs `31.47 dB` across 296 layers), and satisfies exact determinism (`max_abs_diff = 0.0`, `captures_after_warmup == 0`). Against the optimized AscendC SIMD + `FRACTAL_NZ` MXFP8 baseline (`17` robots, `95.7 req/s`), Calibrated Per-Tensor Static HiFP8 cuts DVPP E2E latency by `-14.6%` (`18.0` vs `21.0 ms`), reaches a bounded knee of `20` robots (`65.5 / 129.3 ms`), and peaks at `111.9 req/s` (`+40.2%` vs BF16, `+16.9%` / `1.17×` vs MXFP8, `0` errors through 21 robots). See [Ascend 950DT HiFP8 Report](../ascend950dt_hifp8_report.md).
