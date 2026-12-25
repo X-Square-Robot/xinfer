@@ -25,7 +25,7 @@
 - **实时分块（RTC）**　机器人执行当前动作段时，即可根据新观测预测下一段。
 - **单机器人极低时延**　WALL-OSS-1.0-Nano BF16 在 RTX 5090 上的单请求 P50 为 20.1 ms。
 - **单卡服务多机器人**　通过细粒度的分阶段调度，不同请求的推理阶段可在多个 CUDA stream 上异步并发执行。
-- **低精度量化**　支持按层组对线性层使用 MXFP8 或 NVFP4。
+- **低精度量化**　支持按层组对线性层使用 HiFP8（`HiFloat8`）、MXFP8 或 NVFP4。
 - **多硬件后端**　NVIDIA RTX 5090、Jetson Thor、昇腾 950DT、HUIXI-AI Rhino RPU（R1，适配中）。
 - **高性能算子库**　使用优化融合算子，可选 FlashAttention，也可接入其他算子库。
 
@@ -76,8 +76,8 @@ finally:
 
 | 模型 | 模型 ID | 精度 | 实时分块（real-time chunking） | 指南 |
 |---|---|---|---|---|
-| WALL-OSS-1.0-Nano | `wall-oss-1.0-nano` | BF16；视觉和预填充可选 MXFP8 或 NVFP4，动作阶段保留 BF16 | 支持 | [安装与输入](docs/models/wall_oss_1_0_nano.zh-CN.md) |
-| WALL-OSS-0.5 | `wall-oss-0.5` | BF16 | 支持 | [安装与输入](docs/models/wall_oss_0_5.zh-CN.md) |
+| WALL-OSS-1.0-Nano | `wall-oss-1.0-nano` | BF16；昇腾 950DT 可选带校准的逐张量静态 HiFP8（全线性阶段 + Cube 注意力），另支持 MXFP8 或 NVFP4 | 支持 | [安装与输入](docs/models/wall_oss_1_0_nano.zh-CN.md) |
+| WALL-OSS-0.5 | `wall-oss-0.5` | BF16；昇腾 950DT 可选带校准的逐张量静态 HiFP8（全线性阶段）或 MXFP8（视觉与预填充） | 支持 | [安装与输入](docs/models/wall_oss_0_5.zh-CN.md) |
 
 WALL-OSS-0.5 需要使用[内部 checkpoint 布局](docs/models/wall_oss_0_5.zh-CN.md#环境要求)。
 
@@ -132,28 +132,55 @@ WALL-OSS-0.5 需要使用[内部 checkpoint 布局](docs/models/wall_oss_0_5.zh-
       <td>WALL-OSS-1.0-Nano</td>
       <td>BF16</td>
       <td>昇腾 950DT</td>
-      <td>20.6 ms</td>
-      <td>15</td>
-      <td>129 / 164 ms</td>
-      <td>84.5 req/s</td>
+      <td>23.7 ms</td>
+      <td>14</td>
+      <td>85 / 138 ms</td>
+      <td>79.8 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
-      <td>视觉和预填充 MXFP8</td>
+      <td>视觉和预填充 MXFP8（1×128）</td>
       <td>昇腾 950DT</td>
-      <td>18.6 ms</td>
-      <td>19</td>
-      <td>117 / 151 ms</td>
-      <td>104.5 req/s</td>
+      <td>21.0 ms</td>
+      <td>17</td>
+      <td>79 / 119 ms</td>
+      <td>95.7 req/s</td>
+    </tr>
+    <tr>
+      <td>WALL-OSS-1.0-Nano</td>
+      <td>带校准的逐张量静态 HiFP8（全线性阶段 + Cube 注意力）</td>
+      <td>昇腾 950DT</td>
+      <td>18.0 ms</td>
+      <td>20</td>
+      <td>66 / 129 ms</td>
+      <td>111.9 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-0.5</td>
       <td>BF16</td>
       <td>昇腾 950DT</td>
-      <td>40.0 ms</td>
-      <td>5</td>
-      <td>113 / 132 ms</td>
-      <td>30.7 req/s</td>
+      <td>45.2 ms</td>
+      <td>6</td>
+      <td>154 / 166 ms</td>
+      <td>33.4 req/s</td>
+    </tr>
+    <tr>
+      <td>WALL-OSS-0.5</td>
+      <td>视觉和预填充 MXFP8（1×128）</td>
+      <td>昇腾 950DT</td>
+      <td>32.4 ms</td>
+      <td>9</td>
+      <td>92 / 131 ms</td>
+      <td>50.0 req/s</td>
+    </tr>
+    <tr>
+      <td>WALL-OSS-0.5</td>
+      <td>带校准的逐张量静态 HiFP8（全线性阶段）</td>
+      <td>昇腾 950DT</td>
+      <td>30.4 ms</td>
+      <td>10</td>
+      <td>85 / 111 ms</td>
+      <td>58.6 req/s</td>
     </tr>
     <tr>
       <td>WALL-OSS-1.0-Nano</td>
@@ -198,7 +225,7 @@ WALL-OSS-0.5 需要使用[内部 checkpoint 布局](docs/models/wall_oss_0_5.zh-
 | 任务 | 指南 |
 |---|---|
 | 部署 | [服务](docs/serving.zh-CN.md) · [配置](docs/configuration.zh-CN.md) · [监控指标](docs/metrics.zh-CN.md) |
-| 优化 | [算子](docs/kernels.zh-CN.md) · [RPU 算子](docs/rpu_ops.zh-CN.md) · [量化](docs/quantization.zh-CN.md) · [精度](docs/precision.zh-CN.md) · [性能剖析](docs/profiling.zh-CN.md) |
+| 优化 | [算子](docs/kernels.zh-CN.md) · [RPU 算子](docs/rpu_ops.zh-CN.md) · [量化](docs/quantization.zh-CN.md) · [HiFP8](docs/hifp8.zh-CN.md) · [昇腾 950DT HiFP8 报告](docs/ascend950dt_hifp8_report.zh-CN.md) · [精度](docs/precision.zh-CN.md) · [性能剖析](docs/profiling.zh-CN.md) |
 | 扩展 | [架构与设计](docs/design.zh-CN.md) · [模型接口](xinfer/models/interface.py) |
 
 ## 引用
