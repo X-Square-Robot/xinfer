@@ -414,15 +414,16 @@ def test_prefill_with_as_many_tokens_as_kv_heads():
     assert torch.equal(cache[0, 1], v.transpose(1, 2))
 
 
-@pytest.mark.parametrize("device_arg,quant", [
-    ("cpu", "hifp8"),
-    ("cuda", "hifp8"),
-    ("rpu", "hifp8"),
-    ("cpu", "hifloat8"),
-    ("cpu", {"groups": {"vision": "hifp8", "prefill": "hifp8", "action": "hifp8"}}),
+@pytest.mark.parametrize("device_arg,quant,match", [
+    ("cpu", "hifp8", "Ascend-exclusive"),
+    ("cuda", "hifp8", "Ascend-exclusive"),
+    ("rpu", "hifp8", "WALL-OSS-1.0-Nano accepts only FP16"),
+    ("rpu:0", "hifp8", "WALL-OSS-1.0-Nano accepts only FP16"),
+    ("cpu", "hifloat8", "Ascend-exclusive"),
+    ("cpu", {"groups": {"vision": "hifp8", "prefill": "hifp8", "action": "hifp8"}}, "Ascend-exclusive"),
 ])
-def test_hifp8_non_npu_rejected(tiny, device_arg, quant):
-    with pytest.raises(ValueError, match="Ascend-exclusive|quantization"):
+def test_hifp8_non_npu_rejected(tiny, device_arg, quant, match):
+    with pytest.raises(ValueError, match=match):
         type(tiny).from_checkpoint(tiny.checkpoint, device=device_arg, quantization=quant)
 
 

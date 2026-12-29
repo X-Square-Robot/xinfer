@@ -187,10 +187,155 @@ def test_device_dispatch_preserves_operator_table_and_device(monkeypatch):
     table = object()
     WallOSS10Nano.from_checkpoint("gpu-checkpoint", device="cuda:0", ops=table)
     WallOSS10Nano.from_checkpoint("rpu-checkpoint", device="rpu:0", ops=table)
+    WallOSS10Nano.from_checkpoint("rpu-checkpoint", device="rpu:0", ops=table, quantization="fp16")
     assert calls == [
         ("gpu", "gpu-checkpoint", {"device": "cuda:0", "ops": table}),
         ("rpu", "rpu-checkpoint", {"device": "rpu:0", "ops": table}),
+        ("rpu", "rpu-checkpoint", {"device": "rpu:0", "ops": table, "quantization": "fp16"}),
     ]
+
+
+@pytest.mark.parametrize("device", ["rpu", "rpu:0"])
+@pytest.mark.parametrize("extra_options", [{}, {"quantization": "fp16"}])
+def test_public_nano_entrypoint_admits_rpu_fp16_profile(tmp_path, monkeypatch, device, extra_options):
+    """Public WallOSS10Nano.from_checkpoint delegates RPU validation without reading quantization_config.json."""
+    from xinfer.models.wall_oss_1_0_nano.model import WallOSS10Nano
+
+    # Even if the directory contains a non-JSON quantization_config.json, the RPU path must never read it.
+    (tmp_path / "quantization_config.json").write_text("{not-valid-json", encoding="utf-8")
+    manifest = SimpleNamespace(config=SimpleNamespace())
+    monkeypatch.setattr("xinfer.models.wall_oss_1_0_nano.rpu.model.preflight_checkpoint", lambda path: manifest)
+    monkeypatch.setattr(WallOSS10NanoRPU, "build_processors",
+                        classmethod(lambda cls, path, **kw: (object(), object(), None)))
+    table = object()
+    model = WallOSS10Nano.from_checkpoint(tmp_path, device=device, ops=table, allow_candidate=True, **extra_options)
+    assert isinstance(model, WallOSS10NanoRPU)
+    assert model.quantization == "fp16"
+    assert model.ops is table
+
+
+@pytest.mark.parametrize("device", ["rpu", "rpu:0"])
+@pytest.mark.parametrize("bad_quant", [
+    None,
+    "bf16",
+    "mxfp8",
+    "nvfp4",
+    "hifp8",
+    "hifloat8",
+    {"groups": {"vision": "hifp8", "prefill": "hifp8", "action": "hifp8"}},
+    {"options": {"hifp8": {"allow_cpu": True}}},
+])
+def test_public_nano_entrypoint_delegates_rpu_quantization_rejection(tmp_path, monkeypatch, device, bad_quant):
+    """Unsupported RPU precisions fail through WallOSS10NanoRPU's FP16 check before checkpoint reads."""
+    from xinfer.models.layers.quantization import QuantConfig
+    from xinfer.models.wall_oss_1_0_nano.model import WallOSS10Nano
+
+    (tmp_path / "quantization_config.json").write_text("{not-valid-json", encoding="utf-8")
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("invalid RPU quantization reached checkpoint loading")
+
+    monkeypatch.setattr("xinfer.models.wall_oss_1_0_nano.rpu.model.preflight_checkpoint", unexpected)
+    for candidate in (bad_quant, QuantConfig(default="hifp8")) if bad_quant == "hifp8" else (bad_quant,):
+        with pytest.raises(ValueError, match="WALL-OSS-1.0-Nano accepts only FP16"):
+            WallOSS10Nano.from_checkpoint(tmp_path, device=device, quantization=candidate, allow_candidate=True)
+
+
+@pytest.mark.parametrize("options,match", [
+    ({"device": "rpu:1", "quantization": "fp16", "allow_candidate": True}, "requires device rpu:0"),
+    ({"device": "rpu:0", "quantization": "fp16", "quantization_config": {"quant_method": "hifp8"},
+      "allow_candidate": True}, "unsupported wall_oss_1_0_nano execution options"),
+    ({"device": "rpu:0", "quantization": "fp16"}, "allow_candidate=True"),
+])
+def test_public_nano_entrypoint_delegates_rpu_device_and_option_validation(tmp_path, monkeypatch, options, match):
+    """RPU device index and option whitelist checks remain owned by WallOSS10NanoRPU before checkpoint reads."""
+    from xinfer.models.wall_oss_1_0_nano.model import WallOSS10Nano
+
+    (tmp_path / "quantization_config.json").write_text("{not-valid-json", encoding="utf-8")
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("invalid RPU options reached checkpoint loading")
+
+    monkeypatch.setattr("xinfer.models.wall_oss_1_0_nano.rpu.model.preflight_checkpoint", unexpected)
+    with pytest.raises(ValueError, match=match):
+        WallOSS10Nano.from_checkpoint(tmp_path, **options)
+
+
+@pytest.mark.parametrize("device", ["rpu", "rpu:0"])
+@pytest.mark.parametrize("extra_options", [{}, {"quantization": "fp16"}])
+def test_policy_admits_wall_oss_1_0_nano_rpu_fp16(monkeypatch, device, extra_options):
+    """Documented Policy(..., device='rpu'|'rpu:0', [quantization='fp16'], allow_candidate=True) succeeds."""
+    from xinfer import Policy
+    from xinfer.engine.rpu import RpuEngine
+    from xinfer.entrypoints import _factory
+
+    manifest = SimpleNamespace(config=SimpleNamespace())
+    monkeypatch.setattr("xinfer.models.wall_oss_1_0_nano.rpu.model.preflight_checkpoint", lambda path: manifest)
+    monkeypatch.setattr(WallOSS10NanoRPU, "build_processors",
+                        classmethod(lambda cls, path, **kw: (lambda obs: obs, lambda out, req: out, None)))
+    monkeypatch.setattr(WallOSS10NanoRPU, "prepare_rpu", lambda self, ctx: None)
+    closed = []
+    monkeypatch.setattr(_factory, "_rpu_context",
+                        lambda table, **kw: SimpleNamespace(close=lambda: closed.append(True)))
+    with Policy("wall-oss-1.0-nano", "unused", device=device, allow_candidate=True, **extra_options) as policy:
+        assert isinstance(policy.model, WallOSS10NanoRPU)
+        assert isinstance(policy.engine, RpuEngine)
+        assert policy.model.quantization == "fp16"
+        assert policy.describe()["device"] == "rpu:0"
+    assert closed == [True]
+
+
+@pytest.mark.parametrize("bad_quant,match", [
+    ("bf16", "WALL-OSS-1.0-Nano accepts only FP16"),
+    ("mxfp8", "WALL-OSS-1.0-Nano accepts only FP16"),
+    ("hifp8", "Ascend-exclusive|WALL-OSS-1.0-Nano accepts only FP16"),
+])
+def test_policy_rejects_unsupported_rpu_quantization(monkeypatch, bad_quant, match):
+    """Policy rejects non-FP16 precisions on RPU without opening an RPU execution context."""
+    from xinfer import Policy
+    from xinfer.entrypoints import _factory
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("unsupported RPU precision reached RPU context or checkpoint loading")
+
+    monkeypatch.setattr("xinfer.models.wall_oss_1_0_nano.rpu.model.preflight_checkpoint", unexpected)
+    monkeypatch.setattr(_factory, "_rpu_context", unexpected)
+    with pytest.raises(ValueError, match=match):
+        Policy("wall-oss-1.0-nano", "unused", device="rpu:0", quantization=bad_quant, allow_candidate=True)
+
+
+def test_rpu_fp16_admission_never_imports_hifp8_modules():
+    """RPU FP16 dispatch through WallOSS10Nano and Policy must not import HiFP8 quantization/loader modules."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    script = (
+        "import sys\n"
+        "from types import SimpleNamespace\n"
+        "from xinfer import Policy\n"
+        "from xinfer.entrypoints import _factory\n"
+        "from xinfer.models.wall_oss_1_0_nano.model import WallOSS10Nano\n"
+        "from xinfer.models.wall_oss_1_0_nano.rpu import model as rpu_model\n"
+        "from xinfer.models.wall_oss_1_0_nano.rpu.model import WallOSS10NanoRPU\n"
+        "rpu_model.preflight_checkpoint = lambda path: SimpleNamespace(config=SimpleNamespace())\n"
+        "WallOSS10NanoRPU.build_processors = classmethod(\n"
+        "    lambda cls, path, **kw: (lambda obs: obs, lambda out, req: out, None)\n"
+        ")\n"
+        "WallOSS10NanoRPU.prepare_rpu = lambda self, ctx: None\n"
+        "_factory._rpu_context = lambda table, **kw: SimpleNamespace(close=lambda: None)\n"
+        "m = WallOSS10Nano.from_checkpoint('unused', device='rpu:0', quantization='fp16', allow_candidate=True)\n"
+        "assert isinstance(m, WallOSS10NanoRPU) and m.quantization == 'fp16'\n"
+        "with Policy('wall-oss-1.0-nano', 'unused', device='rpu:0', quantization='fp16', allow_candidate=True) as p:\n"
+        "    assert p.model.quantization == 'fp16'\n"
+        "assert 'xinfer.models.layers.quantization.hifp8' not in sys.modules\n"
+        "assert 'xinfer.loader.hifp8' not in sys.modules\n"
+    )
+    env = dict(os.environ, PYTHONPATH=str(root))
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
 def test_image_scatter_signature_tracks_exact_canonical_runs():

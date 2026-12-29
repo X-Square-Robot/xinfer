@@ -96,16 +96,8 @@ class WallOSS10Nano(WallXQwen35):
         forwards the remaining options to :class:`WallXQwen35`.
         """
         if isinstance(device, str) and device.split(":", 1)[0] == "rpu":
-            from xinfer.models.layers.quantization.config import load_quantization_config, validate_quant_platform
             from xinfer.models.wall_oss_1_0_nano.rpu.model import WallOSS10NanoRPU
 
-            prequant_cfg = load_quantization_config(path, options.get("quantization_config"))
-            validate_quant_platform(
-                options.get("quantization"),
-                device,
-                prequant_cfg=prequant_cfg,
-                numerics=options.get("numerics", "optimized"),
-            )
             return WallOSS10NanoRPU.from_checkpoint(path, device=device, ops=ops, **options)
         return super().from_checkpoint(path, device=device, ops=ops, **options)
 
