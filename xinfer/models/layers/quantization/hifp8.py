@@ -21,10 +21,17 @@ def is_hifp8_method(name: str | None) -> bool:
 
 
 def normalize_loaded_config(cfg: Mapping[str, Any]) -> dict[str, Any]:
-    """Canonicalize legacy ``"hifloat8"`` ``quant_method`` in a loaded ``quantization_config.json`` dict."""
+    """Canonicalize legacy ``"hifloat8"`` method/group names in a loaded ``quantization_config.json`` dict."""
     out = dict(cfg)
-    if out.get("quant_method") in HIFP8_ALIASES:
+    method = out.get("quant_method")
+    if isinstance(method, str) and method in HIFP8_ALIASES:
         out["quant_method"] = "hifp8"
+    raw_groups = out.get("groups")
+    if isinstance(raw_groups, Mapping):
+        out["groups"] = {
+            str(k): ("hifp8" if isinstance(v, str) and v in HIFP8_ALIASES else v)
+            for k, v in raw_groups.items()
+        }
     return out
 
 
@@ -57,7 +64,8 @@ def resolve_prequantized_config(
     default_groups: tuple[str, ...],
 ) -> QuantConfig:
     """Resolve user ``quantization`` against a calibrated static HiFP8 ``quantization_config.json`` (schema v1)."""
-    if prequant_cfg.get("quant_method") not in HIFP8_ALIASES:
+    method = prequant_cfg.get("quant_method")
+    if not isinstance(method, str) or method not in HIFP8_ALIASES:
         raise ValueError(f"unsupported checkpoint quantization_config {prequant_cfg!r}")
     schema = prequant_cfg.get("schema_version", 1)
     if schema != 1:

@@ -268,14 +268,29 @@ class WallXQwen35(VLAModel, nn.Module):
         if prequant_cfg is not None and prequant_cfg.get("quant_method") == "hifp8":
             from xinfer.loader.hifp8 import prepare_prequantized_targets
 
-            mapping = prepare_prequantized_targets(model, mapping, checkpoint, prequant_cfg)
+            if numerics == "optimized":
+                quantized_targets = (
+                    model.vision.hifp8_targets()
+                    | model.prefill_stack.hifp8_targets()
+                    | getattr(model.action, "hifp8_targets", lambda: set())()
+                )
+            else:
+                quantized_targets = {
+                    f"{mod_name}.weight"
+                    for mod_name, mod in model.named_modules()
+                    if isinstance(mod, Linear) and getattr(mod.quant, "name", None) == "hifp8"
+                }
+            mapping = prepare_prequantized_targets(
+                model, mapping, checkpoint, prequant_cfg, quantized_targets=quantized_targets
+            )
         model.load_report = load_mapped(model, mapping, checkpoint, device=device)
         model = model.to(device).eval()
         if numerics == "optimized":
             if uses_hf8:
                 for stage in (model.vision, model.prefill_stack, model.action):
                     if getattr(stage, "quant", None) == "hifp8" and not any(
-                        name.endswith("_act_scale") for name, _ in stage.named_buffers()
+                        name == "act_scale" or name.endswith(("_act_scale", ".act_scale"))
+                        for name, _ in stage.named_buffers()
                     ):
                         raise ValueError(
                             "Calibrated Per-Tensor Static HiFP8 requires calibrated 'act_scale' buffers; "

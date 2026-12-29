@@ -538,7 +538,7 @@ def test_wall05_inline_quantization_config_overrides_directory_metadata(tmp_path
     with ops.use_ops(cpu_table):
         quant, resolved_prequant = _resolve_quant_config(inline_override, device="cpu", path=tmp_path)
     assert resolved_prequant is not None and resolved_prequant["quant_method"] == "hifp8"
-    assert resolved_prequant["groups"] == {"vision.blocks": "hifloat8", "action": "hifloat8"}
+    assert resolved_prequant["groups"] == {"vision.blocks": "hifp8", "action": "hifp8"}
     assert quant.groups == {"vision.blocks": "hifp8", "action": "hifp8"}
     assert quant.options["hifp8"]["quantize_attention"] is True
 

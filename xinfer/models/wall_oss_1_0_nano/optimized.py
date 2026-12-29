@@ -82,9 +82,14 @@ class OptimizedAction(nn.Module):
         heads, kv, d = m.num_attention_heads, m.num_key_value_heads, m.head_dim
         self.layers = nn.ModuleList()
         for kind in m.layer_types:
-            shapes = dict(gate_up=(2 * i, a), down_t=(i, a))
-            if kind == "full_attention":  # qkv rows [q | k | v | gate]
-                shapes.update(qkv=((2 * heads + 2 * kv) * d, a), q_norm=(d,), k_norm=(d,), o_t=(heads * d, a))
+            if self.quant == "hifp8":
+                shapes = dict(gate_up=(2 * i, a), down=(a, i))
+                if kind == "full_attention":  # qkv rows [q | k | v | gate]
+                    shapes.update(qkv=((2 * heads + 2 * kv) * d, a), q_norm=(d,), k_norm=(d,), o=(a, heads * d))
+            else:
+                shapes = dict(gate_up=(2 * i, a), down_t=(i, a))
+                if kind == "full_attention":  # qkv rows [q | k | v | gate]
+                    shapes.update(qkv=((2 * heads + 2 * kv) * d, a), q_norm=(d,), k_norm=(d,), o_t=(heads * d, a))
             self.layers.append(ParamGroup(**shapes))
         # The adaptive norms' projections in call order (layer i input, then post; the final norm), FP32.
         self.projections = nn.ModuleList(ParamGroup(weight=(3 * a, cond), bias=(3 * a,))
@@ -103,18 +108,21 @@ class OptimizedAction(nn.Module):
             )
         return {"scale": scale, "per_tensor": True}
 
+    def hifp8_targets(self, prefix: str = "action") -> set[str]:
+        if self.quant != "hifp8":
+            return set()
+        targets: set[str] = set()
+        for i, kind in enumerate(self.config.model.layer_types):
+            names = ("qkv", "o", "gate_up", "down") if kind == "full_attention" else ("gate_up", "down")
+            targets.update(f"{prefix}.layers.{i}.{w}" for w in names)
+        return targets
+
     def quantize_weights(self) -> None:
-        """After loading, quantize action weights to per-tensor HiFP8 (transposing ``o_t``/``down_t`` to ``[N, K]``)."""
+        """After loading, quantize action weights to per-tensor HiFP8."""
         if self.quant != "hifp8":
             return
-        m = self.config.model
-        for kind, layer in zip(m.layer_types, self.layers):
-            for t_name in ("o_t", "down_t"):
-                if hasattr(layer, t_name) and not hasattr(layer, f"{t_name}_q"):
-                    w_nk = getattr(layer, t_name).t().contiguous()
-                    delattr(layer, t_name)
-                    setattr(layer, t_name, torch.nn.Parameter(w_nk, requires_grad=False))
-            names = ("qkv", "o_t", "gate_up", "down_t") if kind == "full_attention" else ("gate_up", "down_t")
+        for kind, layer in zip(self.config.model.layer_types, self.layers):
+            names = ("qkv", "o", "gate_up", "down") if kind == "full_attention" else ("gate_up", "down")
             layer.quantize(self.quant, self.ops, *names, allow_cpu=self.allow_cpu)
 
     def times(self, device) -> torch.Tensor:
@@ -265,8 +273,8 @@ class OptimizedAction(nn.Module):
                             nq, gate_in, h = ops.hifloat8_gated_residual_modulated_rms_norm_quantize(
                                 h, branch, gate, eps=eps, **mod(mods, 2 * i), **qkv_kw
                             )
-                        o_w = layer.quantized("o_t")
-                        o_kw = self._scale_kw(layer, "o_t")
+                        o_w = layer.quantized("o")
+                        o_kw = self._scale_kw(layer, "o")
                         if use_hf8_kvcache:
                             k_s, v_s, kv_s_vec, s5 = kv_scales_list[slot]
                             keys_hf8, vals_hf8 = cache_hf8[slot, 0], cache_hf8[slot, 1]
@@ -333,9 +341,9 @@ class OptimizedAction(nn.Module):
                         normed = branch
                 if self.quant == "hifp8":
                     hidden = ops.hifloat8_gemm_glu_quantize(
-                        nq, layer.quantized("gate_up"), **self._scale_kw(layer, "down_t")
+                        nq, layer.quantized("gate_up"), **self._scale_kw(layer, "down")
                     )
-                    branch = ops.hifloat8_gemm_epilogue(hidden, layer.quantized("down_t"))[None]
+                    branch = ops.hifloat8_gemm_epilogue(hidden, layer.quantized("down"))[None]
                 else:
                     hidden = gemm_glu_epilogue(normed[0], layer.gate_up)
                     branch = gemm_epilogue(hidden, layer.down_t.t())[None]
@@ -356,19 +364,31 @@ def optimized_weight_mapping(model) -> dict[str, Source]:
     t = lambda key: Source((key,), bf16, combine=lambda w: w[0].t().contiguous())  # noqa: E731
     mapping = flow_head_mapping()
     mapping["flow_head.action_proj_back.weight"] = Source.one("model.action_processor.action_proj_back.weight", fp32)
-    mapping.update(vision_prompt_weight_mapping(m.vision.depth, m.layer_types, len(model.prefill_stack.layers)))
+    mapping.update(
+        vision_prompt_weight_mapping(
+            m.vision.depth, m.layer_types, len(model.prefill_stack.layers),
+            split_gdn_qkv_z=(model.prefill_stack.quant == "hifp8"),
+        )
+    )
+    action_hf8 = model.action.quant == "hifp8"
     norms = []
     for i, kind in enumerate(m.layer_types):
         source, action = f"{lm}.layers.{i}", f"action.layers.{i}"
         attn = f"{source}.self_attn"
         norms += [f"{source}.input_layernorm_action", f"{source}.post_attention_layernorm_action"]
         mapping[f"{action}.gate_up"] = one(f"{source}.mlp_action_expert.gate_up_proj.weight")
-        mapping[f"{action}.down_t"] = t(f"{source}.mlp_action_expert.down_proj.weight")
+        if action_hf8:
+            mapping[f"{action}.down"] = one(f"{source}.mlp_action_expert.down_proj.weight")
+        else:
+            mapping[f"{action}.down_t"] = t(f"{source}.mlp_action_expert.down_proj.weight")
         if kind == "full_attention":  # [q·gate per head | k | v] → [q | k | v | gate]
             mapping[f"{action}.qkv"] = Source(
                 (f"{attn}.q_proj_action.weight", f"{attn}.k_proj_action.weight", f"{attn}.v_proj_action.weight"), bf16,
                 combine=lambda w, h=m.num_attention_heads: q_k_v_gate(*w, h))
-            mapping[f"{action}.o_t"] = t(f"{attn}.o_proj_action.weight")
+            if action_hf8:
+                mapping[f"{action}.o"] = one(f"{attn}.o_proj_action.weight")
+            else:
+                mapping[f"{action}.o_t"] = t(f"{attn}.o_proj_action.weight")
             mapping[f"{action}.q_norm"] = one(f"{attn}.q_norm_action.weight")
             mapping[f"{action}.k_norm"] = one(f"{attn}.k_norm_action.weight")
     for j, norm in enumerate(norms + [f"{lm}.norm_action"]):

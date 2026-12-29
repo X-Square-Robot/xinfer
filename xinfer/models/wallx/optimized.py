@@ -274,6 +274,17 @@ class OptimizedVision(_FormatStage):
         )
         return x, self._gemm(hidden, block, "fc2_weight", block.fc2_bias)
 
+    def hifp8_targets(self, prefix: str = "vision") -> set[str]:
+        if self.fmt != "hifloat8":
+            return set()
+        targets = {
+            f"{prefix}.blocks.{i}.{w}"
+            for i in range(len(self.blocks))
+            for w in ("qkv_weight", "proj_weight", "fc1_weight", "fc2_weight")
+        }
+        targets.update((f"{prefix}.merger.fc1_weight", f"{prefix}.merger.fc2_weight"))
+        return targets
+
     def quantize_weights(self) -> None:
         """After loading: the blocks' GEMM weights to the stage's format, and in NVFP4 / HiFP8 the merger's too."""
         kw = dict(allow_cpu=self.allow_cpu) if self.fmt == "hifloat8" else {}
@@ -320,6 +331,9 @@ class OptimizedPrefill(_FormatStage):
             if kind == "full_attention":
                 shapes.update(qkv=((2 * heads + 2 * kv) * c.head_dim, d), q_norm=(c.head_dim,),
                               k_norm=(c.head_dim,), o=(d, heads * c.head_dim))
+            elif self.fmt == "hifloat8":
+                shapes.update(qkv_z=(conv + hv * dv, d), ba=(2 * hv, d), conv_weight=(conv, kernel), A_log=(hv,),
+                              dt_bias=(hv,), norm_weight=(dv,), out=(d, hv * dv))
             else:
                 shapes.update(qkv_zba=(conv + hv * dv + 2 * hv, d), conv_weight=(conv, kernel), A_log=(hv,),
                               dt_bias=(hv,), norm_weight=(dv,), out=(d, hv * dv))
@@ -527,6 +541,15 @@ class OptimizedPrefill(_FormatStage):
             "down",
         )
 
+    def hifp8_targets(self, prefix: str = "prefill_stack") -> set[str]:
+        if self.fmt != "hifloat8":
+            return set()
+        targets: set[str] = set()
+        for i, kind in enumerate(self.config.layer_types[:len(self.layers)]):
+            mixer = ("qkv", "o") if kind == "full_attention" else ("qkv_z", "out")
+            targets.update(f"{prefix}.layers.{i}.{w}" for w in (*mixer, "gate_up", "down"))
+        return targets
+
     def quantize_weights(self) -> None:
         """After loading: every GEMM weight to the stage's format."""
         c = self.config
@@ -536,11 +559,7 @@ class OptimizedPrefill(_FormatStage):
             if self.fmt == "hifloat8" and kind != "full_attention":
                 if hasattr(layer, "qkv_zba"):
                     layer.split_rows("qkv_zba", qkv_z=self.conv_dim + hv * c.linear_heads[3], ba=2 * hv)
-                    mixer = ("qkv_z", "out")
-                elif hasattr(layer, "qkv_z_q"):
-                    mixer = ("qkv_z", "out")
-                else:
-                    mixer = ("qkv_zba", "out")
+                mixer = ("qkv_z", "out")
             elif self.fmt != "nvfp4":
                 mixer = ("qkv", "o") if kind == "full_attention" else ("qkv_zba", "out")
             elif kind == "full_attention":
@@ -572,7 +591,9 @@ def q_k_v_gate(q_gate: torch.Tensor, k: torch.Tensor, v: torch.Tensor, heads: in
     return torch.cat((pairs[:, 0].flatten(0, 1), k, v, pairs[:, 1].flatten(0, 1))).contiguous()
 
 
-def vision_prompt_weight_mapping(vision_depth: int, layer_types, prompt_layers: int) -> dict[str, Source]:
+def vision_prompt_weight_mapping(
+    vision_depth: int, layer_types, prompt_layers: int, *, split_gdn_qkv_z: bool = False
+) -> dict[str, Source]:
     """Checkpoint key → tensor of ``OptimizedVision`` (``vision.*``), ``OptimizedPrefill`` (``prefill_stack.*``)
     and the token embedding, in their dtypes and orientations.
 
@@ -623,8 +644,12 @@ def vision_prompt_weight_mapping(vision_depth: int, layer_types, prompt_layers: 
             mapping[f"{prompt}.o"] = one(f"{attn}.o_proj.weight")
         else:
             linear = f"{source}.linear_attn"
-            mapping[f"{prompt}.qkv_zba"] = cat(f"{linear}.in_proj_qkv.weight", f"{linear}.in_proj_z.weight",
-                                               f"{linear}.in_proj_b.weight", f"{linear}.in_proj_a.weight")
+            if split_gdn_qkv_z:
+                mapping[f"{prompt}.qkv_z"] = cat(f"{linear}.in_proj_qkv.weight", f"{linear}.in_proj_z.weight")
+                mapping[f"{prompt}.ba"] = cat(f"{linear}.in_proj_b.weight", f"{linear}.in_proj_a.weight")
+            else:
+                mapping[f"{prompt}.qkv_zba"] = cat(f"{linear}.in_proj_qkv.weight", f"{linear}.in_proj_z.weight",
+                                                   f"{linear}.in_proj_b.weight", f"{linear}.in_proj_a.weight")
             mapping[f"{prompt}.conv_weight"] = Source((f"{linear}.conv1d.weight",), bf16,
                                                       combine=lambda w: w[0].squeeze(1).contiguous())
             for name in ("A_log", "dt_bias"):

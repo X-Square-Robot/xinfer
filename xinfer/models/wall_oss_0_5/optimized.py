@@ -194,6 +194,8 @@ class _StageQuant:
         if self.fmt != "hifp8" or group is None or scale_attr is None:
             return None
         candidates = [f"{scale_attr}_act_scale"]
+        if scale_attr == "weight":
+            candidates.append("act_scale")
         if scale_attr.endswith("_weight"):
             candidates.append(f"{scale_attr[:-7]}_act_scale")
         if scale_attr in ("o", "down"):
@@ -451,25 +453,26 @@ class OptimizedVision(nn.Module):
                     stage.extend((f"{qm.op_prefix}_quantize", f"{qm.op_prefix}_gemm_epilogue"))
             self.stage_ops = tuple(dict.fromkeys(stage))
 
+    def hifp8_targets(self, prefix: str = "vision") -> set[str]:
+        targets: set[str] = set()
+        if self._patch_quant is not None and self._patch_quant.fmt == "hifp8":
+            targets.add(f"{prefix}.patch.weight")
+        if self._blocks_quant is not None and self._blocks_quant.fmt == "hifp8":
+            for i in range(len(self.blocks)):
+                targets.update(
+                    f"{prefix}.blocks.{i}.{w}"
+                    for w in ("qkv_weight", "proj_weight", "gate_up_weight", "down_weight")
+                )
+        if self._merger_quant is not None and self._merger_quant.fmt == "hifp8":
+            targets.update((f"{prefix}.merger.fc1_weight", f"{prefix}.merger.fc2_weight"))
+        return targets
+
     def quantize_weights(self) -> None:
         if self._patch_quant is not None:
             self._patch_quant.quantize_weight(self.patch, "weight", prefix="vision.patch_embed")
         if self._blocks_quant is not None:
-            target_w = self.config.mlp_size
             for i, block in enumerate(self.blocks):
                 prefix = f"vision.blocks.{i}"
-                if hasattr(block, "gate_up_weight_q") and block.gate_up_weight_q.shape[0] < 2 * target_w:
-                    block.register_buffer(
-                        "gate_up_weight_q",
-                        pad_vit_gate_up([block.gate_up_weight_q], target_w),
-                        persistent=False,
-                    )
-                if hasattr(block, "down_weight_q") and block.down_weight_q.shape[1] < target_w:
-                    block.register_buffer(
-                        "down_weight_q",
-                        pad_vit_down([block.down_weight_q], target_w),
-                        persistent=False,
-                    )
                 self._blocks_quant.quantize_weight(block, "qkv_weight", prefix=f"{prefix}.attn.qkv")
                 self._blocks_quant.quantize_weight(block, "proj_weight", prefix=f"{prefix}.attn.proj")
                 self._blocks_quant.quantize_weight(block, "gate_up_weight", prefix=f"{prefix}.mlp.gate_up")
@@ -643,6 +646,15 @@ class OptimizedPrefill(nn.Module):
                     f"{op_pfx}_qkv_rope_epilogue",
                 )
 
+    def hifp8_targets(self, prefix: str = "prefill_stack") -> set[str]:
+        if self._quant is None or self._quant.fmt != "hifp8":
+            return set()
+        return {
+            f"{prefix}.layers.{i}.{w}"
+            for i in range(len(self.layers))
+            for w in ("qkv", "o", "gate_up", "down")
+        }
+
     def quantize_weights(self) -> None:
         if self._quant is None:
             return
@@ -743,14 +755,17 @@ class OptimizedAction(nn.Module):
         expert = c.experts[1]
         q_width = c.num_attention_heads * c.head_dim
         rows = q_width + 2 * c.num_key_value_heads * c.head_dim
-        self.layers = nn.ModuleList(_layer_params(expert.hidden_size, expert.intermediate_size, rows, q_width, True)
-                                    for _ in range(c.num_hidden_layers))
+        self.ops = active_ops()
+        self._quant = _stage_quant(self.ops, quant, "action", expert.hidden_size, expert.intermediate_size)
+        down_t = self._quant is None
+        self.layers = nn.ModuleList(
+            _layer_params(expert.hidden_size, expert.intermediate_size, rows, q_width, down_t)
+            for _ in range(c.num_hidden_layers)
+        )
         self.final_norm = nn.Parameter(torch.empty(expert.hidden_size, device="meta"), requires_grad=False)
         self.action_head = action_head
         self.register_buffer("inv_freq", inverse_frequencies(c.head_dim, c.rope_theta), persistent=False)
-        self.ops = active_ops()
         self._steps: dict[int, list[float]] = {}
-        self._quant = _stage_quant(self.ops, quant, "action", expert.hidden_size, expert.intermediate_size)
         if self._quant is None:
             self.stage_ops = OPTIMIZED_STAGE_OPS["action"]
         else:
@@ -765,16 +780,24 @@ class OptimizedAction(nn.Module):
                             f"{op_pfx}_rmsnorm_quantize", f"{op_pfx}_gemm_epilogue", f"{op_pfx}_gemm_glu_quantize")
             self.stage_ops = ("rope_full", attn_op_name, "add_rms_norm", *head_ops)
 
+    def hifp8_targets(self, prefix: str = "action") -> set[str]:
+        if self._quant is None or self._quant.fmt != "hifp8":
+            return set()
+        return {
+            f"{prefix}.layers.{i}.{w}"
+            for i in range(len(self.layers))
+            for w in ("qkv", "o", "gate_up", "down")
+        }
+
     def quantize_weights(self) -> None:
         if self._quant is None:
             return
         for i, layer in enumerate(self.layers):
             prefix = f"action.layers.{i}"
             self._quant.quantize_weight(layer, "qkv", prefix=f"{prefix}.qkv")
-            self._quant.quantize_weight(layer, "o_t", target_name="o", transpose=True, prefix=f"{prefix}.o")
+            self._quant.quantize_weight(layer, "o", prefix=f"{prefix}.o")
             self._quant.quantize_weight(layer, "gate_up", prefix=f"{prefix}.mlp.gate_up")
-            self._quant.quantize_weight(layer, "down_t", target_name="down", transpose=True,
-                                        prefix=f"{prefix}.mlp.down")
+            self._quant.quantize_weight(layer, "down", prefix=f"{prefix}.mlp.down")
 
     def step_sizes(self, steps: int, device) -> list[float]:
         """``t[k + 1] − t[k]`` of the FP32 flow times ``linspace(0, 1, steps + 1) · 0.999`` on ``device``."""
@@ -969,7 +992,7 @@ def optimized_weight_mapping(model) -> dict[str, Source]:
             mapping[f"{target}.gate_up"] = one(f"{source}.moe.experts.{expert}.gate_up_proj.weight")
             o = f"{source}.self_attn.o_proj_experts.{expert}.weight"
             down = f"{source}.moe.experts.{expert}.down_proj.weight"
-            if expert == 0:
+            if expert == 0 or model.action._quant is not None:
                 mapping[f"{target}.o"], mapping[f"{target}.down"] = one(o), one(down)
             else:
                 mapping[f"{target}.o_t"], mapping[f"{target}.down_t"] = t(o), t(down)

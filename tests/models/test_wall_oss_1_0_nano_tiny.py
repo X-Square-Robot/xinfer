@@ -479,6 +479,7 @@ def test_hifp8_static_prequantized_both_numerics_and_exclusions(tmp_path, tiny):
                 quantization={"options": {"hifp8": {"allow_cpu": True}}},
             )
             assert m.quantization == "hifp8"
+            assert m.load_report.unused_keys == ()
             assert m.quant_config.options["hifp8"]["quantize_attention"] is True
             if numerics == "reference":
                 assert m.get_submodule("prefill_layers.0.mixer.in_a").quant.name == "bf16"

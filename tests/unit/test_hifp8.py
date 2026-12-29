@@ -188,3 +188,158 @@ def test_hifp8_prequantized_loader_per_tensor(tmp_path):
         process_weights(lin)
         out = lin(torch.randn(3, 32, dtype=torch.bfloat16))
         assert out.shape == (3, 16) and torch.isfinite(out).all()
+
+
+def test_hifp8_prequantized_loader_is_model_agnostic(tmp_path):
+    """Loader executes generic Source.combine and quantized_targets with no model config/name coupling or aliases."""
+    from xinfer.loader import SafetensorsCheckpoint, Source, load_mapped
+    from xinfer.loader.hifp8 import prepare_prequantized_targets
+
+    torch.manual_seed(19)
+    w0 = torch.randn(4, 8, dtype=torch.bfloat16) * 0.3
+    w1 = torch.randn(4, 8, dtype=torch.bfloat16) * 0.9
+    w_pad = torch.randn(6, 8, dtype=torch.bfloat16) * 0.4
+    w_bf16 = torch.randn(4, 8, dtype=torch.bfloat16) * 0.5
+    q0, s0 = ref.quantize_weight(w0, mode="mse")
+    q1, s1 = ref.quantize_weight(w1, mode="mse")
+    qp, sp = ref.quantize_weight(w_pad, mode="mse")
+    qb, sb = ref.quantize_weight(w_bf16, mode="mse")
+    save_file(
+        {
+            "a.w0.weight_q": q0, "a.w0.weight_scale": s0, "a.w0.act_scale": torch.tensor([0.2]),
+            "a.w1.weight_q": q1, "a.w1.weight_scale": s1, "a.w1.act_scale": torch.tensor([0.5]),
+            "p.w.weight_q": qp, "p.w.weight_scale": sp,
+            "b.w.weight_q": qb, "b.w.weight_scale": sb, "b.w.act_scale": torch.tensor([0.3]),
+        },
+        str(tmp_path / "model.safetensors"),
+    )
+    ckpt = SafetensorsCheckpoint(tmp_path)
+
+    # Custom interleave combine on a config-free plain nn.Module with arbitrary parameter names.
+    def interleave_rows(ws: list[torch.Tensor]) -> torch.Tensor:
+        return torch.stack((ws[0], ws[1]), dim=1).reshape(-1, ws[0].shape[-1]).contiguous()
+
+    def pad_rows(ws: list[torch.Tensor]) -> torch.Tensor:
+        out = ws[0].new_zeros((8, ws[0].shape[1]))
+        out[: ws[0].shape[0]] = ws[0]
+        return out
+
+    class ToyShell(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fused = torch.nn.Parameter(torch.empty((8, 8), device="meta"), requires_grad=False)
+            self.padded = torch.nn.Parameter(torch.empty((8, 8), device="meta"), requires_grad=False)
+            self.keep_fp = torch.nn.Parameter(torch.empty((4, 8), device="meta"), requires_grad=False)
+
+    raw_mapping = {
+        "fused": Source(("a.w0", "a.w1"), torch.bfloat16, combine=interleave_rows),
+        "padded": Source(("p.w",), torch.bfloat16, combine=pad_rows),
+        "keep_fp": Source(("b.w",), torch.bfloat16, combine=lambda ws: ws[0].flip(0).contiguous()),
+    }
+
+    # Un-normalized legacy alias or malformed quant_method is rejected cleanly by the loader.
+    for bad_method in ("hifloat8", ["hifp8"], None):
+        with pytest.raises(ValueError, match="unsupported pre-quantized format"):
+            prepare_prequantized_targets(ToyShell(), raw_mapping, ckpt, {"quant_method": bad_method})
+
+    assert load_quantization_config(tmp_path, {"quant_method": ["hifp8"]}) == {"quant_method": ["hifp8"]}
+    with pytest.raises(ValueError, match="unsupported checkpoint quantization_config"):
+        resolve_prequantized_config(tmp_path, {"quant_method": ["hifp8"]}, None, {"bf16": QuantConfig()}, ())
+
+    norm_cfg = load_quantization_config(tmp_path, {"quant_method": "hifloat8", "groups": {"stage": "hifloat8"}})
+    assert norm_cfg == {"quant_method": "hifp8", "groups": {"stage": "hifp8"}}
+
+    with pytest.raises(KeyError, match="quantized_targets"):
+        prepare_prequantized_targets(ToyShell(), raw_mapping, ckpt, norm_cfg, quantized_targets={"unknown_param"})
+
+    # Multi-key Source without explicit Source.combine is rejected (loader never invents torch.cat).
+    multi_no_combine = ToyShell()
+    with pytest.raises(ValueError, match="Source.combine"):
+        prepare_prequantized_targets(
+            multi_no_combine,
+            {"fused": Source(("a.w0", "a.w1"), torch.bfloat16, combine=None)},
+            ckpt,
+            norm_cfg,
+        )
+    assert "fused" in multi_no_combine._parameters  # module not half-mutated on validation error
+
+    assert prepare_prequantized_targets(torch.nn.Module(), {}, ckpt, norm_cfg) == {}
+
+    shell = ToyShell()
+    mapped = prepare_prequantized_targets(
+        shell, raw_mapping, ckpt, norm_cfg, quantized_targets={"fused", "padded"}
+    )
+    report = load_mapped(shell, mapped, ckpt, device="cpu")
+    assert report.unused_keys == ()
+
+    expected_scale = torch.maximum(s0, s1)
+    expected_fused = ref.quantize_values(
+        interleave_rows([ref.dequantize(q0, s0), ref.dequantize(q1, s1)]),
+        scale=expected_scale,
+        per_tensor=True,
+    )[0]
+    assert torch.equal(shell.fused_q, expected_fused)
+    assert torch.equal(shell.fused_scales, expected_scale)
+    assert torch.equal(shell.fused_act_scale, torch.tensor([0.5]))
+    assert shell.padded_q.shape == (8, 8) and (shell.padded_q[6:] == 0).all()
+    assert torch.equal(shell.padded_q[:6], qp)
+    assert shell.keep_fp.dtype == torch.bfloat16
+    assert torch.equal(shell.keep_fp, ref.dequantize(qb, sb).flip(0).to(torch.bfloat16))
+
+    # Modules without Linear.quant (e.g. torch.nn.Linear or custom modules with string .quant) work identically,
+    # and 1D combined targets + identity single-key Source.combine round-trip cleanly.
+    class CustomStringQuantLayer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.quant = "hifp8"
+            self.weight = torch.nn.Parameter(torch.empty((4, 8), device="meta"), requires_grad=False)
+            self.flat = torch.nn.Parameter(torch.empty((32,), device="meta"), requires_grad=False)
+
+    for layer_cls in (lambda: torch.nn.Linear(8, 4, bias=False).to("meta"), CustomStringQuantLayer):
+        mod = layer_cls()
+        m_map = {"weight": Source(("b.w",), torch.bfloat16, combine=lambda ws: ws[0])}
+        if hasattr(mod, "flat"):
+            m_map["flat"] = Source(("a.w0",), torch.bfloat16, combine=lambda ws: ws[0].reshape(-1))
+        rewritten = prepare_prequantized_targets(mod, m_map, ckpt, norm_cfg)
+        load_mapped(mod, rewritten, ckpt, device="cpu")
+        assert torch.equal(mod.weight_q, qb)
+        assert torch.equal(mod.weight_scales, sb)
+        assert torch.equal(mod.act_scale, torch.tensor([0.3]))
+        if hasattr(mod, "flat_q"):
+            assert torch.equal(mod.flat_q, q0.reshape(-1))
+
+    # Missing weight_scale or missing sibling weight_q slice raises explicit KeyError without mutating module.
+    missing_scale_dir = tmp_path / "missing_scale"
+    missing_scale_dir.mkdir()
+    save_file({"x.weight_q": q0}, str(missing_scale_dir / "model.safetensors"))
+    ms_shell = torch.nn.Module()
+    ms_shell.register_parameter("w", torch.nn.Parameter(torch.empty((4, 8), device="meta"), requires_grad=False))
+    with pytest.raises(KeyError, match="weight scales"):
+        prepare_prequantized_targets(
+            ms_shell, {"w": Source.one("x", torch.bfloat16)}, SafetensorsCheckpoint(missing_scale_dir), norm_cfg
+        )
+    assert "w" in ms_shell._parameters
+
+    partial_slice_dir = tmp_path / "partial_slice"
+    partial_slice_dir.mkdir()
+    save_file({"x0.weight_q": q0, "x0.weight_scale": s0, "x1": w1}, str(partial_slice_dir / "model.safetensors"))
+    ps_shell = torch.nn.Module()
+    ps_shell.register_parameter("w", torch.nn.Parameter(torch.empty((8, 8), device="meta"), requires_grad=False))
+    with pytest.raises(KeyError, match="pre-quantized slices"):
+        prepare_prequantized_targets(
+            ps_shell,
+            {"w": Source(("x0", "x1"), torch.bfloat16, combine=interleave_rows)},
+            SafetensorsCheckpoint(partial_slice_dir),
+            norm_cfg,
+        )
+
+    # Non-scalar weight scale is rejected.
+    bad_dir = tmp_path / "bad_scale"
+    bad_dir.mkdir()
+    save_file({"x.weight_q": q0, "x.weight_scale": torch.ones(4)}, str(bad_dir / "model.safetensors"))
+    bad_shell = torch.nn.Module()
+    bad_shell.register_parameter("w", torch.nn.Parameter(torch.empty((4, 8), device="meta"), requires_grad=False))
+    with pytest.raises(ValueError, match="scalar"):
+        prepare_prequantized_targets(
+            bad_shell, {"w": Source.one("x", torch.bfloat16)}, SafetensorsCheckpoint(bad_dir), norm_cfg
+        )
