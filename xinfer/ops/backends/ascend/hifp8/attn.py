@@ -71,10 +71,9 @@ def _attn_ok(q, k, v, *, ndim: int, head_dim_idx: int) -> bool:
     )
 
 
-@partial(hf8_reference.attention, check=lambda q, k, v, **kw: _attn_ok(q, k, v, ndim=4, head_dim_idx=1))
-def hifloat8_attention(
+def _hifloat8_attention(
     q, k, v, *, scale=None, mask=None, causal=False,
-    q_scale=None, k_scale=None, v_scale=None, p_scale=None, quantize_probs=True,
+    q_scale=None, k_scale=None, v_scale=None, p_scale=None,
 ):
     torch_npu = _ascend_hf8.torch_npu
     hf8_dtype = _ascend_hf8._HF8_DTYPE
@@ -94,22 +93,16 @@ def hifloat8_attention(
     if causal:
         scores = scores.masked_fill(~_hf8_causal_mask(q.shape[2], q.device), float("-inf"))
     if mask is not None:
-        scores = scores.masked_fill(~mask, float("-inf")) if mask.dtype == torch.bool else scores + mask.float()
-    if mask is None and not causal:
-        probs, empty = scores.softmax(-1), None
-    else:
-        empty = (scores == float("-inf")).all(dim=-1, keepdim=True)
-        probs = scores.masked_fill(empty, 0).softmax(-1)
-    if quantize_probs:
-        ps = _hf8_prob_scale(q.device) if p_scale is None else p_scale
-        p_q, p_s = _ascend_hf8.hifloat8_quantize(probs.to(q.dtype), scale=ps, per_tensor=True)
-        out = torch_npu.npu_quant_matmul(
-            p_q, v_q, p_s.float().reshape(1) * v_s.float().reshape(1),
-            pertoken_scale=None, x1_dtype=hf8_dtype, x2_dtype=hf8_dtype, output_dtype=torch.bfloat16,
-        ).to(q.dtype)
-    else:
-        out = (probs @ hf8_reference.dequantize(v_q, v_s)).to(q.dtype)
-    return out if empty is None else out.masked_fill(empty, 0)
+        scores = scores.masked_fill(~mask, float("-inf"))
+    empty = (scores == float("-inf")).all(dim=-1, keepdim=True)
+    probs = scores.masked_fill(empty, 0).softmax(-1)
+    ps = _hf8_prob_scale(q.device) if p_scale is None else p_scale
+    p_q, p_s = _ascend_hf8.hifloat8_quantize(probs.to(q.dtype), scale=ps, per_tensor=True)
+    out = torch_npu.npu_quant_matmul(
+        p_q, v_q, p_s.float().reshape(1) * v_s.float().reshape(1),
+        pertoken_scale=None, x1_dtype=hf8_dtype, x2_dtype=hf8_dtype, output_dtype=torch.bfloat16,
+    ).to(q.dtype)
+    return out.masked_fill(empty, 0)
 
 
 @register("hifloat8_gated_causal_attention", backend="ascend", priority=PRIORITY, requires=_HF8_ATTN_REQUIRES,
@@ -122,6 +115,7 @@ def hifloat8_gated_causal_attention(
     t = q.shape[0]
     if (
         _native.enabled()
+        and _ascend_hf8._has_aot_kernels(("hf8_cube_causal_prefill_d256",))
         and q.dtype == torch.bfloat16
         and gate.dtype == torch.bfloat16
         and q.shape[1] == 8
@@ -137,20 +131,15 @@ def hifloat8_gated_causal_attention(
         return _ascend_hf8.hifloat8_cube_prefill_causal(
             q_q, None, k_q, k_s, v_q, v_s, gate.reshape(t, 2048), scale=scale, q_scale=q_s, p_scale=p_scale,
         ).reshape(gate.shape)
-    out = hifloat8_attention(
+    out = _hifloat8_attention(
         q.transpose(0, 1)[None], k.transpose(0, 1)[None], v.transpose(0, 1)[None],
         scale=scale, causal=True, q_scale=q_scale, k_scale=k_scale, v_scale=v_scale, p_scale=p_scale,
     )
     return out[0].transpose(0, 1).reshape(t, -1).to(gate.dtype) * torch.sigmoid(gate)
 
 
-@partial(
-    hf8_reference.prefix_kvcache_attention,
-    check=lambda q, k_cache, v_cache, prefix_len, new_pos, **kw:
-    _attn_ok(q, k_cache, v_cache, ndim=4, head_dim_idx=2),
-)
-def hifloat8_prefix_kvcache_attention(q, k_cache, v_cache, prefix_len, new_pos, *, flash_mask=None, scale=None,
-                                      q_scale=None, k_scale=None, v_scale=None, p_scale=None):
+def _hifloat8_prefix_kvcache_attention(q, k_cache, v_cache, prefix_len, new_pos, *, flash_mask=None, scale=None,
+                                       q_scale=None, k_scale=None, v_scale=None, p_scale=None):
     b, m = q.shape[:2]
     rows = torch.arange(k_cache.shape[1], device=q.device)
     keep = (rows[None] < prefix_len.reshape(-1, 1)) | ((rows >= new_pos) & (rows < new_pos + m))[None]
@@ -158,7 +147,7 @@ def hifloat8_prefix_kvcache_attention(q, k_cache, v_cache, prefix_len, new_pos, 
     if flash_mask is not None:
         t = torch.arange(m, device=q.device)[None, :, None]
         keep = keep & (t < flash_mask[:, 0, None, :, 0]) & (t >= flash_mask[:, 0, None, :, 1])
-    out = hifloat8_attention(
+    out = _hifloat8_attention(
         q.transpose(1, 2), k_cache.transpose(1, 2), v_cache.transpose(1, 2),
         scale=scale, mask=keep[:, None], q_scale=q_scale, k_scale=k_scale, v_scale=v_scale, p_scale=p_scale,
     )
@@ -174,6 +163,10 @@ def hifloat8_gated_kvcache_attention(q, k_cache, v_cache, prefix_len, new_pos, g
                                      q_scale=None, k_scale=None, v_scale=None, p_scale=None):
     if (
         _native.enabled()
+        and _ascend_hf8._has_aot_kernels((
+            "hf8_cube_gated_kvcache_action_scan64_d256",
+            "hf8_action_splitkv_reduce_gate_d256",
+        ))
         and q.dtype == torch.bfloat16
         and gate.dtype == torch.bfloat16
         and q.shape[0] == 1
@@ -193,7 +186,7 @@ def hifloat8_gated_kvcache_attention(q, k_cache, v_cache, prefix_len, new_pos, g
         )
         if (
             prefix_scalar
-            and l_val > 0
+            and 0 < l_val <= 4096
             and k_cache.shape[1] >= l_val
             and k_cache.device == q.device
             and v_cache.device == q.device
@@ -226,7 +219,7 @@ def hifloat8_gated_kvcache_attention(q, k_cache, v_cache, prefix_len, new_pos, g
                 q_q, None, k_q, v_q, k_s, v_s, gate,
                 seq_len=l_val, flash_mask=fm_eff, scale=scale, q_scale=q_s, p_scale=p_scale, emit_hf8=False,
             ).reshape(gate.shape)
-    out = hifloat8_prefix_kvcache_attention(
+    out = _hifloat8_prefix_kvcache_attention(
         q, k_cache, v_cache, prefix_len, new_pos, flash_mask=flash_mask, scale=scale,
         q_scale=q_scale, k_scale=k_scale, v_scale=v_scale, p_scale=p_scale,
     )

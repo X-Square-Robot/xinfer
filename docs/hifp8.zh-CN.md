@@ -15,7 +15,7 @@ XInfer 在华为昇腾 950DT（`ascend950dt9582`，CANN 9.3.0）上为 **WALL-OS
 | 保留高精度层 | `vision.patch_embed`、`embed_tokens`、`action_head`、归一化层 | `vision.patch_embed`、`embed_tokens`、GDN `in_a`/`in_b` 与递推扫描、AdaRMS `dense`、`flow_head`、归一化层 |
 | 运行时融合共享缩放组 | 所有 QKV 投影在 safetensors 中已预融合（加载期 `0` 次二次量化） | 24 组 / 72 键（18 组 GDN `qkv_z` + 6 组 Prefill QKV + 6 组 Action QKV；Loader `uint8` 直拼重排） |
 | 全 MLP 闭环 SwiGLU 均衡 | 38 对 `(gate_up, down)`（共 76 个均衡投影层） | 20 对 `(gate_up, down)`（共 40 个均衡投影层） |
-| 昇腾 950DT 定制核 | `src/hifp8/` 下 23 个融合核（7 个 TileLang `.py` + 11 个 Vector `.asc` + 5 个 Cube `.asc`） | 共用同一 23 核 `xinfer_kernels_ascend.so` 构建产物 |
+| 昇腾 950DT 定制核 | `src/hifp8/` 下 21 个融合核（7 个 TileLang `.py` + 10 个 Vector `.asc` + 4 个 Cube `.asc`） | 共用同一 `xinfer_kernels_ascend.so` 构建产物（并复用 `mx_qkv_bias_rope_kvcache`） |
 
 ## 校准与权重导出
 

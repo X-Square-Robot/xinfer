@@ -47,17 +47,6 @@ void hf8_cube_causal_prefill_d256(TensorView out_thd, TensorView out_hf8, Tensor
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(hf8_cube_causal_prefill_d256, xinfer::aot::hifp8_glue::hf8_cube_causal_prefill_d256);
 
 extern "C" {
-int32_t xinfer_aot_hf8_cube_gated_kvcache_action_d256_call(void*, void*, void*, void*, void*, void*, void*, void*, void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, void* stream);
-const char* xinfer_aot_hf8_cube_gated_kvcache_action_d256_get_last_error();
-}
-
-void hf8_cube_gated_kvcache_action_d256(TensorView out_thd, TensorView out_hf8, TensorView q_bnsd, TensorView k_cache, TensorView v_cache, TensorView gate_thd, TensorView flash_mask, TensorView scales_5, TensorView q_row_scales, int64_t B, int64_t Sq, int64_t L, int64_t L_cap, int64_t has_mask, int64_t emit_hf8, int64_t has_q_row_scales, int64_t attn_scale_bits) {
-  xinfer::aot::glue::Launch("hf8_cube_gated_kvcache_action_d256", xinfer_aot_hf8_cube_gated_kvcache_action_d256_call,
-                            xinfer_aot_hf8_cube_gated_kvcache_action_d256_get_last_error, out_thd, out_hf8, q_bnsd, k_cache, v_cache, gate_thd, flash_mask, scales_5, q_row_scales, B, Sq, L, L_cap, has_mask, emit_hf8, has_q_row_scales, attn_scale_bits);
-}
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(hf8_cube_gated_kvcache_action_d256, xinfer::aot::hifp8_glue::hf8_cube_gated_kvcache_action_d256);
-
-extern "C" {
 int32_t xinfer_aot_hf8_cube_gated_kvcache_action_scan64_d256_call(void*, void*, void*, void*, void*, void*, void*, void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, void* stream);
 const char* xinfer_aot_hf8_cube_gated_kvcache_action_scan64_d256_get_last_error();
 }
@@ -144,17 +133,6 @@ void hf8_modulated_rmsnorm_quant(TensorView q_out, TensorView gate_out, TensorVi
                             xinfer_aot_hf8_modulated_rmsnorm_quant_get_last_error, q_out, gate_out, x_in, mod_in, pmod_in, prows_in, s_in, eps_bits, inv_d_bits, batch_b, seq_l, d, has_pinned);
 }
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(hf8_modulated_rmsnorm_quant, xinfer::aot::hifp8_glue::hf8_modulated_rmsnorm_quant);
-
-extern "C" {
-int32_t xinfer_aot_hf8_qkv_bias_rope_kvcache_call(void*, void*, void*, void*, void*, void*, void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, void* stream);
-const char* xinfer_aot_hf8_qkv_bias_rope_kvcache_get_last_error();
-}
-
-void hf8_qkv_bias_rope_kvcache(TensorView q_out, TensorView k_cache, TensorView v_cache, TensorView qkv_in, TensorView bias_in, TensorView cos_in, TensorView sin_in, int64_t rows, int64_t num_heads, int64_t kv_heads, int64_t head_dim, int64_t rot_half, int64_t cap, int64_t start, int64_t has_bias, int64_t q_bnsd) {
-  xinfer::aot::glue::Launch("hf8_qkv_bias_rope_kvcache", xinfer_aot_hf8_qkv_bias_rope_kvcache_call,
-                            xinfer_aot_hf8_qkv_bias_rope_kvcache_get_last_error, q_out, k_cache, v_cache, qkv_in, bias_in, cos_in, sin_in, rows, num_heads, kv_heads, head_dim, rot_half, cap, start, has_bias, q_bnsd);
-}
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(hf8_qkv_bias_rope_kvcache, xinfer::aot::hifp8_glue::hf8_qkv_bias_rope_kvcache);
 
 extern "C" {
 int32_t xinfer_aot_hf8_qkv_norm_rope_kvcache_hf8_call(void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, void* stream);

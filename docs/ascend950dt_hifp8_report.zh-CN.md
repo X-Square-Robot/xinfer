@@ -14,7 +14,7 @@
 - **动态向量量化税**：每层激活在线执行 1×128 `vcmax` / E8M0 块缩放计算与缩放缓冲打包，即便手写 SIMD 核在 `WALL-OSS-0.5` 上仍需 `10.03 ms` 向量（`AIV`）耗时，高于全三阶段静态 HiFP8 的 `8.21 ms`（`-18.2%`）。
 - **动作阶段无法收益**：`M = 16` 下动态微缩放开销过高，导致两款模型的 `MXFP8` 预设均只能将动作专家保留在 BF16（`Mix` 耗时 `4.17 ms` / `3.55 ms`，对比 HiFP8 的 `2.83 ms` / `1.89 ms`）。
 
-昇腾 950DT 硬件原生支持 **HiFloat8（`HiF8`）** 变精度 8 位浮点格式，专为无分块缩放缓冲的逐张量量化设计。本报告系统阐述 XInfer 的**带校准的逐张量静态 HiFP8（Calibrated Per-Tensor Static HiFP8，`quantization="hifp8"`）** 端到端实现——涵盖数值表示、离线校准算法、架构感知的注意力边界、23 个融合算子及 CANN 9.3.0 实证评测，且对 CUDA/NV、平台公共层与 RPU 保持零侵入。
+昇腾 950DT 硬件原生支持 **HiFloat8（`HiF8`）** 变精度 8 位浮点格式，专为无分块缩放缓冲的逐张量量化设计。本报告系统阐述 XInfer 的**带校准的逐张量静态 HiFP8（Calibrated Per-Tensor Static HiFP8，`quantization="hifp8"`）** 端到端实现——涵盖数值表示、离线校准算法、架构感知的注意力边界、21 个融合算子及 CANN 9.3.0 实证评测，且对 CUDA/NV、平台公共层与 RPU 保持零侵入。
 
 ## 2. HiFloat8 变精度数值格式
 
@@ -175,13 +175,13 @@ $$
 
 ## 5. 算子融合与零开销 NPUGraph 架构
 
-昇腾后端将 BF16（`backends/ascend/bf16/`）、优化版 MXFP8（`backends/ascend/mxfp8/`，由 `src/mxfp8/` 下 10 个运行时动态形状 AscendC SIMD `1×128` 核与加载期 `FRACTAL_NZ` 权重支撑）与 HiFP8（`backends/ascend/hifp8/`）解耦为独立子目录。全部 23 个 HiFP8 定制核统一收敛于 `xinfer/ops/backends/ascend/src/hifp8/`，并在 `hifp8/aot_glue.cc` 中全部导出为强类型 TVM-FFI 接口（通过 `aot_glue_gen.py --check` 逐字节校验）：
+昇腾后端将 BF16（`backends/ascend/bf16/`）、优化版 MXFP8（`backends/ascend/mxfp8/`，由 `src/mxfp8/` 下 10 个运行时动态形状 AscendC SIMD `1×128` 核与加载期 `FRACTAL_NZ` 权重支撑）与 HiFP8（`backends/ascend/hifp8/`，`WALL-OSS-0.5` 的 QKV+bias+RoPE+KV-cache 复用 `mx_qkv_bias_rope_kvcache`）解耦为独立子目录。全部 21 个 HiFP8 定制核统一收敛于 `xinfer/ops/backends/ascend/src/hifp8/`，并在 `hifp8/aot_glue.cc` 中全部导出为强类型 TVM-FFI 接口（通过 `aot_glue_gen.py --check` 逐字节校验）：
 
 | 算子核类别 | 实现位置 | 数量 | 在 VLA 前向中的职责 |
 |---|---|---:|---|
 | TileLang `.py` 向量核（`ROUND_H` -> `asc_float2hif8_rna_sat`） | `quantize.py`、`activation_quant.py`、`norm_quant.py`、`adarms_quant.py`、`gdn_epilogue.py`、`qkv_rope.py` | 7 | `hf8_scale_to_qparam`、`hf8_scale_to_qparam_bias`、`hf8_gelu_static_quant`、`hf8_add_rmsnorm_keep_quant`、`hf8_modulated_rmsnorm_quant`、`hf8_gdr_gate_rmsnorm_quant`、`hf8_quant_prompt_kv` |
-| 运行时形状泛化 `STATIC_ASCENDC` 向量核（`.asc`） | `_vec_static_common.h` | 11 | 高频融合量化核（`hf8_static_quant`、`hf8_swiglu_static_quant`、`hf8_gelu_tanh_static_quant`、`hf8_rmsnorm_static_quant`、`hf8_layernorm_static_quant`、`hf8_gated_residual_modulated_rmsnorm_quant`、`hf8_double_adarmsnorm_gated_residual_quant`、`hf8_qkv_bias_rope_kvcache`、`hf8_qkv_norm_rope_kvcache_hf8`、`hf8_qkv_norm_rope_prefill_hf8`、`hf8_qkv_rope_split`） |
-| `STATIC_ASCENDC` Cube `hifloat8_t` 核（`.asc`） | `smallm_cube.asc`、`_cube_attn_common.h` | 5 | `hf8_smallm_cube`（Action `M=16` GEMM）+ `hf8_cube_causal_prefill_d256`、`hf8_cube_gated_kvcache_action_d256`、`hf8_cube_gated_kvcache_action_scan64_d256`、`hf8_action_splitkv_reduce_gate_d256` |
+| 运行时形状泛化 `STATIC_ASCENDC` 向量核（`.asc`） | `_vec_static_common.h` | 10 | 高频融合量化核（`hf8_static_quant`、`hf8_swiglu_static_quant`、`hf8_gelu_tanh_static_quant`、`hf8_rmsnorm_static_quant`、`hf8_layernorm_static_quant`、`hf8_gated_residual_modulated_rmsnorm_quant`、`hf8_double_adarmsnorm_gated_residual_quant`、`hf8_qkv_norm_rope_kvcache_hf8`、`hf8_qkv_norm_rope_prefill_hf8`、`hf8_qkv_rope_split`） |
+| `STATIC_ASCENDC` Cube `hifloat8_t` 核（`.asc`） | `smallm_cube.asc`、`_cube_attn_common.h` | 4 | `hf8_smallm_cube`（Action `M=16` GEMM）+ `hf8_cube_causal_prefill_d256`、`hf8_cube_gated_kvcache_action_scan64_d256`、`hf8_action_splitkv_reduce_gate_d256`（支持 `n_chunks <= 64`） |
 
 三项关键图执行优化彻底消除了 `NPUGraph` 内部的冗余开销：
 1. **加载期 `FRACTAL_NZ` 权重预格式化**：所有预量化 `weight_q` 在模型加载时一次性完成转置与 `torch_npu.npu_format_cast(..., ACL_FORMAT_FRACTAL_NZ)`，推理期达成 **`0` 次 `TransData`**。
@@ -264,4 +264,4 @@ $$
 
 ## 8. 总结
 
-**带校准的逐张量静态 HiFP8**（`quantization="hifp8"`）在昇腾 950DT（CANN 9.3.0）上证明：结合运行时融合投影联合共享缩放校准、Loader `uint8` 零二次量化直拼、变精度余量输出 MSE 静态激活校准、上游尾数保护的全 MLP 闭环 SwiGLU 均衡、架构感知的注意力边界以及 23 个融合 TileLang/AscendC 核，可在单标量逐张量量化框架下取得全面领先 `MXFP8 (1×128)` 的实际部署权重、激活与输出 SQNR，在全三阶段量化下保持优异开环保真度（相对 BF16 余弦相似度达 `0.99980` 与 `0.97561`），并持续取得端到端延迟（`-6.3%` 至 `-14.6%`）与闭环吞吐（`+16.9%` 至 `+17.2%`）优势（相对 `BF16` 延迟降 `-24.1%` 至 `-32.8%`、吞吐升 `+40.2%` 至 `+75.4%`），同时保持代码实现简洁且与 CUDA/NV 路径完全隔离。部署与校准命令请见 [昇腾 950DT HiFP8 指南](hifp8.zh-CN.md) 与 [昇腾 950DT 使用指南](ascend950dt.zh-CN.md)。
+**带校准的逐张量静态 HiFP8**（`quantization="hifp8"`）在昇腾 950DT（CANN 9.3.0）上证明：结合运行时融合投影联合共享缩放校准、Loader `uint8` 零二次量化直拼、变精度余量输出 MSE 静态激活校准、上游尾数保护的全 MLP 闭环 SwiGLU 均衡、架构感知的注意力边界以及 21 个融合 TileLang/AscendC 核，可在单标量逐张量量化框架下取得全面领先 `MXFP8 (1×128)` 的实际部署权重、激活与输出 SQNR，在全三阶段量化下保持优异开环保真度（相对 BF16 余弦相似度达 `0.99980` 与 `0.97561`），并持续取得端到端延迟（`-6.3%` 至 `-14.6%`）与闭环吞吐（`+16.9%` 至 `+17.2%`）优势（相对 `BF16` 延迟降 `-24.1%` 至 `-32.8%`、吞吐升 `+40.2%` 至 `+75.4%`），同时保持代码实现简洁且与 CUDA/NV 路径完全隔离。部署与校准命令请见 [昇腾 950DT HiFP8 指南](hifp8.zh-CN.md) 与 [昇腾 950DT 使用指南](ascend950dt.zh-CN.md)。

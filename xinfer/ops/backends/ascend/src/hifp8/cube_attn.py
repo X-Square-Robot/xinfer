@@ -30,7 +30,6 @@ COMPILE_OPTIONS = (f"-I{_HERE}",)
 
 STATIC_ASCENDC = {
     "hf8_cube_causal_prefill_d256": str(_HERE / "hf8_cube_causal_prefill_d256.asc"),
-    "hf8_cube_gated_kvcache_action_d256": str(_HERE / "hf8_cube_gated_kvcache_action_d256.asc"),
     "hf8_cube_gated_kvcache_action_scan64_d256": str(_HERE / "hf8_cube_gated_kvcache_action_scan64_d256.asc"),
     "hf8_action_splitkv_reduce_gate_d256": str(_HERE / "hf8_action_splitkv_reduce_gate_d256.asc"),
 }

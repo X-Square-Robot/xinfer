@@ -17,6 +17,7 @@ from xinfer.ops.backends.ascend._support import PLATFORMS, PRIORITY, partial
 from xinfer.ops.backends.ascend.bf16 import norm as ascend_norm
 from xinfer.ops.backends.ascend.bf16._rotary import has_npu_rotary, npu_packed_qkv_rope
 from xinfer.ops.backends.ascend.hifp8 import matmul as _mm
+from xinfer.ops.backends.ascend.mxfp8 import qkv_rope as _mx_qkv_rope
 from xinfer.ops.layout.mxfp8 import rope_table_cos_sin
 from xinfer.ops.reference import hifloat8 as reference, norm as norm_ref
 from xinfer.ops.reference.gemm import rope_qk_heads
@@ -431,99 +432,23 @@ def _hifloat8_qkv_bias_rope_kvcache(
     """General fused QKV GEMM + optional FP32 bias + FP32 RoPE + KV-cache write (prefill & action)."""
     a_q, a_scales = x
     w_q, w_scales = weight
-    rot_half = int(cos.shape[-1])
-    tot_dim = (num_heads + 2 * kv_heads) * head_dim
     y = _mm.hf8_matmul(a_q, a_scales, w_q, w_scales, None)
-    m = y.shape[0]
-    start_int = int(start)
-    kv_shape_ok = (
-        keys.ndim == 3
-        and values.ndim == 3
-        and keys.shape == values.shape
-        and keys.shape[0] == kv_heads
-        and keys.shape[2] == head_dim
+    b_f32 = _mm.prepare_bias(bias) if bias is not None else None
+    return _mx_qkv_rope.fuse_qkv_bias_rope_kvcache(
+        y,
+        bias,
+        cos,
+        sin,
+        keys,
+        values,
+        num_heads,
+        kv_heads,
+        head_dim,
+        bias_f32=b_f32,
+        start=start,
+        q_bnsd=q_bnsd,
+        check_native=True,
     )
-    can_fuse = (
-        _native.enabled()
-        and kv_shape_ok
-        and keys.dtype == torch.bfloat16
-        and values.dtype == torch.bfloat16
-        and keys.device == y.device
-        and values.device == y.device
-        and cos.device == y.device
-        and sin.device == y.device
-        and (bias is None or (bias.device == y.device and bias.numel() >= tot_dim))
-        and m > 0
-        and head_dim % 64 == 0
-        and 64 <= head_dim <= 256
-        and tot_dim <= 8192
-        and rot_half % 8 == 0
-        and 0 <= rot_half <= head_dim // 2
-        and cos.numel() >= m * rot_half
-        and sin.numel() >= m * rot_half
-        and 0 <= start_int
-        and start_int + m <= int(keys.shape[1])
-        and keys.is_contiguous()
-        and values.is_contiguous()
-    )
-    if can_fuse:
-        q_out = torch.empty(
-            (num_heads, m, head_dim) if q_bnsd else (1, m, num_heads, head_dim),
-            dtype=torch.bfloat16, device=y.device,
-        )
-        b_f32 = _mm.prepare_bias(bias) if bias is not None else cos
-        c_arg = cos.reshape(-1, rot_half)[:m].float().contiguous() if rot_half > 0 else cos.float().contiguous()
-        s_arg = sin.reshape(-1, rot_half)[:m].float().contiguous() if rot_half > 0 else sin.float().contiguous()
-        if _aot.launch(
-            "hf8_qkv_bias_rope_kvcache",
-            (q_out, keys, values, y, b_f32, c_arg, s_arg),
-            (
-                m, num_heads, kv_heads, head_dim, rot_half, int(keys.shape[1]), start_int,
-                int(bias is not None), int(q_bnsd),
-            ),
-        ):
-            if q_bnsd:
-                return q_out.transpose(0, 1)[None], keys.transpose(0, 1)[None], values.transpose(0, 1)[None]
-            return q_out
-    # Non-fused fallback: FP32 bias add + FP32 partial rotate-half RoPE (round once to BF16), GQA-aware.
-    y32 = y.float()
-    if bias is not None:
-        y32 = y32 + bias.to(device=y32.device, dtype=torch.float32)
-    q_dim, kv_dim = num_heads * head_dim, kv_heads * head_dim
-    q_raw, k_raw, v_raw = y32.split((q_dim, kv_dim, kv_dim), dim=-1)
-    q_h = q_raw.view(m, num_heads, head_dim)
-    k_h = k_raw.view(m, kv_heads, head_dim)
-    if rot_half > 0:
-        c_rows = cos.reshape(-1, cos.shape[-1])
-        s_rows = sin.reshape(-1, sin.shape[-1])
-        if c_rows.shape[0] < m or s_rows.shape[0] < m or c_rows.shape[1] < rot_half or s_rows.shape[1] < rot_half:
-            raise ValueError(
-                f"cos/sin tables too small for m={m}, rot_half={rot_half}: "
-                f"got cos {tuple(cos.shape)} and sin {tuple(sin.shape)}"
-            )
-        c = c_rows[:m, :rot_half].to(device=y32.device, dtype=torch.float32)[:, None, :]
-        s = s_rows[:m, :rot_half].to(device=y32.device, dtype=torch.float32)[:, None, :]
-
-        def _rot(t: torch.Tensor) -> torch.Tensor:
-            a, b = t[..., :rot_half], t[..., rot_half : 2 * rot_half]
-            return torch.cat((a * c - b * s, b * c + a * s, t[..., 2 * rot_half :]), dim=-1)
-
-        q_h, k_h = _rot(q_h), _rot(k_h)
-    q_bf = q_h.to(torch.bfloat16)
-    k_bf = k_h.to(torch.bfloat16)
-    v_bf = v_raw.view(m, kv_heads, head_dim).to(torch.bfloat16)
-    cap_k = int(keys.shape[1]) if keys.ndim >= 2 else -1
-    cap_v = int(values.shape[1]) if values.ndim >= 2 else -1
-    if start_int < 0 or cap_k < 0 or start_int + m > cap_k or start_int + m > cap_v:
-        raise ValueError(
-            f"KV cache write range [{start_int}, {start_int + m}) out of bounds for capacities ({cap_k}, {cap_v})"
-        )
-    keys[:, start_int : start_int + m].copy_(k_bf.transpose(0, 1))
-    values[:, start_int : start_int + m].copy_(v_bf.transpose(0, 1))
-    q_ret = q_bf.view(1, m, num_heads, head_dim)
-    if q_bnsd:
-        return q_ret, keys.transpose(0, 1)[None], values.transpose(0, 1)[None]
-    return q_ret
 
 
 def _hifloat8_qkv_norm_rope_kvcache(
@@ -779,7 +704,6 @@ def _can_run_action_cube(
         "hf8_quant_prompt_kv",
         "hf8_qkv_norm_rope_kvcache_hf8",
         "hf8_cube_gated_kvcache_action_scan64_d256",
-        "hf8_cube_gated_kvcache_action_d256",
         "hf8_action_splitkv_reduce_gate_d256",
     ))
 
@@ -840,33 +764,6 @@ def hifloat8_cube_prefill_causal(
     return out_thd
 
 
-def hifloat8_cube_action_d256(
-    q_bnsd_hf8, q_row_scales, k_cache_hf8, v_cache_hf8, k_scale, v_scale, gate_thd,
-    *, seq_len: int, flash_mask=None, scale=None, q_scale=None, p_scale=None, scales_5=None,
-) -> torch.Tensor:
-    dev = q_bnsd_hf8.device
-    one, _, _, _, dummy_u8, dummy_i32 = _const_attn_tensors(dev)
-    q4 = q_bnsd_hf8.unsqueeze(0) if q_bnsd_hf8.ndim == 3 else q_bnsd_hf8
-    k4 = k_cache_hf8.unsqueeze(0) if k_cache_hf8.ndim == 3 else k_cache_hf8
-    v4 = v_cache_hf8.unsqueeze(0) if v_cache_hf8.ndim == 3 else v_cache_hf8
-    b, _, sq, _ = q4.shape
-    l_cap, l_val = k4.shape[2], int(seq_len)
-    s5 = scales_5 if scales_5 is not None else _pack_scales_5(dev, q_scale, k_scale, v_scale, p_scale, None)
-    has_qr, has_mask = int(q_row_scales is not None), int(flash_mask is not None)
-    q_rs = q_row_scales.float().reshape(-1).contiguous() if has_qr else one
-    fm = flash_mask.reshape(b, l_val, 2).to(torch.int32).contiguous() if has_mask else dummy_i32
-    attn_scale = (256 ** -0.5) if scale is None else float(scale)
-    out_thd = torch.empty((b * sq, 2048), dtype=torch.bfloat16, device=dev)
-    if not _aot.launch(
-        "hf8_cube_gated_kvcache_action_d256",
-        (out_thd, dummy_u8, q4.contiguous(), k4.contiguous(), v4.contiguous(),
-         gate_thd.reshape(b * sq, 2048).contiguous(), fm, s5, q_rs),
-        (b, sq, l_val, l_cap, has_mask, 0, has_qr, _mm.float_bits(attn_scale)),
-    ):
-        raise RuntimeError("hf8_cube_gated_kvcache_action_d256 launch failed")
-    return out_thd
-
-
 def hifloat8_cube_action_splitkv(
     q_bnsd_hf8, q_row_scales, k_cache_hf8, v_cache_hf8, k_scale, v_scale, gate_thd,
     *, seq_len: int, flash_mask=None, scale=None, q_scale=None, p_scale=None, scales_5=None,
@@ -880,12 +777,8 @@ def hifloat8_cube_action_splitkv(
     b, _, sq, _ = q4.shape
     l_cap, l_val = k4.shape[2], int(seq_len)
     n_chunks = (l_val + 63) // 64
-    if n_chunks > 16:
-        out_thd = hifloat8_cube_action_d256(
-            q_bnsd_hf8, q_row_scales, k_cache_hf8, v_cache_hf8, k_scale, v_scale, gate_thd,
-            seq_len=l_val, flash_mask=flash_mask, scale=scale, q_scale=q_scale, p_scale=p_scale, scales_5=scales_5,
-        )
-        return hifloat8_quantize(out_thd, scale=out_scale, per_tensor=True) if emit_hf8 else out_thd
+    if n_chunks < 1 or n_chunks > 64:
+        raise ValueError(f"hifloat8_cube_action_splitkv requires 1 <= n_chunks <= 64 (seq_len <= 4096), got {n_chunks}")
     sq_stride = ((sq + 7) // 8) * 8
     o_part = torch.empty((b, 8, n_chunks, sq, 256), dtype=torch.float32, device=dev)
     ml_part = torch.empty((b, 8, n_chunks, 2, sq_stride), dtype=torch.float32, device=dev)
@@ -1156,4 +1049,3 @@ hifloat8_qkv_rope_epilogue.can_run_prefill_cube = _can_run_prefill_cube
 hifloat8_qkv_rope_epilogue.can_run_action_cube = _can_run_action_cube
 hifloat8_qkv_rope_epilogue.cube_prefill_causal = hifloat8_cube_prefill_causal
 hifloat8_qkv_rope_epilogue.cube_action_splitkv = hifloat8_cube_action_splitkv
-hifloat8_qkv_rope_epilogue.cube_action_d256 = hifloat8_cube_action_d256

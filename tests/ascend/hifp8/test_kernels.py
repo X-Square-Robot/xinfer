@@ -1,4 +1,4 @@
-"""Ascend 950DT hardware contract & parity tests for the 23 Calibrated Per-Tensor Static HiFP8 kernels."""
+"""Ascend 950DT hardware contract & parity tests for the 21 Calibrated Per-Tensor Static HiFP8 kernels."""
 
 from __future__ import annotations
 
@@ -225,3 +225,109 @@ def test_prefill_quant_kv_and_cube_attention_parity():
     o_act = ref.dequantize(oq.cpu(), os_out.cpu())
     rel_act = float((o_act.float() - o_act_ref.float()).norm() / o_act_ref.float().norm())
     assert rel_act < 0.08, f"action split-KV emit_hf8 relative L2 error too high: {rel_act:.4f}"
+
+    # Verify split-KV reduction beyond 16 chunks (n_chunks = 25, seq_len = 1552 <= 4096) and shared QKV bias+RoPE.
+    p_long = 1536
+    prompt_long = torch.randn(1, 2, 1, 2, p_long, 256, dtype=torch.bfloat16, device="npu") * 0.5
+    assert ep.can_run_action_cube(prompt_long, rows, 8, 2, 256, 64)
+    cache_long, kv_s_long, _ = ep.quant_prompt_kv(prompt_long, rows)
+    ks_l, vs_l = kv_s_long[0, 0:1], kv_s_long[0, 1:2]
+    cache_long[0, 0, 0, :, p_long : p_long + rows] = table.hifloat8_quantize(k_act, scale=ks_l, per_tensor=True)[0]
+    cache_long[0, 1, 0, :, p_long : p_long + rows] = table.hifloat8_quantize(v_act, scale=vs_l, per_tensor=True)[0]
+    o_long_npu = ep.cube_action_splitkv(
+        qa_q, None, cache_long[0, 0], cache_long[0, 1], ks_l, vs_l, gate_act,
+        seq_len=p_long + rows, scale=256 ** -0.5, q_scale=qa_s, emit_hf8=False,
+    )
+    k_long_cpu = torch.cat((prompt_long[0, 0, 0], k_act), dim=1).transpose(0, 1).unsqueeze(0).cpu()
+    v_long_cpu = torch.cat((prompt_long[0, 1, 0], v_act), dim=1).transpose(0, 1).unsqueeze(0).cpu()
+    o_long_ref = ref.gated_kvcache_attention(
+        q_act.transpose(0, 1).unsqueeze(0).cpu(), k_long_cpu, v_long_cpu,
+        torch.tensor([p_long], dtype=torch.int32), p_long, gate_act.unsqueeze(0).cpu(),
+        scale=256 ** -0.5, q_scale=qa_s.cpu(), k_scale=ks_l.cpu(), v_scale=vs_l.cpu(),
+    ).reshape(rows, 2048)
+    rel_long = float((o_long_npu.cpu().float() - o_long_ref.float()).norm() / o_long_ref.float().norm())
+    assert rel_long < 0.08, f"long-context (n_chunks=25) action split-KV relative L2 error too high: {rel_long:.4f}"
+
+    # Boundary chunk counts n_chunks=1 (seq_len=64) and n_chunks=64 (seq_len=4096, max 179 KB UB)
+    # with non-multiple-of-8 Sq=10 (sq_stride=16 != 10), per-row Q scales, FlashMask, and dynamic out_scales.
+    sq_unaligned = 10
+    for seq_b in (64, 4096):
+        q_ubf = torch.randn(1, 8, sq_unaligned, 256, dtype=torch.bfloat16, device="npu") * 0.4
+        k_ubf = torch.randn(1, 2, seq_b, 256, dtype=torch.bfloat16, device="npu") * 0.4
+        v_ubf = torch.randn(1, 2, seq_b, 256, dtype=torch.bfloat16, device="npu") * 0.4
+        gate_u = torch.randn(sq_unaligned, 2048, dtype=torch.bfloat16, device="npu") * 0.5
+        q_rs_u = (q_ubf.permute(0, 2, 1, 3).reshape(sq_unaligned, 2048).float().abs().amax(dim=-1)
+                  / ref.HIFLOAT8_DYN_MAX).clamp_min(1e-5)
+        q_uq = torch.stack([
+            table.hifloat8_quantize(q_ubf[0, :, r, :], scale=q_rs_u[r : r + 1], per_tensor=True)[0]
+            for r in range(sq_unaligned)
+        ], dim=1).unsqueeze(0)
+        k_uq, k_us = table.hifloat8_quantize(k_ubf, per_tensor=True)
+        v_uq, v_us = table.hifloat8_quantize(v_ubf, per_tensor=True)
+        fm_u = torch.zeros((1, seq_b, 2), dtype=torch.int32, device="npu")
+        fm_u[:, :, 0] = sq_unaligned
+        if seq_b >= 128:
+            fm_u[:, 64:128, 0] = 0
+        fm_u[:, -3:, 1] = 2
+
+        oq_u, os_u = ep.cube_action_splitkv(
+            q_uq, q_rs_u, k_uq, v_uq, k_us, v_us, gate_u,
+            seq_len=seq_b, flash_mask=fm_u, scale=256 ** -0.5, emit_hf8=True, out_scale=None,
+        )
+        assert oq_u.shape == (sq_unaligned, 2048) and os_u.shape == (sq_unaligned,)
+        o_u_deq = torch.stack([ref.dequantize(oq_u[r].cpu(), os_u[r : r + 1].cpu()) for r in range(sq_unaligned)])
+        q_u_deq = torch.stack([
+            ref.dequantize(q_uq[0, :, r, :].cpu(), q_rs_u[r : r + 1].cpu()) for r in range(sq_unaligned)
+        ], dim=1).unsqueeze(0)
+        k_u_deq = ref.dequantize(k_uq.cpu(), k_us.cpu()).repeat_interleave(4, dim=1)
+        v_u_deq = ref.dequantize(v_uq.cpu(), v_us.cpu()).repeat_interleave(4, dim=1)
+        sc_u = torch.matmul(q_u_deq, k_u_deq.transpose(-1, -2)) * (256 ** -0.5)
+        r_idx = torch.arange(sq_unaligned)[None, :, None]
+        fm_c = fm_u.cpu()
+        vis_u = (r_idx < fm_c[:, None, :, 0]) & (r_idx >= fm_c[:, None, :, 1])
+        sc_u = sc_u.masked_fill(~vis_u[:, None, :, :], float("-inf"))
+        emp_u = (sc_u == float("-inf")).all(dim=-1, keepdim=True)
+        pr_u = sc_u.masked_fill(emp_u, 0.0).softmax(dim=-1)
+        o_u_ref = (torch.matmul(pr_u, v_u_deq).masked_fill(emp_u, 0.0)
+                   .permute(0, 2, 1, 3).reshape(sq_unaligned, 2048) * torch.sigmoid(gate_u.cpu().float()))
+        rel_u = float((o_u_deq - o_u_ref).norm() / o_u_ref.norm())
+        assert rel_u < 0.06, f"boundary split-KV seq_len={seq_b} Sq=10 error too high: {rel_u:.4f}"
+
+    # Verify deduplicated QKV + FP32 bias + RoPE + KV-cache write (mx_qkv_bias_rope_kvcache shared path).
+    from xinfer.ops.backends.ascend.mxfp8.qkv_rope import fuse_qkv_bias_rope_kvcache
+
+    for m_qkv in (16, 128):
+        x_in = torch.randn(m_qkv, 256, dtype=torch.bfloat16, device="npu") * 0.5
+        w_in = torch.randn(2560, 256, dtype=torch.bfloat16, device="npu") * 0.1
+        b_in = torch.randn(2560, dtype=torch.bfloat16, device="npu") * 0.2
+        xq, xs = table.hifloat8_quantize(x_in, per_tensor=True)
+        wq, ws = table.hifloat8_quantize(w_in, per_tensor=True)
+        angles = torch.randn(m_qkv, 64, dtype=torch.float32, device="npu")
+        cos_t, sin_t = angles.cos(), angles.sin()
+        kc_f = torch.zeros(2, m_qkv + 8, 128, dtype=torch.bfloat16, device="npu")
+        vc_f = torch.zeros_like(kc_f)
+        qf, _, _ = ep.kvcache_bias_rope(
+            (xq, xs), (wq, ws), b_in, cos_t, sin_t, kc_f, vc_f, 16, 2, 128, start=4, q_bnsd=True
+        )
+        kc_r = torch.zeros_like(kc_f, device="cpu")
+        vc_r = torch.zeros_like(vc_f, device="cpu")
+        monkey_y = ref.gemm(xq.cpu(), xs.cpu(), wq.cpu(), ws.cpu(), None).to(torch.bfloat16)
+        qr, _, _ = fuse_qkv_bias_rope_kvcache(
+            monkey_y, b_in.cpu(), cos_t.cpu(), sin_t.cpu(), kc_r, vc_r, 16, 2, 128, start=4, q_bnsd=True
+        )
+        sl = slice(4, 4 + m_qkv)
+        assert torch.allclose(qf.cpu().float(), qr.float(), atol=5e-2, rtol=5e-2)
+        assert torch.allclose(kc_f[:, sl].cpu().float(), kc_r[:, sl].float(), atol=5e-2, rtol=5e-2)
+        assert torch.allclose(vc_f[:, sl].cpu().float(), vc_r[:, sl].float(), atol=5e-2, rtol=5e-2)
+
+    y8 = torch.randn(8, 12 * 128, dtype=torch.bfloat16, device="npu")
+    kc8 = torch.zeros(2, 16, 128, dtype=torch.bfloat16, device="npu")
+    vc8 = torch.zeros_like(kc8)
+    with pytest.raises(ValueError, match="matching last dim"):
+        fuse_qkv_bias_rope_kvcache(
+            y8, None, torch.ones(8, 64, device="npu"), torch.ones(16, 32, device="npu"), kc8, vc8, 8, 2, 128
+        )
+    with pytest.raises(ValueError, match=">=1-D"):
+        fuse_qkv_bias_rope_kvcache(
+            y8, None, torch.tensor(1.0, device="npu"), torch.tensor(0.0, device="npu"), kc8, vc8, 8, 2, 128
+        )

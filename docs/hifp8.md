@@ -15,7 +15,7 @@ Ascend 950DT (`arch35`) provides native silicon support for **HiFloat8 (`HiF8`)*
 | High-precision retained layers | `vision.patch_embed`, `embed_tokens`, `action_head`, norms | `vision.patch_embed`, `embed_tokens`, GDN `in_a`/`in_b` & recurrence, AdaRMS `dense`, `flow_head`, norms |
 | Runtime-fused shared-scale groups | All QKV projections pre-fused in safetensors (`0` load-time re-quantizations) | 24 groups / 72 keys (18 GDN `qkv_z` + 6 Prefill QKV + 6 Action QKV; direct `uint8` loader permutation) |
 | Closed-loop SwiGLU balancing | 38 `(gate_up, down)` pairs (76 balanced projections) | 20 `(gate_up, down)` pairs (40 balanced projections) |
-| Custom Ascend 950DT kernels | 23 fused kernels in `src/hifp8/` (7 TileLang `.py` + 11 vector `.asc` + 5 Cube `.asc`) | Same 23-kernel `xinfer_kernels_ascend.so` build |
+| Custom Ascend 950DT kernels | 21 fused kernels in `src/hifp8/` (7 TileLang `.py` + 10 vector `.asc` + 4 Cube `.asc`) | Same `xinfer_kernels_ascend.so` build (plus shared `mx_qkv_bias_rope_kvcache`) |
 
 ## Calibration and Export
 

@@ -109,7 +109,7 @@ HiFloat8（`HiF8`）是昇腾 950DT（`arch35`）原生支持的渐缩 8 位浮�
 
 ## 后端
 
-PyTorch 提供 MXFP8、NVFP4 和 HiFloat8 的参考算子。在 CUDA（SM120）上，kernel 库可以加速 WALL-OSS-1.0-Nano 的 MXFP8 预设；NVFP4 预设运行参考算子。在昇腾 950DT（`ascend950dt9582`）上，CANN 9.3.0 与 `xinfer/ops/backends/ascend/{mxfp8,hifp8}/` 同时加速 MXFP8（`1×128`）和带校准的逐张量静态 HiFP8（`uint64` 缩放 ABI、`FRACTAL_NZ`、23 个 TileLang/`STATIC_ASCENDC` 融合向量与 Cube 内核）。编译与所选算子检查方法见 [kernel 指南](kernels.zh-CN.md)和[昇腾指南](ascend950dt.zh-CN.md)。
+PyTorch 提供 MXFP8、NVFP4 和 HiFloat8 的参考算子。在 CUDA（SM120）上，kernel 库可以加速 WALL-OSS-1.0-Nano 的 MXFP8 预设；NVFP4 预设运行参考算子。在昇腾 950DT（`ascend950dt9582`）上，CANN 9.3.0 与 `xinfer/ops/backends/ascend/{mxfp8,hifp8}/` 同时加速 MXFP8（`1×128`）和带校准的逐张量静态 HiFP8（`uint64` 缩放 ABI、`FRACTAL_NZ`、21 个 TileLang/`STATIC_ASCENDC` 融合向量与 Cube 内核）。编译与所选算子检查方法见 [kernel 指南](kernels.zh-CN.md)和[昇腾指南](ascend950dt.zh-CN.md)。
 
 ## 测试
 

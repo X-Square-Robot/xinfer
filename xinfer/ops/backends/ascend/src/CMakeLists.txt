@@ -147,12 +147,12 @@ xinfer_aot_module(hifp8_adarms hifp8.adarms_quant
 xinfer_aot_module(hifp8_gdn hifp8.gdn_epilogue
   hf8_gdr_gate_rmsnorm_quant)
 xinfer_aot_module(hifp8_qkv hifp8.qkv_rope
-  hf8_qkv_bias_rope_kvcache hf8_qkv_norm_rope_kvcache_hf8 hf8_qkv_norm_rope_prefill_hf8
+  hf8_qkv_norm_rope_kvcache_hf8 hf8_qkv_norm_rope_prefill_hf8
   hf8_qkv_rope_split hf8_quant_prompt_kv)
 xinfer_aot_module(hifp8_cube_gemm hifp8.smallm_cube
   hf8_smallm_cube)
 xinfer_aot_module(hifp8_cube_attn hifp8.cube_attn
-  hf8_cube_causal_prefill_d256 hf8_cube_gated_kvcache_action_d256 hf8_cube_gated_kvcache_action_scan64_d256 hf8_action_splitkv_reduce_gate_d256)
+  hf8_cube_causal_prefill_d256 hf8_cube_gated_kvcache_action_scan64_d256 hf8_action_splitkv_reduce_gate_d256)
 
 set(XINFER_TORCH_ROOT "" CACHE PATH "The venv site-packages root carrying torch/ and torch_npu/ for the static bridges")
 if(NOT XINFER_TORCH_ROOT)

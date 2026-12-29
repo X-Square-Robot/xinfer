@@ -18,8 +18,6 @@
 """General runtime-shape TileLang & AscendC QKV + FP32 RoPE + KV-cache epilogues for Ascend 950DT.
 
 Zero model-hardcoded names or dimensions:
-- ``hf8_qkv_bias_rope_kvcache``: optional FP32 bias + FP32 rotate-half RoPE + KV-cache
-  append, emitting Q in either BNSD (``q_bnsd != 0``) or BSND (``q_bnsd == 0``) layout.
 - ``hf8_qkv_norm_rope_kvcache_hf8``: ``quantize_attention=True`` variant emitting
   per-row HiFloat8 Q and statically scaled HiFloat8 KV cache entries.
 - ``hf8_qkv_norm_rope_prefill_hf8``: ``quantize_attention=True`` prefill variant
@@ -47,7 +45,6 @@ _HERE = Path(__file__).resolve().parent
 COMPILE_OPTIONS = ("-ffp-contract=off", f"-I{_HERE}")
 
 STATIC_ASCENDC = {
-    "hf8_qkv_bias_rope_kvcache": str(_HERE / "hf8_qkv_bias_rope_kvcache.asc"),
     "hf8_qkv_norm_rope_kvcache_hf8": str(_HERE / "hf8_qkv_norm_rope_kvcache_hf8.asc"),
     "hf8_qkv_norm_rope_prefill_hf8": str(_HERE / "hf8_qkv_norm_rope_prefill_hf8.asc"),
     "hf8_qkv_rope_split": str(_HERE / "hf8_qkv_rope_split.asc"),
