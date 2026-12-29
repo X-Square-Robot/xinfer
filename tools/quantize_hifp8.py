@@ -492,7 +492,7 @@ def _collect_fused_groups(model, model_name: str, ckpt_keys: dict[str, str]) -> 
     fused_sources = [
         src.keys
         for src in vision_prompt_weight_mapping(
-            model.config.vision.depth, m.layer_types, prompt_layers, split_gdn_qkv_z=True
+            m.vision.depth, m.layer_types, prompt_layers, split_gdn_qkv_z=True
         ).values()
         if len(src.keys) > 1
     ]

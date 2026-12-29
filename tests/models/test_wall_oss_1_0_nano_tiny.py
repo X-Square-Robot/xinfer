@@ -427,6 +427,27 @@ def test_hifp8_non_npu_rejected(tiny, device_arg, quant, match):
         type(tiny).from_checkpoint(tiny.checkpoint, device=device_arg, quantization=quant)
 
 
+def test_hifp8_export_shares_fused_projection_scales(tiny, tmp_path, monkeypatch):
+    from xinfer.loader import SafetensorsCheckpoint
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "tools"))
+    from quantize_hifp8 import calibrate_and_export
+
+    # The tiny fixture already supplies preprocessed inputs.
+    monkeypatch.setattr(type(tiny), "input_processor", lambda self: PreparedRequest)
+    calibrate_and_export(
+        model_name="wall-oss-1.0-nano", checkpoint=Path(tiny.checkpoint), output_dir=tmp_path,
+        requests=[_inputs(tiny)], device_str="cpu", quantize_attention=True,
+    )
+
+    exported = SafetensorsCheckpoint(tmp_path)
+    attn = "model.language_model.layers.3.self_attn"
+    for suffix in ("weight_scale", "act_scale"):
+        q_scale = exported.get(f"{attn}.q_proj.weight.{suffix}")
+        assert torch.equal(q_scale, exported.get(f"{attn}.k_proj.weight.{suffix}"))
+        assert torch.equal(q_scale, exported.get(f"{attn}.v_proj.weight.{suffix}"))
+
+
 def _write_nano_hifp8_ckpt(tiny, dst_dir: Path, *, quantize_attention: bool = True) -> Path:
     from xinfer.loader import SafetensorsCheckpoint
 
