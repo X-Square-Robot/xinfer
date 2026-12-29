@@ -17,9 +17,9 @@ from xinfer.models.layers.quantization import (
     quant_config,
     use_quant,
 )
+from xinfer.models.layers.quantization.config import load_quantization_config
 from xinfer.models.layers.quantization.hifp8 import (
     HiFP8,
-    load_quantization_config,
     normalize_hifp8_config,
     resolve_prequantized_config,
 )

@@ -31,7 +31,7 @@ from xinfer import ops  # noqa: E402
 from xinfer.frontend.protocol import read_requests  # noqa: E402
 from xinfer.loader import SafetensorsCheckpoint  # noqa: E402
 from xinfer.models.layers.basic import Linear  # noqa: E402
-from xinfer.models.layers.quantization.hifp8 import QUANT_CONFIG_FILE  # noqa: E402
+from xinfer.models.layers.quantization.config import QUANT_CONFIG_FILE  # noqa: E402
 from xinfer.models.registry import get_model_class  # noqa: E402
 from xinfer.models.wall_oss_0_5.model import weight_mapping as wall05_weight_mapping  # noqa: E402
 from xinfer.models.wall_oss_1_0_nano.model import weight_mapping as nano_weight_mapping  # noqa: E402

@@ -22,7 +22,7 @@ import torch
 from torch import nn
 
 from xinfer.models.layers.basic import ParamGroup, _meta_param
-from xinfer.models.layers.quantization.hifp8 import is_hifp8_method
+from xinfer.models.layers.quantization.config import canonical_method_name
 from xinfer.loader import Source
 from xinfer.ops import active_ops
 
@@ -65,8 +65,8 @@ class _FormatStage(nn.Module):
 
     def __init__(self, quant: str | None, *, hf8_opts: dict | None = None):
         super().__init__()
-        if quant is not None and is_hifp8_method(quant):
-            quant = "hifp8"
+        if quant is not None:
+            quant = canonical_method_name(quant)
         if quant not in (None, *QUANT_METHODS):
             raise ValueError(f"{type(self).__name__}: quant must be None or one of {QUANT_METHODS}, got {quant!r}")
         self.quant = quant

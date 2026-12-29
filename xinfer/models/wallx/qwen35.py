@@ -18,21 +18,17 @@ from xinfer.models.layers.quantization import (
     QuantConfig,
     Unquantized,
     process_weights,
-    quant_config,
     use_quant,
 )
-from xinfer.models.layers.quantization.hifp8 import (
-    ALLOWED_HIFP8_OPTIONS,
-    HiFP8,
-    load_quantization_config,
-    normalize_hifp8_config,
-    resolve_prequantized_config,
+from xinfer.models.layers.quantization.config import (
+    resolve_checkpoint_quant_config,
+    validate_method_options,
+    validate_quant_platform,
 )
 from xinfer.models.layers.image_pack import ImagePack
 from xinfer.models.layers.qwen3_5 import ActionLayer, AdaptiveRMSNorm, PrefillLayer, prompt_keep_mask
 from xinfer.models.layers.vision.qwen3_5_vit import Qwen35VisionTower
 from xinfer.loader import SafetensorsCheckpoint, Source, load_mapped
-from xinfer.loader.hifp8 import prepare_prequantized_targets
 from xinfer.models.interface import HandoffSpec, OutputSpec, Stage, StageGraph, TensorSpec, VLAModel
 from xinfer.models.processing import view_inputs
 from xinfer.models.wallx.optimized import QUANT_METHODS, OptimizedPrefill, OptimizedVision
@@ -202,11 +198,14 @@ class WallXQwen35(VLAModel, nn.Module):
     def from_checkpoint(cls, path, *, device, ops=None, processing=None, numerics="optimized", quantization=None,
                         quantization_config=None, **_ignored):
         """Load a checkpoint directory (configuration, ``model.safetensors``)."""
-        prequant_cfg = load_quantization_config(path, quantization_config)
-        if prequant_cfg is not None:
-            quant = resolve_prequantized_config(path, prequant_cfg, quantization, QUANT_PRESETS, QUANT_GROUPS_ALL)
-        else:
-            quant = normalize_hifp8_config(quant_config(quantization, QUANT_PRESETS))
+        quant, prequant_cfg = resolve_checkpoint_quant_config(
+            path,
+            quantization,
+            QUANT_PRESETS,
+            default_groups=QUANT_GROUPS_ALL,
+            quantization_config=quantization_config,
+        )
+        validate_quant_platform(quant, device, prequant_cfg=prequant_cfg, numerics=numerics)
 
         uses_hf8 = "hifp8" in quant.groups.values() or quant.default == "hifp8"
         if not uses_hf8:
@@ -222,23 +221,7 @@ class WallXQwen35(VLAModel, nn.Module):
                     or not set(quant.groups.values()).issubset({"bf16", "hifp8"})
                     or not set(quant.options).issubset({"hifp8"})):
                 raise ValueError(f"{cls.__name__} quantization {quantization!r} is not supported")
-            raw_opts = quant.options.get("hifp8", {}) or {}
-            if not isinstance(raw_opts, dict) or not set(raw_opts).issubset(ALLOWED_HIFP8_OPTIONS):
-                raise ValueError(f"unsupported hifp8 quantization options {raw_opts!r}")
-            hf8_opts = dict(raw_opts)
-            if "quantization_config" in hf8_opts and prequant_cfg is None:
-                prequant_cfg = load_quantization_config(path, hf8_opts["quantization_config"])
-                if prequant_cfg is not None:
-                    quant = resolve_prequantized_config(path, prequant_cfg, quant, QUANT_PRESETS, QUANT_GROUPS_ALL)
-                    hf8_opts = dict(quant.options.get("hifp8", {}) or {})
-
-            dev_type = str(device).split(":", 1)[0]
-            if dev_type not in ("npu", "cpu"):
-                raise ValueError(f"HiFP8 quantization is Ascend-exclusive and not supported on {device!r}")
-            if dev_type == "cpu" and not (numerics == "reference" or bool(hf8_opts.get("allow_cpu", False))):
-                raise ValueError(
-                    f"HiFP8 quantization is Ascend-exclusive and requires an 'npu' device, got {device!r}"
-                )
+            hf8_opts = validate_method_options("hifp8", quant.options.get("hifp8"))
             quant = QuantConfig(default=quant.default, groups=dict(quant.groups), options={"hifp8": hf8_opts})
             stages = {group: quant.method_for(group) for group in QUANT_GROUPS_ALL
                       if quant.method_for(group) != "bf16"}
@@ -277,7 +260,9 @@ class WallXQwen35(VLAModel, nn.Module):
         elif isinstance(quantization, str):
             model.quantization = quantization
         mapping = model.checkpoint_mapping()
-        if prequant_cfg is not None:
+        if prequant_cfg is not None and prequant_cfg.get("quant_method") == "hifp8":
+            from xinfer.loader.hifp8 import prepare_prequantized_targets
+
             mapping = prepare_prequantized_targets(model, mapping, checkpoint, prequant_cfg)
         model.load_report = load_mapped(model, mapping, checkpoint, device=device)
         model = model.to(device).eval()
@@ -301,7 +286,7 @@ class WallXQwen35(VLAModel, nn.Module):
                 if uses_hf8:
                     missing = []
                     for mod_name, mod in model.named_modules():
-                        if isinstance(mod, Linear) and isinstance(mod.quant, HiFP8):
+                        if isinstance(mod, Linear) and getattr(mod.quant, "name", None) == "hifp8":
                             mod._quant_prefix = mod_name
                             try:
                                 mod.quant._act_scale(mod)

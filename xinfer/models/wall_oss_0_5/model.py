@@ -32,11 +32,9 @@ from xinfer.models.layers.basic import Linear, RMSNorm
 from xinfer.models.layers.decoder import DecoderLayer
 from xinfer.models.layers.image_pack import ImagePack
 from xinfer.models.layers.quantization import QuantConfig
-from xinfer.models.layers.quantization.hifp8 import load_quantization_config
 from xinfer.models.layers.rotary import MRope, inverse_frequencies, mrope_cos_sin
 from xinfer.models.layers.vision.qwen2_5_vit import VisionTower, VisionTowerConfig
 from xinfer.loader import SafetensorsCheckpoint, Source, load_mapped
-from xinfer.loader.hifp8 import prepare_prequantized_targets
 from xinfer.models.interface import (
     Capabilities,
     CameraSpec,
@@ -54,11 +52,11 @@ from xinfer.models.wall_oss_0_5.optimized import (
     OptimizedAction,
     OptimizedPrefill,
     OptimizedVision,
+    _resolve_quant_config,
     compact_rope,
     optimized_weight_mapping,
     pad_vit_down,
     pad_vit_gate_up,
-    resolve_quant_config,
 )
 from xinfer.models.wall_oss_0_5.processing import load_wall_oss_0_5_normalizer_tensors, pad_prompt
 from xinfer.ops import active_ops, use_ops
@@ -287,20 +285,13 @@ class WallOSS05(VLAModel, nn.Module):
             ValueError: Unsupported quantization/device combination, unknown ``numerics``, or an action normalizer
                 that does not match ``[action_horizon, action_dim]`` or ``[action_dim]``.
         """
-        prequant_cfg = load_quantization_config(path, quantization_config)
-        if prequant_cfg is None and isinstance(quantization, QuantConfig):
-            raw_hf8 = quantization.options.get("hifp8") or quantization.options.get("hifloat8") or {}
-            if raw_hf8.get("quantization_config") is not None:
-                prequant_cfg = load_quantization_config(path, raw_hf8["quantization_config"])
-        quant = resolve_quant_config(
+        quant, prequant_cfg = _resolve_quant_config(
             quantization,
             device=device,
             numerics=numerics,
-            prequant_cfg=prequant_cfg,
+            quantization_config=quantization_config,
             path=path,
         )
-        if prequant_cfg is None and quant.options.get("hifp8", {}).get("quantization_config") is not None:
-            prequant_cfg = load_quantization_config(path, quant.options["hifp8"]["quantization_config"])
         uses_hf8 = "hifp8" in {quant.default, *quant.groups.values()}
         hf8_opts = quant.options.get("hifp8", {}) if uses_hf8 else {}
         config = WallOSS05Config.load(path)
@@ -317,7 +308,9 @@ class WallOSS05(VLAModel, nn.Module):
         elif isinstance(quantization, str):
             model.quantization = quantization
         mapping = (optimized_weight_mapping if numerics == "optimized" else weight_mapping)(model)
-        if prequant_cfg is not None:
+        if prequant_cfg is not None and prequant_cfg.get("quant_method") == "hifp8":
+            from xinfer.loader.hifp8 import prepare_prequantized_targets
+
             mapping = prepare_prequantized_targets(model, mapping, checkpoint, prequant_cfg)
         ignore_prefixes = (
             ("action_preprocessor.normalizer_",)

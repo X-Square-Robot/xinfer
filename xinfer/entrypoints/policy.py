@@ -20,6 +20,7 @@ from xinfer.config import ExplicitSettings, apply_image_preprocess_device
 from xinfer.entrypoints import _factory as _engine_factory
 from xinfer.engine.cudagraph import CUDAGraphConfig
 from xinfer.models.interface import PreparedRequest, connect
+from xinfer.models.layers.quantization.config import load_quantization_config, validate_quant_platform
 from xinfer.models.registry import get_model_class
 from xinfer.platforms import resolve_platform
 
@@ -87,19 +88,23 @@ class Policy:
             ValueError: unsupported device type.
         """
         self.platform = resolve_platform(device)
+        model_options = apply_image_preprocess_device(
+            {**model_options, "image_preprocess_device": image_preprocess_device}, self.platform)
+        prequant_cfg = load_quantization_config(checkpoint, model_options.get("quantization_config"))
+        if "quantization_config" in model_options and "quantization" not in model_options:
+            if prequant_cfg is not None and isinstance(prequant_cfg.get("quant_method"), str):
+                model_options["quantization"] = prequant_cfg["quant_method"]
+        validate_quant_platform(
+            model_options.get("quantization"),
+            self.platform,
+            prequant_cfg=prequant_cfg,
+            numerics=model_options.get("numerics", "optimized"),
+        )
         ops.registry.load_plugins()
         self.op_table = ops.registry.build_table(
             self.platform, backends=op_backends, reference_only=reference_ops
         )
         model_cls = get_model_class(model)
-        model_options = apply_image_preprocess_device(
-            {**model_options, "image_preprocess_device": image_preprocess_device}, self.platform)
-        if "quantization_config" in model_options and "quantization" not in model_options:
-            from xinfer.models.layers.quantization.hifp8 import load_quantization_config
-
-            cfg = load_quantization_config(checkpoint, model_options["quantization_config"])
-            if cfg is not None and isinstance(cfg.get("quant_method"), str):
-                model_options["quantization"] = cfg["quant_method"]
         with ops.use_ops(self.op_table):
             self.model = model_cls.from_checkpoint(
                 checkpoint, device=self.platform.device, ops=self.op_table, **model_options

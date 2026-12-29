@@ -8,8 +8,9 @@ import torch
 
 from xinfer.loader.mapping import Source
 from xinfer.loader.safetensors import SafetensorsCheckpoint
-from xinfer.models.layers.quantization.hifp8 import HIFP8_ALIASES
 from xinfer.ops.reference import hifloat8 as hifloat8_ref
+
+_HIFP8_METHODS = frozenset({"hifp8", "hifloat8"})
 
 
 def _find_scale_key(key: str, available: set[str]) -> str | None:
@@ -22,7 +23,7 @@ def _find_scale_key(key: str, available: set[str]) -> str | None:
 
 def _owner_consumes_weight_q(owner: torch.nn.Module) -> bool:
     quant = getattr(owner, "quant", None)
-    if getattr(quant, "name", None) in HIFP8_ALIASES:
+    if getattr(quant, "name", None) in _HIFP8_METHODS:
         return True
     return not hasattr(owner, "quant")
 
@@ -63,7 +64,7 @@ def prepare_prequantized_targets(
     quant_cfg: Mapping,
 ) -> dict[str, Source]:
     """Rewrite meta targets and ``mapping`` for pre-quantized per-tensor HiFP8 checkpoints."""
-    if quant_cfg.get("quant_method") not in HIFP8_ALIASES:
+    if quant_cfg.get("quant_method") not in _HIFP8_METHODS:
         raise ValueError(f"unsupported pre-quantized format {quant_cfg.get('quant_method')!r}")
     available = set(checkpoint.keys())
     targets = dict(module.named_parameters())

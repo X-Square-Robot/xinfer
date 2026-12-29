@@ -44,6 +44,12 @@ class ParamGroup(nn.Module):
         (``"nvfp4_mse"``), else 1."""
         for name in names:
             if getattr(self, name, None) is None and hasattr(self, f"{name}_q"):
+                if quant in ("hifp8", "hifloat8"):
+                    q_dev = getattr(self, f"{name}_q").device
+                    if q_dev.type != "npu" and not (q_dev.type == "cpu" and allow_cpu):
+                        raise RuntimeError(
+                            f"HiFP8 quantization is Ascend-exclusive and requires an NPU device, got {q_dev}"
+                        )
                 continue
             weight = getattr(self, name)
             delattr(self, name)

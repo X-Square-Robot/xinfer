@@ -104,12 +104,33 @@ class QuantMethod:
 
     Attributes:
         name: method name used in ``QuantConfig`` and in the ``process_weights`` counts.
+        aliases: legacy or alternate names that resolve to this method.
     """
 
     name = "abstract"
+    aliases: tuple[str, ...] = ()
 
     def __init__(self):
         self._silu_and_mul = active_ops().silu_and_mul
+
+    @classmethod
+    def validate_options(cls, options: Any) -> dict[str, Any]:
+        """Validate and copy ``QuantConfig.options[cls.name]``."""
+        if options is None:
+            return {}
+        if not isinstance(options, Mapping):
+            raise ValueError(f"unsupported {cls.name} quantization options {options!r}")
+        return dict(options)
+
+    @classmethod
+    def check_platform(
+        cls,
+        platform_or_device: Any,
+        *,
+        options: Mapping[str, Any] | None = None,
+        numerics: str = "optimized",
+    ) -> None:
+        """Verify that ``platform_or_device`` supports this quantization method (base: all platforms)."""
 
     def supports(self, in_features: int, out_features: int) -> bool:
         """Whether this method can serve an ``in_features`` → ``out_features`` linear layer (base: always)."""
@@ -241,9 +262,12 @@ def quant_config(value, presets: Mapping[str, QuantConfig]) -> QuantConfig:
     if isinstance(value, QuantConfig):
         return value
     if isinstance(value, str):
-        if value == "hifloat8" and "hifp8" in presets and "hifloat8" not in presets:
-            return presets["hifp8"]
         if value not in presets:
+            if value not in METHODS and value in _MODULES:
+                importlib.import_module(f"xinfer.models.layers.quantization.{_MODULES[value]}")
+            canonical = METHODS[value].name if value in METHODS else None
+            if canonical is not None and canonical in presets:
+                return presets[canonical]
             raise ValueError(f"unknown quantization preset {value!r}; supported: {', '.join(presets)}")
         return presets[value]
     if isinstance(value, Mapping):
@@ -281,12 +305,14 @@ def make_method(name: str, config: QuantConfig | None = None) -> QuantMethod:
         importlib.import_module(f"xinfer.models.layers.quantization.{_MODULES[name]}")
     if name not in METHODS:
         raise KeyError(f"unknown quantization method {name!r}; known: {sorted(METHODS.keys() | _MODULES.keys())}")
+    method_cls = METHODS[name]
     raw_opts = config.options if config else {}
-    if name in ("hifp8", "hifloat8"):
-        options = dict(raw_opts.get(name) or raw_opts.get("hifp8") or raw_opts.get("hifloat8") or {})
-    else:
-        options = dict(raw_opts.get(name, {}))
-    return METHODS[name](**options)
+    options: dict[str, Any] = {}
+    for key in dict.fromkeys((*getattr(method_cls, "aliases", ()), name, getattr(method_cls, "name", name))):
+        if key not in raw_opts or raw_opts[key] is None:
+            continue
+        options.update(method_cls.validate_options(raw_opts[key]))
+    return method_cls(**options)
 
 
 _active: contextvars.ContextVar[QuantConfig | None] = contextvars.ContextVar("xinfer_quant", default=None)

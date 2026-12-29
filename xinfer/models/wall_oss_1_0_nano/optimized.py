@@ -26,11 +26,10 @@ import torch.nn.functional as F
 from torch import nn
 
 from xinfer.loader import Source
-from xinfer.models.layers.quantization.hifp8 import is_hifp8_method
+from xinfer.models.layers.quantization.config import canonical_method_name
 from xinfer.models.wallx.optimized import (PREFILL_STAGE_OPS, VISION_STAGE_OPS, ParamGroup, column_ranges,
                                            q_k_v_gate, vision_prompt_weight_mapping)
 from xinfer.ops import active_ops
-from xinfer.ops.reference import hifloat8 as hifloat8_ref
 
 DTYPE = torch.bfloat16
 
@@ -59,9 +58,11 @@ class OptimizedAction(nn.Module):
 
     def __init__(self, config, flow_head, quant: str | None = None, *, hf8_opts: dict | None = None):
         super().__init__()
-        if quant is not None and not is_hifp8_method(quant):
+        if quant is not None:
+            quant = canonical_method_name(quant)
+        if quant not in (None, "hifp8"):
             raise ValueError(f"OptimizedAction: quant must be None or 'hifp8', got {quant!r}")
-        self.quant = "hifp8" if is_hifp8_method(quant) else None
+        self.quant = quant
         opts = dict(hf8_opts or {}) if self.quant == "hifp8" else {}
         self.quantize_attention = bool(opts.get("quantize_attention", False))
         self.allow_cpu = bool(opts.get("allow_cpu", False))
@@ -134,6 +135,8 @@ class OptimizedAction(nn.Module):
         def _linear_fp32_weight(lin) -> torch.Tensor:
             if hasattr(lin, "weight") and lin.weight is not None:
                 return lin.weight.float()
+            from xinfer.ops.reference import hifloat8 as hifloat8_ref
+
             return hifloat8_ref.dequantize(lin.weight_q, lin.weight_scales).float()
 
         for cond_lin in (head.time_mlp_in, head.time_mlp_out):

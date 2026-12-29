@@ -96,16 +96,16 @@ class WallOSS10Nano(WallXQwen35):
         forwards the remaining options to :class:`WallXQwen35`.
         """
         if isinstance(device, str) and device.split(":", 1)[0] == "rpu":
-            from xinfer.models.layers.quantization import quant_config
-            from xinfer.models.layers.quantization.hifp8 import is_hifp8_method
+            from xinfer.models.layers.quantization.config import load_quantization_config, validate_quant_platform
             from xinfer.models.wall_oss_1_0_nano.rpu.model import WallOSS10NanoRPU
-            from xinfer.models.wallx.qwen35 import QUANT_PRESETS
 
-            q = options.get("quantization")
-            if q is not None:
-                qc = quant_config(q, QUANT_PRESETS)
-                if any(is_hifp8_method(v) for v in (qc.default, *qc.groups.values())):
-                    raise ValueError(f"HiFP8 quantization is Ascend-exclusive and not supported on {device!r}")
+            prequant_cfg = load_quantization_config(path, options.get("quantization_config"))
+            validate_quant_platform(
+                options.get("quantization"),
+                device,
+                prequant_cfg=prequant_cfg,
+                numerics=options.get("numerics", "optimized"),
+            )
             return WallOSS10NanoRPU.from_checkpoint(path, device=device, ops=ops, **options)
         model = super().from_checkpoint(path, device=device, ops=ops, **options)
         load_report = getattr(model, "load_report", None)

@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Any
 
 import torch
@@ -13,7 +11,6 @@ from xinfer.models.layers.quantization.base import METHODS, QuantConfig, QuantMe
 from xinfer.ops import active_ops
 from xinfer.ops.layout.mxfp8 import gate_up_interleave, rope_pair_permutation
 
-QUANT_CONFIG_FILE = "quantization_config.json"
 HIFP8_ALIASES = frozenset({"hifp8", "hifloat8"})
 ALLOWED_HIFP8_OPTIONS = frozenset({"quantize_attention", "quantization_config", "act_scales", "allow_cpu"})
 
@@ -21,6 +18,14 @@ ALLOWED_HIFP8_OPTIONS = frozenset({"quantize_attention", "quantization_config", 
 def is_hifp8_method(name: str | None) -> bool:
     """Return True when ``name`` names HiFP8 (canonical ``"hifp8"`` or legacy alias ``"hifloat8"``)."""
     return name in HIFP8_ALIASES
+
+
+def normalize_loaded_config(cfg: Mapping[str, Any]) -> dict[str, Any]:
+    """Canonicalize legacy ``"hifloat8"`` ``quant_method`` in a loaded ``quantization_config.json`` dict."""
+    out = dict(cfg)
+    if out.get("quant_method") in HIFP8_ALIASES:
+        out["quant_method"] = "hifp8"
+    return out
 
 
 def normalize_hifp8_config(quant: QuantConfig) -> QuantConfig:
@@ -41,22 +46,7 @@ def normalize_hifp8_config(quant: QuantConfig) -> QuantConfig:
     return QuantConfig(groups=groups, default=default, options=options)
 
 
-def load_quantization_config(checkpoint_dir: str | Path, explicit: Any = None) -> dict[str, Any] | None:
-    """Load ``quantization_config.json`` from ``checkpoint_dir`` (or an explicit path/dict)."""
-    if explicit is not None:
-        if isinstance(explicit, Mapping):
-            cfg = dict(explicit)
-        else:
-            cfg = json.loads(Path(explicit).read_text(encoding="utf-8"))
-    else:
-        cfg_path = Path(checkpoint_dir) / QUANT_CONFIG_FILE
-        if not cfg_path.is_file():
-            return None
-        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-    method = cfg.get("quant_method")
-    if method in HIFP8_ALIASES:
-        cfg["quant_method"] = "hifp8"
-    return cfg
+normalize_quant_config = normalize_hifp8_config
 
 
 def resolve_prequantized_config(
@@ -130,6 +120,43 @@ class HiFP8(QuantMethod):
     """
 
     name = "hifp8"
+    aliases = ("hifloat8",)
+
+    @classmethod
+    def validate_options(cls, options: Any) -> dict[str, Any]:
+        if options is None:
+            return {}
+        if not isinstance(options, Mapping) or not set(options).issubset(ALLOWED_HIFP8_OPTIONS):
+            raise ValueError(f"unsupported hifp8 quantization options {options!r}")
+        return dict(options)
+
+    @classmethod
+    def check_platform(
+        cls,
+        platform_or_device: Any,
+        *,
+        options: Mapping[str, Any] | None = None,
+        numerics: str = "optimized",
+    ) -> None:
+        """Enforce that HiFP8 is only invoked on Ascend NPU platforms (or CPU reference tests)."""
+        caps = getattr(platform_or_device, "capabilities", None)
+        if caps is not None:
+            dev_kind = str(getattr(caps, "device_type", "")).lower()
+            p_name = getattr(platform_or_device, "name", dev_kind)
+            p_dev = getattr(platform_or_device, "device", dev_kind)
+            label = f"{p_name} ({p_dev})"
+        else:
+            prefix = str(platform_or_device).split(":", 1)[0].lower()
+            dev_kind = "ascend" if prefix in ("npu", "ascend") else prefix
+            label = repr(platform_or_device)
+        if dev_kind == "ascend":
+            return
+        allow_cpu = bool((options or {}).get("allow_cpu", False))
+        if dev_kind == "cpu" and (allow_cpu or numerics == "reference"):
+            return
+        raise ValueError(
+            f"HiFP8 quantization is Ascend-exclusive and requires an Ascend NPU platform, got {label}"
+        )
 
     def __init__(
         self,
@@ -146,8 +173,15 @@ class HiFP8(QuantMethod):
         self.allow_cpu = bool(allow_cpu)
 
         ops = active_ops()
+        p_name = str(getattr(ops, "platform_name", "") or "").lower()
+        if p_name and not p_name.startswith(("ascend", "npu", "cpu")):
+            raise ValueError(
+                "HiFP8 quantization is Ascend-exclusive and requires an Ascend NPU platform, "
+                f"got {ops.platform_name!r}"
+            )
         self._quantize = ops.hifloat8_quantize
         self._rmsnorm_quantize = ops.hifloat8_rms_norm_quantize
+        self._add_rmsnorm_quantize = ops.hifloat8_add_rms_norm_quantize
         self._layernorm_quantize = ops.hifloat8_layer_norm_quantize
         self._silu_mul_quantize = ops.hifloat8_silu_mul_quantize
         self._gemm = ops.hifloat8_gemm
@@ -178,22 +212,27 @@ class HiFP8(QuantMethod):
             "export a calibrated checkpoint with tools/quantize_hifp8.py"
         )
 
-    def quantize_weight(self, weight: torch.Tensor, *, prefix: str | None = None) -> tuple[torch.Tensor, torch.Tensor]:
-        if weight.device.type != "npu" and not (weight.device.type == "cpu" and self.allow_cpu):
+    def _check_tensor_device(self, device: torch.device) -> None:
+        if device.type != "npu" and not (device.type == "cpu" and self.allow_cpu):
             raise RuntimeError(
-                f"HiFP8 quantization is Ascend-exclusive and requires an NPU device, got {weight.device}"
+                f"HiFP8 quantization is Ascend-exclusive and requires an NPU device, got {device}"
             )
+
+    def quantize_weight(self, weight: torch.Tensor, *, prefix: str | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        self._check_tensor_device(weight.device)
         return self._quantize(weight, per_tensor=True)
 
     def quantize_activation(
         self, x: torch.Tensor, *, prefix: str | None = None, scale=None
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        self._check_tensor_device(x.device)
         act_s = self._static_scale_for(prefix, scale)
         return self._quantize(x, scale=act_s, per_tensor=True)
 
     def rmsnorm_quantize(
         self, x: torch.Tensor, weight: torch.Tensor, eps: float, *, prefix: str | None = None, scale=None
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        self._check_tensor_device(x.device)
         act_s = self._static_scale_for(prefix, scale)
         return self._rmsnorm_quantize(x, weight, eps, scale=act_s, per_tensor=True)
 
@@ -201,13 +240,30 @@ class HiFP8(QuantMethod):
         self, x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, eps: float,
         *, prefix: str | None = None, scale=None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        self._check_tensor_device(x.device)
         act_s = self._static_scale_for(prefix, scale)
         return self._layernorm_quantize(x, weight, bias, eps, scale=act_s, per_tensor=True)
+
+    def add_rmsnorm_quantize(
+        self, x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float,
+        *, prefix: str | None = None, scale=None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        self._check_tensor_device(x.device)
+        act_s = self._static_scale_for(prefix, scale)
+        return self._add_rmsnorm_quantize(x, residual, weight, eps, scale=act_s, per_tensor=True)
+
+    def silu_mul_quantize(
+        self, gu: torch.Tensor, *, prefix: str | None = None, scale=None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self._check_tensor_device(gu.device)
+        act_s = self._static_scale_for(prefix, scale)
+        return self._silu_mul_quantize(gu, scale=act_s, per_tensor=True)
 
     def gemm_epilogue(
         self, x, weight, bias=None, *, activation=None, residual=None, out_quant: bool = False,
         prefix: str | None = None, out_scale=None,
     ):
+        self._check_tensor_device(x[0].device if isinstance(x, tuple) else x.device)
         resolved_out_s = out_scale if out_scale is not None else (
             self._static_scale_for(prefix) if out_quant else None
         )
@@ -219,17 +275,20 @@ class HiFP8(QuantMethod):
     def gemm_glu_quantize(
         self, x, weight, *, prefix: str | None = None, scale=None
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        self._check_tensor_device(x[0].device if isinstance(x, tuple) else x.device)
         act_s = self._static_scale_for(prefix, scale)
         return self._gemm_glu_quantize(x, weight, scale=act_s, per_tensor=True)
 
     def qkv_rope_epilogue(
         self, x, weight, bias, cos, sin, num_heads: int, head_dim: int, *, prefix: str | None = None
     ) -> torch.Tensor:
+        self._check_tensor_device(x[0].device if isinstance(x, tuple) else x.device)
         return self._qkv_rope_epilogue(x, weight, bias, cos, sin, num_heads, head_dim)
 
     def process_weights_after_loading(self, layer) -> None:
         layout = layer.layout
         if hasattr(layer, "weight_q") and hasattr(layer, "weight_scales"):
+            self._check_tensor_device(layer.weight_q.device)
             if hasattr(layer, "weight") and getattr(layer, "weight") is not None:
                 del layer.weight
             if layout is not None:
@@ -243,10 +302,7 @@ class HiFP8(QuantMethod):
                     layer.bias.data = layer.bias.data[perm].contiguous()
             return
         weight = layer.weight
-        if weight.device.type != "npu" and not (weight.device.type == "cpu" and self.allow_cpu):
-            raise RuntimeError(
-                f"HiFP8 quantization is Ascend-exclusive and requires an NPU device, got {weight.device}"
-            )
+        self._check_tensor_device(weight.device)
         if layout is not None:
             if hasattr(layout, "q_dim"):
                 perm = rope_pair_permutation(layout.q_dim, layout.k_dim, layout.head_dim, weight.shape[0])
@@ -267,6 +323,7 @@ class HiFP8(QuantMethod):
     def _input(
         self, x: torch.Tensor, *, prefix: str | None = None, norm=None, input_act: str | None = None, scale=None
     ):
+        self._check_tensor_device(x.device)
         shape = x.shape[:-1]
         flat = x.reshape(-1, x.shape[-1])
         scale = self._static_scale_for(prefix, scale)
@@ -329,3 +386,14 @@ class HiFP8(QuantMethod):
 
 METHODS["hifp8"] = HiFP8
 METHODS["hifloat8"] = HiFP8
+
+__all__ = [
+    "ALLOWED_HIFP8_OPTIONS",
+    "HIFP8_ALIASES",
+    "HiFP8",
+    "is_hifp8_method",
+    "normalize_hifp8_config",
+    "normalize_loaded_config",
+    "normalize_quant_config",
+    "resolve_prequantized_config",
+]

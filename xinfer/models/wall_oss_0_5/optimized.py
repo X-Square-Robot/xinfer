@@ -23,12 +23,11 @@ import torch
 from torch import nn
 
 from xinfer.models.layers.basic import ParamGroup
-from xinfer.models.layers.quantization import QuantConfig, make_method, quant_config
-from xinfer.models.layers.quantization.hifp8 import (
-    ALLOWED_HIFP8_OPTIONS,
-    load_quantization_config,
-    normalize_hifp8_config,
-    resolve_prequantized_config,
+from xinfer.models.layers.quantization import QuantConfig, make_method
+from xinfer.models.layers.quantization.config import (
+    resolve_checkpoint_quant_config,
+    validate_method_options,
+    validate_quant_platform,
 )
 from xinfer.models.layers.rotary import inverse_frequencies, mrope_cos_sin, vision_rotary_angles
 from xinfer.loader import Source
@@ -70,34 +69,33 @@ OPTIMIZED_STAGE_OPS = {
 }
 
 
-def resolve_quant_config(quantization, *, device, numerics: str = "optimized",
-                         prequant_cfg: Mapping | None = None, path=None) -> QuantConfig:
-    """Resolve and validate ``quantization`` for ``WallOSS05``.
-
-    Non-BF16 execution (``mxfp8``, ``hifp8``, or custom ``QuantConfig``) is strictly gated to
-    Ascend NPU (``device_type == "npu"``), except explicit host ``QuantConfig`` tests (or
-    ``hifp8`` with ``allow_cpu=True``). ``"cuda"`` and ``"rpu"`` are always rejected for non-BF16
-    quantization so NVIDIA paths stay 100% untouched.
-    """
-    if prequant_cfg is not None:
-        quant = resolve_prequantized_config(path, prequant_cfg, quantization, QUANT_PRESETS, PREQUANT_DEFAULT_GROUPS)
-    else:
-        quant = normalize_hifp8_config(quant_config(quantization, QUANT_PRESETS))
-
-    raw_hf8 = quant.options.get("hifp8") if quant.options else None
-    if prequant_cfg is None and isinstance(raw_hf8, Mapping) and raw_hf8.get("quantization_config") is not None:
-        if path is not None:
-            loaded_cfg = load_quantization_config(path, raw_hf8["quantization_config"])
-            if loaded_cfg is not None:
-                quant = resolve_prequantized_config(path, loaded_cfg, quant, QUANT_PRESETS, PREQUANT_DEFAULT_GROUPS)
+def _resolve_quant_config(
+    quantization,
+    *,
+    device,
+    numerics: str = "optimized",
+    prequant_cfg: Mapping | None = None,
+    quantization_config=None,
+    path=None,
+) -> tuple[QuantConfig, dict | None]:
+    """Resolve and validate ``quantization`` and optional pre-quantized metadata for ``WallOSS05``."""
+    quant, resolved_prequant = resolve_checkpoint_quant_config(
+        path,
+        quantization,
+        QUANT_PRESETS,
+        default_groups=PREQUANT_DEFAULT_GROUPS,
+        quantization_config=quantization_config,
+        prequant_cfg=prequant_cfg,
+    )
 
     methods = {quant.default, *quant.groups.values()}
     uses_hf8 = "hifp8" in methods
     has_quant = methods != {"bf16"} or bool(quant.options)
     if not has_quant:
-        return quant
+        return quant, resolved_prequant
     if numerics != "optimized":
         raise ValueError("WALL-OSS-0.5 quantization requires numerics='optimized'")
+    validate_quant_platform(quant, device, prequant_cfg=resolved_prequant, numerics=numerics)
     device_type = str(device).split(":", 1)[0].lower()
     if uses_hf8:
         if (quant.default != "bf16"
@@ -105,18 +103,7 @@ def resolve_quant_config(quantization, *, device, numerics: str = "optimized",
                 or not set(quant.groups.values()).issubset({"bf16", "hifp8"})
                 or not set(quant.options).issubset({"hifp8"})):
             raise ValueError(f"WALL-OSS-0.5 quantization {quantization!r} is not supported")
-        raw_opts = quant.options.get("hifp8", {}) or {}
-        if not isinstance(raw_opts, Mapping) or not set(raw_opts).issubset(ALLOWED_HIFP8_OPTIONS):
-            raise ValueError(f"unsupported hifp8 quantization options {raw_opts!r}")
-        hf8_opts = dict(raw_opts)
-        if device_type not in ("npu", "cpu"):
-            raise ValueError(
-                f"HiFP8 quantization is Ascend NPU-exclusive and not supported on {device!r}"
-            )
-        if device_type == "cpu" and not bool(hf8_opts.get("allow_cpu", False)):
-            raise ValueError(
-                f"HiFP8 quantization is Ascend NPU-exclusive and requires an 'npu' device, got {device!r}"
-            )
+        hf8_opts = validate_method_options("hifp8", quant.options.get("hifp8"))
         quant = QuantConfig(default=quant.default, groups=dict(quant.groups), options={"hifp8": hf8_opts})
     else:
         mx_opts = quant.options.get("mxfp8", {})
@@ -143,7 +130,27 @@ def resolve_quant_config(quantization, *, device, numerics: str = "optimized",
             make_method(name, quant)
         except KeyError as error:
             raise ValueError(f"unsupported WALL-OSS-0.5 quantization method {name!r}") from error
-    return quant
+    return quant, resolved_prequant
+
+
+def resolve_quant_config(quantization, *, device, numerics: str = "optimized",
+                         prequant_cfg: Mapping | None = None, quantization_config=None,
+                         path=None) -> QuantConfig:
+    """Resolve and validate ``quantization`` for ``WallOSS05``.
+
+    Non-BF16 execution (``mxfp8``, ``hifp8``, or custom ``QuantConfig``) is strictly gated to
+    Ascend NPU (``device_type == "npu"``), except explicit host ``QuantConfig`` tests (or
+    ``hifp8`` with ``allow_cpu=True``). ``"cuda"`` and ``"rpu"`` are always rejected for non-BF16
+    quantization so NVIDIA paths stay 100% untouched.
+    """
+    return _resolve_quant_config(
+        quantization,
+        device=device,
+        numerics=numerics,
+        prequant_cfg=prequant_cfg,
+        quantization_config=quantization_config,
+        path=path,
+    )[0]
 
 
 class _StageQuant:
@@ -180,6 +187,11 @@ class _StageQuant:
         if getattr(group, name, None) is None and (
             hasattr(group, f"{out_name}_q") or hasattr(group, f"{name}_q")
         ):
+            q_buf = getattr(group, f"{out_name}_q", None)
+            if q_buf is None:
+                q_buf = getattr(group, f"{name}_q", None)
+            if q_buf is not None and hasattr(self.method, "_check_tensor_device"):
+                self.method._check_tensor_device(q_buf.device)
             if out_name != name and hasattr(group, f"{name}_q") and not hasattr(group, f"{out_name}_q"):
                 for suffix in ("_q", "_scales", "_extra", "_act_scale"):
                     if hasattr(group, f"{name}{suffix}"):
@@ -267,6 +279,11 @@ class _StageQuant:
     def add_rms_norm_quantize(self, x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float,
                               *, prefix: str | None = None, group: ParamGroup | None = None,
                               scale_attr: str | None = None):
+        if hasattr(self.method, "add_rmsnorm_quantize"):
+            act_s = self._act_scale(group, scale_attr, prefix)
+            if act_s is not None:
+                return self.method.add_rmsnorm_quantize(x, residual, weight, eps, prefix=prefix, scale=act_s)
+            return self.method.add_rmsnorm_quantize(x, residual, weight, eps, prefix=prefix)
         if self.fmt == "hifp8":
             act_s = self._act_scale(group, scale_attr, prefix)
             return self.ops.hifloat8_add_rms_norm_quantize(x, residual, weight, eps, scale=act_s, per_tensor=True)
@@ -281,6 +298,11 @@ class _StageQuant:
 
     def silu_mul_quantize(self, gu: torch.Tensor, *, prefix: str | None = None,
                           group: ParamGroup | None = None, scale_attr: str | None = None):
+        if hasattr(self.method, "silu_mul_quantize"):
+            act_s = self._act_scale(group, scale_attr, prefix)
+            if act_s is not None:
+                return self.method.silu_mul_quantize(gu, prefix=prefix, scale=act_s)
+            return self.method.silu_mul_quantize(gu, prefix=prefix)
         if self.fmt == "hifp8":
             act_s = self._act_scale(group, scale_attr, prefix)
             return self.ops.hifloat8_silu_mul_quantize(gu, scale=act_s, per_tensor=True)
