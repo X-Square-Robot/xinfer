@@ -343,3 +343,69 @@ def test_hifp8_prequantized_loader_is_model_agnostic(tmp_path):
         prepare_prequantized_targets(
             bad_shell, {"w": Source.one("x", torch.bfloat16)}, SafetensorsCheckpoint(bad_dir), norm_cfg
         )
+
+
+def test_hifp8_prequantized_loader_shared_scale_reorders_without_requantizing(tmp_path, monkeypatch):
+    """Shared-scale Q/K/V slices reorder encoded uint8 rows directly without a second quantization rounding."""
+    from xinfer.loader import SafetensorsCheckpoint, Source, load_mapped
+    from xinfer.loader.hifp8 import prepare_prequantized_targets
+    from xinfer.models.wallx.optimized import q_k_v_gate
+
+    torch.manual_seed(29)
+    heads, kv_heads, head_dim, hidden = 4, 2, 4, 8
+    w_qg = torch.randn(2 * heads * head_dim, hidden, dtype=torch.bfloat16) * 0.25
+    w_k = torch.randn(kv_heads * head_dim, hidden, dtype=torch.bfloat16) * 0.90
+    w_v = torch.randn(kv_heads * head_dim, hidden, dtype=torch.bfloat16) * 0.10
+    w_cat = torch.cat((w_qg, w_k, w_v), dim=0)
+    q_cat, s_shared = ref.quantize_weight(w_cat, mode="mse")
+    q_qg, q_k, q_v = q_cat.split((w_qg.shape[0], w_k.shape[0], w_v.shape[0]), dim=0)
+    a_shared = torch.tensor([0.15], dtype=torch.float32)
+
+    save_file(
+        {
+            "q.weight_q": q_qg.contiguous(), "q.weight_scale": s_shared.clone(), "q.act_scale": a_shared.clone(),
+            "k.weight_q": q_k.contiguous(), "k.weight_scale": s_shared.clone(), "k.act_scale": a_shared.clone(),
+            "v.weight_q": q_v.contiguous(), "v.weight_scale": s_shared.clone(), "v.act_scale": a_shared.clone(),
+        },
+        str(tmp_path / "model.safetensors"),
+    )
+    ckpt = SafetensorsCheckpoint(tmp_path)
+
+    shell = torch.nn.Module()
+    shell.register_parameter(
+        "qkv", torch.nn.Parameter(torch.empty((w_cat.shape[0], hidden), device="meta"), requires_grad=False)
+    )
+    mapping = prepare_prequantized_targets(
+        shell,
+        {"qkv": Source(("q", "k", "v"), torch.bfloat16, combine=lambda ws: q_k_v_gate(*ws, heads))},
+        ckpt,
+        {"quant_method": "hifp8"},
+    )
+
+    def _forbid_requant(*args, **kwargs):
+        raise AssertionError("shared-scale layout permutation should not call quantize_values")
+
+    monkeypatch.setattr(ref, "quantize_values", _forbid_requant)
+    report = load_mapped(shell, mapping, ckpt, device="cpu")
+    assert report.unused_keys == ()
+    assert torch.equal(shell.qkv_q, q_k_v_gate(q_qg, q_k, q_v, heads))
+    assert torch.equal(shell.qkv_scales, s_shared)
+    assert torch.equal(shell.qkv_act_scale, a_shared)
+
+    # Arithmetic Source.combine on equal-scale slices safely falls back to float combine + quantize (no u8 wrap).
+    monkeypatch.undo()
+    arith_shell = torch.nn.Module()
+    arith_shell.register_parameter(
+        "sum_w", torch.nn.Parameter(torch.empty((w_k.shape[0], hidden), device="meta"), requires_grad=False)
+    )
+    arith_map = prepare_prequantized_targets(
+        arith_shell,
+        {"sum_w": Source(("k", "v"), torch.bfloat16, combine=lambda ws: ws[0] + ws[1])},
+        ckpt,
+        {"quant_method": "hifp8"},
+    )
+    load_mapped(arith_shell, arith_map, ckpt, device="cpu")
+    expected_sum = ref.quantize_values(
+        ref.dequantize(q_k, s_shared) + ref.dequantize(q_v, s_shared), scale=s_shared, per_tensor=True
+    )[0]
+    assert torch.equal(arith_shell.sum_w_q, expected_sum)

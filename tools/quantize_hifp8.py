@@ -155,6 +155,36 @@ def solve_layer(w: torch.Tensor, samples: torch.Tensor | None, act_amax: float) 
 
 
 @torch.no_grad()
+def solve_fused_group(
+    weights: list[torch.Tensor], samples: torch.Tensor | None, act_amax: float
+) -> list[dict[str, Any]]:
+    """Calibrate one shared ``weight_scale`` and ``act_scale`` across projections fused into one runtime GEMM."""
+    w_list = [w.detach().to(torch.float32) for w in weights]
+    sizes = [int(w.shape[0]) for w in w_list]
+    w_cat = torch.cat(w_list, dim=0)
+    w_cat_q, w_scale = hf8_ref.quantize_weight(w_cat, mode="mse")
+    w_cat_deq = hf8_ref.dequantize(w_cat_q, w_scale)
+    a_val = max(act_amax / hf8_ref.HIFLOAT8_DYN_MAX, MIN_SCALE) if act_amax > 0 else 1.0
+    a_scale = torch.tensor([a_val], dtype=torch.float32, device=w_cat.device)
+    a_deq = None
+    if samples is not None and samples.numel() > 0 and act_amax > 0.0:
+        x32 = samples.to(device=w_cat.device, dtype=torch.float32)
+        a_scale = _solve_output_mse_act_scale(x32, w_cat, w_cat_deq, act_amax)
+        a_deq = hf8_ref.dequantize(_quantize_tensor(x32, a_scale), a_scale)
+    return [
+        {
+            "weight_q": q_s.contiguous(),
+            "weight_scale": w_scale.clone(),
+            "act_scale": a_scale.clone(),
+            "w_deq": d_s,
+            "a_deq": a_deq,
+            "weight_sqnr_db": _sqnr_db(w_s, d_s),
+        }
+        for w_s, q_s, d_s in zip(w_list, w_cat_q.split(sizes, dim=0), w_cat_deq.split(sizes, dim=0))
+    ]
+
+
+@torch.no_grad()
 def compute_swiglu_balance_scales(
     down_w: torch.Tensor, act_chan_amax: torch.Tensor, *, crest_threshold: float = 16.0, max_w_growth: float = 1.25
 ) -> torch.Tensor | None:
@@ -265,6 +295,40 @@ def _collect_targets(model, model_name: str) -> tuple[dict[str, Linear], dict[st
     return modules, ckpt_keys
 
 
+def _collect_fused_groups(model, model_name: str, ckpt_keys: dict[str, str]) -> list[tuple[str, ...]]:
+    """Return sibling ``module_name`` tuples fused into a single HiFP8 GEMM in ``numerics='optimized'``."""
+    if model_name != "wall-oss-1.0-nano":
+        return []
+    from xinfer.models.wallx.optimized import vision_prompt_weight_mapping
+
+    key_to_mod = {k: name for name, k in ckpt_keys.items()}
+    m = model.config.model
+    prompt_layers = max((i + 1 for i, t in enumerate(m.layer_types) if t == "full_attention"), default=0)
+    fused_sources = [
+        src.keys
+        for src in vision_prompt_weight_mapping(
+            model.config.vision.depth, m.layer_types, prompt_layers, split_gdn_qkv_z=True
+        ).values()
+        if len(src.keys) > 1
+    ]
+    for i, kind in enumerate(m.layer_types):
+        if kind == "full_attention":
+            attn = f"model.language_model.layers.{i}.self_attn"
+            fused_sources.append((
+                f"{attn}.q_proj_action.weight",
+                f"{attn}.k_proj_action.weight",
+                f"{attn}.v_proj_action.weight",
+            ))
+    groups: list[tuple[str, ...]] = []
+    seen: set[str] = set()
+    for keys in fused_sources:
+        if all(k in key_to_mod and key_to_mod[k] not in seen for k in keys):
+            mod_names = tuple(key_to_mod[k] for k in keys)
+            groups.append(mod_names)
+            seen.update(mod_names)
+    return groups
+
+
 def calibrate_and_export(
     *, model_name: str, checkpoint: Path, output_dir: Path, requests: list[dict[str, Any]],
     device_str: str, quantize_attention: bool, max_tokens: int = 2048,
@@ -316,10 +380,18 @@ def calibrate_and_export(
 
     overrides = apply_swiglu_balancing(modules, stats)
     solved, bias_rescales = {}, {}
+    grouped_mods: set[str] = set()
+    for mod_group in _collect_fused_groups(model, model_name, ckpt_keys):
+        ws = [overrides[n][0] if n in overrides else modules[n].weight.data for n in mod_group]
+        act_amax = max(stats[n].act_amax for n in mod_group)
+        for n, entry in zip(mod_group, solve_fused_group(ws, stats[mod_group[0]].stacked(), act_amax)):
+            solved[ckpt_keys[n]] = entry
+            grouped_mods.add(n)
     for name, mod in modules.items():
         key = ckpt_keys[name]
-        w_t = overrides[name][0] if name in overrides else mod.weight.data
-        solved[key] = solve_layer(w_t, stats[name].stacked(), stats[name].act_amax)
+        if name not in grouped_mods:
+            w_t = overrides[name][0] if name in overrides else mod.weight.data
+            solved[key] = solve_layer(w_t, stats[name].stacked(), stats[name].act_amax)
         if name in overrides and overrides[name][1] == "gate_up" and key.endswith(".weight"):
             bias_rescales[f"{key[:-7]}.bias"] = overrides[name][2].cpu()
 

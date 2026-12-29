@@ -16,6 +16,7 @@ _SPEC.loader.exec_module(quantize_hifp8)
 
 LayerStats = quantize_hifp8.LayerStats
 apply_swiglu_balancing = quantize_hifp8.apply_swiglu_balancing
+solve_fused_group = quantize_hifp8.solve_fused_group
 solve_layer = quantize_hifp8.solve_layer
 
 
@@ -60,3 +61,30 @@ def test_swiglu_algebraic_balancing_preserves_exact_output_and_reduces_crest():
     assert solved["weight_q"].dtype == torch.uint8
     assert solved["weight_scale"].shape == (1,) and solved["act_scale"].shape == (1,)
     assert solved["weight_sqnr_db"] >= 30.8
+
+
+def test_solve_fused_group_shares_scale_and_matches_single_pass_qkv_layout():
+    from xinfer.models.wallx.optimized import q_k_v_gate
+    from xinfer.ops.reference import hifloat8 as hf8_ref
+
+    torch.manual_seed(17)
+    heads, kv_heads, head_dim, hidden = 4, 2, 4, 32
+    w_qg = torch.randn(2 * heads * head_dim, hidden, dtype=torch.bfloat16) * 0.22
+    w_k = torch.randn(kv_heads * head_dim, hidden, dtype=torch.bfloat16) * 1.15
+    w_v = torch.randn(kv_heads * head_dim, hidden, dtype=torch.bfloat16) * 0.09
+    x = torch.randn(64, hidden, dtype=torch.bfloat16)
+    st = LayerStats(max_tokens=128)
+    st.update(x)
+
+    entries = solve_fused_group([w_qg, w_k, w_v], st.stacked(), st.act_amax)
+    assert len(entries) == 3
+    assert torch.equal(entries[0]["weight_scale"], entries[1]["weight_scale"])
+    assert torch.equal(entries[0]["weight_scale"], entries[2]["weight_scale"])
+    assert torch.equal(entries[0]["act_scale"], entries[1]["act_scale"])
+    assert torch.equal(entries[0]["act_scale"], entries[2]["act_scale"])
+
+    # Direct uint8 permutation equals single-pass quantization of the combined layout at the shared scale.
+    reordered_u8 = q_k_v_gate(entries[0]["weight_q"], entries[1]["weight_q"], entries[2]["weight_q"], heads)
+    combined_fp32 = q_k_v_gate(w_qg.float(), w_k.float(), w_v.float(), heads)
+    direct_u8, _ = hf8_ref.quantize_values(combined_fp32, scale=entries[0]["weight_scale"], per_tensor=True)
+    assert torch.equal(reordered_u8, direct_u8)

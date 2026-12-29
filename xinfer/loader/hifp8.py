@@ -27,26 +27,47 @@ def _combine_scalar_scales(keys: tuple[str, ...]) -> Source:
     return Source(keys, torch.float32, combine=lambda w: torch.stack([t.reshape(1) for t in w]).amax(0))
 
 
+def _same_float_or_nan(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.shape != b.shape:
+        return False
+    if torch.equal(a, b):
+        return True
+    return bool(((a == b) | (a.isnan() & b.isnan())).all().item())
+
+
 def _rescaled_uint8_source(
     q_keys: tuple[str, ...],
     s_keys: tuple[str, ...],
     checkpoint: SafetensorsCheckpoint,
     combine_fn,
 ) -> Source:
-    """Dequantize each per-tensor slice with its scalar scale, combine, and requantize to ``amax(scales)``."""
+    """Reorder encoded ``uint8`` slices directly when scales match, else rescale to ``amax(scales)``."""
     s_vals = tuple(checkpoint.get(sk, torch.float32).reshape(1) for sk in s_keys)
     s_max = torch.stack(s_vals).amax(0)
+    same_scale = all(torch.equal(s, s_max) for s in s_vals)
 
     def combine_quantized(
         tensors: list[torch.Tensor],
         scales: tuple[torch.Tensor, ...] = s_vals,
         target_scale: torch.Tensor = s_max,
         fn=combine_fn,
+        can_reorder: bool = same_scale,
     ) -> torch.Tensor:
         deq = [hifloat8_ref.dequantize(t, s) for t, s in zip(tensors, scales)]
         combined = fn(deq)
         if len(tensors) == 1 and combined is deq[0]:
             return tensors[0]
+        if can_reorder:
+            try:
+                direct = fn(tensors)
+            except (RuntimeError, TypeError):
+                direct = None
+            if (
+                isinstance(direct, torch.Tensor)
+                and direct.dtype == torch.uint8
+                and _same_float_or_nan(hifloat8_ref.dequantize(direct, target_scale), combined)
+            ):
+                return direct.contiguous()
         if combined.ndim == 1:
             return hifloat8_ref.quantize_values(
                 combined.unsqueeze(0), scale=target_scale, per_tensor=True
