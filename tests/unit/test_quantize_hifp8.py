@@ -16,6 +16,7 @@ _SPEC.loader.exec_module(quantize_hifp8)
 
 LayerStats = quantize_hifp8.LayerStats
 apply_swiglu_balancing = quantize_hifp8.apply_swiglu_balancing
+compute_swiglu_balance_scales = quantize_hifp8.compute_swiglu_balance_scales
 solve_fused_group = quantize_hifp8.solve_fused_group
 solve_layer = quantize_hifp8.solve_layer
 
@@ -28,20 +29,25 @@ def test_swiglu_algebraic_balancing_preserves_exact_output_and_reduces_crest():
     gate_up.weight.data = torch.randn(2 * inter, hidden, dtype=torch.bfloat16) * 0.1
     down.weight.data = torch.randn(hidden, inter, dtype=torch.bfloat16) * 0.1
 
-    # Inject a realistic outlier channel into up_proj so down_proj input has a >30x crest.
+    # Inject a realistic outlier channel into up_proj (with inverse down_proj scale) for a >30x crest.
     gate_up.weight.data[inter + 3] *= 40.0
+    down.weight.data[:, 3] /= 4.0
     x_in = torch.randn(128, hidden, dtype=torch.bfloat16)
     gu_out = x_in @ gate_up.weight.data.t()
     act_in = torch.nn.functional.silu(gu_out[:, :inter].float()) * gu_out[:, inter:].float()
     y_before = act_in @ down.weight.data.float().t()
 
+    st_gu = LayerStats(max_tokens=256)
+    st_gu.update(x_in)
     st = LayerStats(max_tokens=256)
     st.update(act_in.to(torch.bfloat16))
     crest_before = float(st.act_chan_amax.amax() / st.act_chan_amax.median())
     assert crest_before > 16.0
 
     modules = {"layer.mlp.gate_up": gate_up, "layer.mlp.down": down}
-    overrides = apply_swiglu_balancing(modules, {"layer.mlp.down": st}, crest_threshold=16.0)
+    overrides = apply_swiglu_balancing(
+        modules, {"layer.mlp.gate_up": st_gu, "layer.mlp.down": st}, crest_threshold=16.0
+    )
     assert "layer.mlp.gate_up" in overrides and "layer.mlp.down" in overrides
 
     gu_bal, role_gu, s = overrides["layer.mlp.gate_up"]
@@ -88,3 +94,186 @@ def test_solve_fused_group_shares_scale_and_matches_single_pass_qkv_layout():
     combined_fp32 = q_k_v_gate(w_qg.float(), w_k.float(), w_v.float(), heads)
     direct_u8, _ = hf8_ref.quantize_values(combined_fp32, scale=entries[0]["weight_scale"], per_tensor=True)
     assert torch.equal(reordered_u8, direct_u8)
+
+
+def test_swiglu_balancing_rejects_gate_outlier_when_full_quantized_mlp_worsens():
+    """When a 40x outlier sits on gate_proj (row 3) rather than up_proj, shrinking up_proj under gate_up's
+    shared per-tensor weight_scale degrades full quantized MLP loss and must be rejected without mutating stats.
+    """
+    inter, hidden = 64, 32
+    g_idx = torch.arange((2 * inter) * hidden, dtype=torch.float32).reshape(2 * inter, hidden)
+    d_idx = torch.arange(hidden * inter, dtype=torch.float32).reshape(hidden, inter)
+    x_idx = torch.arange(128 * hidden, dtype=torch.float32).reshape(128, hidden)
+
+    gate_up = torch.nn.Linear(hidden, 2 * inter, bias=False)
+    down = torch.nn.Linear(inter, hidden, bias=False)
+    gate_up.weight.data = (((g_idx * 17 + 5) % 31 - 15) / 150.0).to(torch.bfloat16)
+    down.weight.data = (((d_idx * 13 + 7) % 29 - 14) / 140.0).to(torch.bfloat16)
+    gate_up.weight.data[3] *= 40.0
+    down.weight.data[:, 0] *= 5.0
+
+    x_in = (((x_idx * 19 + 3) % 23 - 11) / 11.0).to(torch.bfloat16)
+    x_in[:32] = gate_up.weight.data[3].sign().to(torch.bfloat16)
+    gu_out = x_in @ gate_up.weight.data.t()
+    act_in = torch.nn.functional.silu(gu_out[:, :inter].float()) * gu_out[:, inter:].float()
+
+    # Isolated down-only stats (no gate_up stats) sees a lower down-layer loss because it ignores gate_up requant.
+    st_dn_only = LayerStats(max_tokens=256)
+    st_dn_only.update(act_in.to(torch.bfloat16))
+    assert float(st_dn_only.act_chan_amax.amax() / st_dn_only.act_chan_amax.median()) > 16.0
+    unscoped = apply_swiglu_balancing(
+        {"layer.mlp.gate_up": gate_up, "layer.mlp.down": down}, {"layer.mlp.down": st_dn_only}, crest_threshold=16.0
+    )
+    assert "layer.mlp.down" in unscoped
+
+    # With gate_up stats present, the full quantized MLP loss check catches the degradation and rejects the balance.
+    st_gu = LayerStats(max_tokens=256)
+    st_gu.update(x_in)
+    st_dn = LayerStats(max_tokens=256)
+    st_dn.update(act_in.to(torch.bfloat16))
+    amax_before = st_dn.act_amax
+    samples_before = st_dn.stacked().clone()
+
+    overrides = apply_swiglu_balancing(
+        {"layer.mlp.gate_up": gate_up, "layer.mlp.down": down},
+        {"layer.mlp.gate_up": st_gu, "layer.mlp.down": st_dn},
+        crest_threshold=16.0,
+    )
+    assert overrides == {}
+    assert st_dn.act_amax == amax_before
+    assert torch.equal(st_dn.stacked(), samples_before)
+
+
+def test_swiglu_upstream_mantissa_cap_protects_weak_up_proj_rows():
+    """Channels whose up_proj row RMS is near gate_up's 3-bit mantissa floor are capped while strong rows balance."""
+    inter, hidden = 64, 32
+    down_w = torch.full((hidden, inter), 0.05, dtype=torch.bfloat16)
+    down_w[:, [2, 5]] = 0.01
+    ch_amax = torch.ones(inter, dtype=torch.float32)
+    ch_amax[2] = 60.0
+    ch_amax[5] = 60.0
+
+    gate_w_scale = 0.40  # 3-bit mantissa floor protector = 0.25 * 0.40 = 0.10
+    up_w = torch.full((inter, hidden), 0.30, dtype=torch.bfloat16)
+    up_w[2] = 0.04  # RMS 0.04 < 0.10 -> s_up_cap = 1.0
+    up_w[5] = 1.20  # RMS 1.20 -> s_up_cap = 12.0
+
+    s_uncapped = compute_swiglu_balance_scales(down_w, ch_amax, crest_threshold=16.0, max_w_growth=2.2)
+    assert s_uncapped is not None and float(s_uncapped[2]) > 2.0 and float(s_uncapped[5]) > 2.0
+
+    s_capped = compute_swiglu_balance_scales(
+        down_w, ch_amax, up_w=up_w, gate_w_scale=gate_w_scale, crest_threshold=16.0, max_w_growth=2.2
+    )
+    assert s_capped is not None
+    assert float(s_capped[2]) == 1.0
+    assert float(s_capped[5]) > 2.0
+
+
+def test_swiglu_closed_loop_calibrates_down_on_quantized_hidden_and_improves_biased_mlp():
+    """Closed-loop inner search calibrates down_proj on quantized gate_up SwiGLU activations and cuts full-MLP MSE."""
+    from xinfer.ops.reference import hifloat8 as hf8_ref
+
+    torch.manual_seed(7)
+    inter, hidden = 64, 32
+    gate_up = torch.nn.Linear(hidden, 2 * inter, bias=True)
+    down = torch.nn.Linear(inter, hidden, bias=True)
+    gate_up.weight.data = (torch.randn(2 * inter, hidden) * 0.12).to(torch.bfloat16)
+    gate_up.bias.data = (torch.randn(2 * inter) * 0.03).to(torch.bfloat16)
+    down.weight.data = (torch.randn(hidden, inter) * 0.12).to(torch.bfloat16)
+    down.bias.data = (torch.randn(hidden) * 0.02).to(torch.bfloat16)
+
+    gate_up.weight.data[inter + 4] *= 36.0
+    gate_up.bias.data[inter + 4] *= 36.0
+    down.weight.data[:, 4] /= 4.0
+
+    x_in = torch.randn(128, hidden, dtype=torch.bfloat16)
+    gu_ref = (x_in.float() @ gate_up.weight.data.float().t() + gate_up.bias.data.float()).to(torch.bfloat16).float()
+    h_ref = (torch.nn.functional.silu(gu_ref[:, :inter]) * gu_ref[:, inter:]).to(torch.bfloat16).float()
+    y_mlp_ref = h_ref @ down.weight.data.float().t() + down.bias.data.float()
+
+    st_gu = LayerStats(max_tokens=256)
+    st_gu.update(x_in)
+    st_dn = LayerStats(max_tokens=256)
+    st_dn.update(h_ref.to(torch.bfloat16))
+
+    # Baseline unbalanced quantized full-MLP loss
+    base_gu = solve_layer(gate_up.weight.data, x_in.float(), st_gu.act_amax, bias=gate_up.bias.data.float())
+    base_dn = solve_layer(down.weight.data, h_ref, st_dn.act_amax)
+    h_base_q = quantize_hifp8._quantized_swiglu_hidden(x_in.float(), base_gu, gate_up.bias.data.float(), inter)
+    h_base_deq = hf8_ref.dequantize(
+        quantize_hifp8._quantize_tensor(h_base_q, base_dn["act_scale"]), base_dn["act_scale"]
+    )
+    y_base_hat = h_base_deq @ base_dn["w_deq"].t() + down.bias.data.float()
+    loss_unbalanced = quantize_hifp8._output_rel_loss(y_mlp_ref, y_base_hat)
+
+    pre_solved = {}
+    overrides = apply_swiglu_balancing(
+        {"layer.mlp.gate_up": gate_up, "layer.mlp.down": down},
+        {"layer.mlp.gate_up": st_gu, "layer.mlp.down": st_dn},
+        crest_threshold=16.0,
+        solved_out=pre_solved,
+    )
+    assert "layer.mlp.gate_up" in overrides and "layer.mlp.down" in overrides
+    assert "layer.mlp.gate_up" in pre_solved and "layer.mlp.down" in pre_solved
+
+    s = overrides["layer.mlp.gate_up"][2]
+    naive_scaled = (h_ref / s[None, :]).to(torch.bfloat16)
+    assert not torch.equal(st_dn.stacked(), naive_scaled)
+
+    gu_e, dn_e = pre_solved["layer.mlp.gate_up"], pre_solved["layer.mlp.down"]
+    gu_w_deq = hf8_ref.dequantize(gu_e["weight_q"], gu_e["weight_scale"])
+    dn_w_deq = hf8_ref.dequantize(dn_e["weight_q"], dn_e["weight_scale"])
+    x_deq = hf8_ref.dequantize(quantize_hifp8._quantize_tensor(x_in.float(), gu_e["act_scale"]), gu_e["act_scale"])
+    gu_b_bal = gate_up.bias.data.float().clone()
+    gu_b_bal[inter:] /= s
+    gu_hat = (x_deq @ gu_w_deq.t() + gu_b_bal).to(torch.bfloat16).float()
+    h_hat = torch.nn.functional.silu(gu_hat[:, :inter]) * gu_hat[:, inter:]
+    h_deq = hf8_ref.dequantize(quantize_hifp8._quantize_tensor(h_hat, dn_e["act_scale"]), dn_e["act_scale"])
+    y_bal_hat = h_deq @ dn_w_deq.t() + down.bias.data.float()
+    loss_balanced = quantize_hifp8._output_rel_loss(y_mlp_ref, y_bal_hat)
+    assert loss_balanced < loss_unbalanced * 0.99
+
+
+def test_quantize_hifp8_empty_and_boundary_inputs():
+    """Empty stats, zero activation amax, and mismatched SwiGLU/fused dimensions return safe scales or raise cleanly."""
+    import pytest
+
+    st_empty = LayerStats(max_tokens=64)
+    st_empty.update(torch.empty(0, 16))
+    assert st_empty.stacked() is None and st_empty.act_amax == 0.0
+
+    w1 = torch.zeros(8, 16, dtype=torch.bfloat16)
+    w2 = torch.randn(8, 16, dtype=torch.bfloat16) * 0.1
+    fg = solve_fused_group([w1, w2], None, 0.0)
+    assert len(fg) == 2
+    assert torch.isfinite(fg[0]["weight_scale"]).all() and float(fg[0]["act_scale"].item()) == 1.0
+
+    with pytest.raises(ValueError, match="at least one weight"):
+        solve_fused_group([], None, 0.0)
+    with pytest.raises(ValueError, match="matching in_features"):
+        solve_fused_group([torch.zeros(8, 16), torch.zeros(8, 32)], None, 0.0)
+
+    # Dimensionally valid SwiGLU pair with all-zero activations (act_amax == 0.0) must not crash on None a_deq.
+    gu_valid = torch.nn.Linear(16, 32, bias=False)
+    dn_valid = torch.nn.Linear(16, 16, bias=False)
+    st_dn_zero = LayerStats(max_tokens=64)
+    st_dn_zero.update(torch.zeros(8, 16, dtype=torch.bfloat16))
+    assert apply_swiglu_balancing({"m.mlp.gate_up": gu_valid, "m.mlp.down": dn_valid}, {"m.mlp.down": st_dn_zero}) == {}
+    st_gu_zero = LayerStats(max_tokens=64)
+    st_gu_zero.update(torch.zeros(8, 16, dtype=torch.bfloat16))
+    assert (
+        apply_swiglu_balancing(
+            {"m.mlp.gate_up": gu_valid, "m.mlp.down": dn_valid},
+            {"m.mlp.gate_up": st_gu_zero, "m.mlp.down": st_dn_zero},
+        )
+        == {}
+    )
+
+    # Mismatched SwiGLU intermediate dimensions are safely skipped even with high-crest activations.
+    gu_bad = torch.nn.Linear(16, 24, bias=False)
+    st_dn_spike = LayerStats(max_tokens=64)
+    x_spike = torch.ones(8, 16, dtype=torch.bfloat16)
+    x_spike[:, 0] = 64.0
+    st_dn_spike.update(x_spike)
+    assert apply_swiglu_balancing({"m.mlp.gate_up": gu_bad, "m.mlp.down": dn_valid}, {"m.mlp.down": st_dn_spike}) == {}
+

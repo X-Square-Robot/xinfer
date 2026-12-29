@@ -4,8 +4,9 @@ Delegates hardware HiFloat8 encoding to CANN ``torch_npu.npu_quantize`` (with si
 ``xinfer.ops.reference.hifloat8`` fallback on CPU) and reuses XInfer's model weight mappings.
 See Ascend CANN's official quantization toolkit (msModelSlim / cann/ops-nn) for general LLM
 PTQ tooling; this lightweight exporter emits XInfer's schema-v1 ``quantization_config.json``
-plus calibrated per-tensor ``weight_q``/``weight_scale``/``act_scale`` safetensors with gated
-algebraic SwiGLU ``(up_proj / s, down_proj * s)`` outlier balancing.
+plus calibrated per-tensor ``weight_q``/``weight_scale``/``act_scale`` safetensors using joint
+shared-scale calibration for runtime-fused projections (QKV / GDN ``qkv_z``) and upstream-protected,
+closed-loop full-MLP SwiGLU ``(up_proj / s, down_proj * s)`` outlier balancing.
 """
 
 from __future__ import annotations
@@ -110,7 +111,14 @@ class LayerStats:
 
 @torch.no_grad()
 def _solve_output_mse_act_scale(
-    samples: torch.Tensor, w32: torch.Tensor, w_deq: torch.Tensor, act_amax: float, *, steps: int = 24
+    samples: torch.Tensor,
+    w32: torch.Tensor,
+    w_deq: torch.Tensor,
+    act_amax: float,
+    *,
+    y_ref: torch.Tensor | None = None,
+    bias: torch.Tensor | None = None,
+    steps: int = 24,
 ) -> torch.Tensor:
     """Select static per-tensor ``act_scale`` minimizing balanced output MSE inside HiFloat8's tapered headroom."""
     s_min = max(act_amax / 128.0, MIN_SCALE)
@@ -126,19 +134,32 @@ def _solve_output_mse_act_scale(
         if s_max <= s_lo * 1.01
         else sorted(set(torch.exp(torch.linspace(math.log(s_lo), math.log(s_max), steps)).tolist() + [s_amax16]))
     )
-    y_ref, w_deq_t = samples @ w32.t(), w_deq.t()
+    target_y = (samples @ w32.t()) if y_ref is None else y_ref
+    if y_ref is None and bias is not None:
+        target_y = target_y + bias
+    w_deq_t = w_deq.t()
     best_err, best_s = None, s_amax16
     for sv in cands:
         st = torch.tensor([sv], dtype=torch.float32, device=samples.device)
         a_deq = hf8_ref.dequantize(_quantize_tensor(samples, st), st)
-        err = _output_rel_loss(y_ref, a_deq @ w_deq_t)
+        y_hat = a_deq @ w_deq_t
+        if bias is not None:
+            y_hat = y_hat + bias
+        err = _output_rel_loss(target_y, y_hat)
         if best_err is None or err < best_err:
             best_err, best_s = err, sv
     return torch.tensor([best_s], dtype=torch.float32, device=samples.device)
 
 
 @torch.no_grad()
-def solve_layer(w: torch.Tensor, samples: torch.Tensor | None, act_amax: float) -> dict[str, Any]:
+def solve_layer(
+    w: torch.Tensor,
+    samples: torch.Tensor | None,
+    act_amax: float,
+    *,
+    y_ref: torch.Tensor | None = None,
+    bias: torch.Tensor | None = None,
+) -> dict[str, Any]:
     """Solve calibrated per-tensor static HiFP8 ``(weight_q, weight_scale, act_scale)`` for one linear layer."""
     w32 = w.detach().to(torch.float32)
     w_q, w_scale = hf8_ref.quantize_weight(w32, mode="mse")
@@ -148,10 +169,16 @@ def solve_layer(w: torch.Tensor, samples: torch.Tensor | None, act_amax: float) 
     a_deq = None
     if samples is not None and samples.numel() > 0 and act_amax > 0.0:
         x32 = samples.to(device=w32.device, dtype=torch.float32)
-        a_scale = _solve_output_mse_act_scale(x32, w32, w_deq, act_amax)
+        a_scale = _solve_output_mse_act_scale(x32, w32, w_deq, act_amax, y_ref=y_ref, bias=bias)
         a_deq = hf8_ref.dequantize(_quantize_tensor(x32, a_scale), a_scale)
-    return {"weight_q": w_q, "weight_scale": w_scale, "act_scale": a_scale, "w_deq": w_deq,
-            "a_deq": a_deq, "weight_sqnr_db": _sqnr_db(w32, w_deq)}
+    return {
+        "weight_q": w_q,
+        "weight_scale": w_scale,
+        "act_scale": a_scale,
+        "w_deq": w_deq,
+        "a_deq": a_deq,
+        "weight_sqnr_db": _sqnr_db(w32, w_deq),
+    }
 
 
 @torch.no_grad()
@@ -159,7 +186,12 @@ def solve_fused_group(
     weights: list[torch.Tensor], samples: torch.Tensor | None, act_amax: float
 ) -> list[dict[str, Any]]:
     """Calibrate one shared ``weight_scale`` and ``act_scale`` across projections fused into one runtime GEMM."""
+    if not weights:
+        raise ValueError("solve_fused_group requires at least one weight tensor")
     w_list = [w.detach().to(torch.float32) for w in weights]
+    if any(w.ndim != 2 for w in w_list) or len({int(w.shape[1]) for w in w_list}) != 1:
+        shapes = [tuple(w.shape) for w in w_list]
+        raise ValueError(f"solve_fused_group expects 2D weights with matching in_features, got {shapes}")
     sizes = [int(w.shape[0]) for w in w_list]
     w_cat = torch.cat(w_list, dim=0)
     w_cat_q, w_scale = hf8_ref.quantize_weight(w_cat, mode="mse")
@@ -186,9 +218,16 @@ def solve_fused_group(
 
 @torch.no_grad()
 def compute_swiglu_balance_scales(
-    down_w: torch.Tensor, act_chan_amax: torch.Tensor, *, crest_threshold: float = 16.0, max_w_growth: float = 1.25
+    down_w: torch.Tensor,
+    act_chan_amax: torch.Tensor,
+    *,
+    up_w: torch.Tensor | None = None,
+    gate_w_scale: float | None = None,
+    crest_threshold: float = 16.0,
+    max_w_growth: float = 1.25,
+    damping: float = 0.75,
 ) -> torch.Tensor | None:
-    """Compute bounded channel scales ``s >= 1`` for exact algebraic ``(up / s, down * s)`` SwiGLU balancing."""
+    """Compute upstream- and downstream-bounded channel scales ``s >= 1`` for SwiGLU ``(up / s, down * s)``."""
     ch = act_chan_amax.detach().to(device=down_w.device, dtype=torch.float32)
     nz = ch[ch > 0.0]
     if nz.numel() < 16:
@@ -200,15 +239,47 @@ def compute_swiglu_balance_scales(
     w_abs = down_w.detach().to(torch.float32).abs()
     w_peak = max(float(w_abs.amax().item()), MIN_SCALE)
     s_cap = ((max_w_growth * w_peak) / w_abs.amax(dim=0).clamp_min(MIN_SCALE)).clamp(1.0, 32.0)
-    s = torch.where(ch > 0.0, torch.minimum((ch / a_target).clamp_min(1.0).pow(0.75), s_cap), torch.ones_like(ch))
+    if up_w is not None and gate_w_scale is not None and gate_w_scale > 0.0:
+        up_rms = up_w.detach().to(device=down_w.device, dtype=torch.float32).square().mean(dim=1).sqrt()
+        s_up_cap = (up_rms / max(0.25 * gate_w_scale, MIN_SCALE)).clamp(1.0, 32.0)
+        s_cap = torch.minimum(s_cap, s_up_cap)
+    s = torch.where(ch > 0.0, torch.minimum((ch / a_target).clamp_min(1.0).pow(damping), s_cap), torch.ones_like(ch))
     return s if float(s.max().item()) > 1.05 else None
 
 
 @torch.no_grad()
+def _quantized_swiglu_hidden(
+    x_mlp: torch.Tensor,
+    gu_q: dict[str, Any],
+    gu_bias: torch.Tensor | None,
+    inter: int,
+) -> torch.Tensor:
+    """Simulate quantized ``gate_up`` GEMM (BF16 output) followed by FP32 ``SiLU(gate) * up``."""
+    x_deq = (
+        gu_q["a_deq"]
+        if gu_q["a_deq"] is not None
+        else hf8_ref.dequantize(_quantize_tensor(x_mlp, gu_q["act_scale"]), gu_q["act_scale"])
+    )
+    gu_hat = x_deq @ gu_q["w_deq"].t()
+    if gu_bias is not None:
+        gu_hat = gu_hat + gu_bias
+    gu_bf = gu_hat.to(torch.bfloat16).to(torch.float32)
+    return torch.nn.functional.silu(gu_bf[:, :inter]) * gu_bf[:, inter:]
+
+
+def _strip_solved(entry: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in entry.items() if k not in ("a_deq", "w_deq")}
+
+
+@torch.no_grad()
 def apply_swiglu_balancing(
-    modules: dict[str, torch.nn.Module], stats: dict[str, LayerStats], *, crest_threshold: float = 16.0
+    modules: dict[str, torch.nn.Module],
+    stats: dict[str, LayerStats],
+    *,
+    crest_threshold: float = 16.0,
+    solved_out: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, tuple[torch.Tensor, str, torch.Tensor]]:
-    """Gate algebraic ``(up_proj / s, down_proj * s)`` rescaling on strict output-MSE gain and ``w_sqnr >= 30.8 dB``."""
+    """Optimize upstream-protected ``(up_proj / s, down_proj * s)`` SwiGLU balancing on closed-loop full-MLP MSE."""
     overrides: dict[str, tuple[torch.Tensor, str, torch.Tensor]] = {}
     for dn_name, dn_mod in modules.items():
         if not dn_name.endswith(".mlp.down"):
@@ -221,37 +292,151 @@ def apply_swiglu_balancing(
         if gu_mod.weight.shape[0] != 2 * inter:
             continue
         w_orig, raw_s = dn_mod.weight.data.detach().to(torch.float32), st.stacked()
-        if raw_s is None or raw_s.numel() == 0:
+        if raw_s is None or raw_s.numel() == 0 or st.act_amax <= 0.0:
             continue
-        x_orig = raw_s.to(device=w_orig.device, dtype=torch.float32)
-        base_q = solve_layer(w_orig, x_orig, st.act_amax)
-        y_ref = x_orig @ w_orig.t()
-        best_loss = _output_rel_loss(y_ref, base_q["a_deq"] @ base_q["w_deq"].t()) * 0.99
-        best_s: torch.Tensor | None = None
-        for mwg in (1.10, 1.50, 2.20):
-            s_cand = compute_swiglu_balance_scales(dn_mod.weight.data, st.act_chan_amax,
-                                                   crest_threshold=crest_threshold, max_w_growth=mwg)
-            if s_cand is None:
+
+        gu_st = stats.get(gu_name)
+        gu_raw = gu_st.stacked() if gu_st is not None else None
+        if gu_raw is None or gu_raw.numel() == 0 or gu_st is None or gu_st.act_amax <= 0.0:
+            x_orig = raw_s.to(device=w_orig.device, dtype=torch.float32)
+            base_q = solve_layer(w_orig, x_orig, st.act_amax)
+            if base_q["a_deq"] is None:
                 continue
-            s_cpu = s_cand.cpu()
-            w_cand = (w_orig * s_cand[None, :]).to(dn_mod.weight.dtype)
-            x_cand = (raw_s.to(torch.float32) / s_cpu[None, :]).to(raw_s.dtype)
-            cand_q = solve_layer(w_cand, x_cand, float((st.act_chan_amax / s_cpu).amax().item()))
-            if cand_q["weight_sqnr_db"] < 30.8:
+            y_ref = x_orig @ w_orig.t()
+            best_loss = _output_rel_loss(y_ref, base_q["a_deq"] @ base_q["w_deq"].t()) * 0.99
+            best_s: torch.Tensor | None = None
+            for mwg in (1.10, 1.50, 2.20):
+                s_cand = compute_swiglu_balance_scales(
+                    dn_mod.weight.data, st.act_chan_amax, crest_threshold=crest_threshold, max_w_growth=mwg
+                )
+                if s_cand is None:
+                    continue
+                s_cpu = s_cand.cpu()
+                cand_amax = float((st.act_chan_amax / s_cpu).amax().item())
+                if cand_amax <= 0.0:
+                    continue
+                w_cand = (w_orig * s_cand[None, :]).to(dn_mod.weight.dtype)
+                x_cand = (raw_s.to(torch.float32) / s_cpu[None, :]).to(raw_s.dtype)
+                cand_q = solve_layer(w_cand, x_cand, cand_amax)
+                if cand_q["a_deq"] is None or cand_q["weight_sqnr_db"] < 30.8:
+                    continue
+                loss_after = _output_rel_loss(y_ref, cand_q["a_deq"] @ cand_q["w_deq"].t())
+                if loss_after < best_loss:
+                    best_loss, best_s = loss_after, s_cand
+            if best_s is None:
                 continue
-            loss_after = _output_rel_loss(y_ref, cand_q["a_deq"] @ cand_q["w_deq"].t())
-            if loss_after < best_loss:
-                best_loss, best_s = loss_after, s_cand
-        if best_s is None:
+            s_cpu = best_s.cpu()
+            st.act_chan_amax = st.act_chan_amax / s_cpu
+            st.act_amax = float(st.act_chan_amax.amax().item())
+            st.samples = [(smp.to(torch.float32) / s_cpu[None, :]).to(smp.dtype) for smp in st.samples]
+            gu_w = gu_mod.weight.data.detach().to(torch.float32).clone()
+            gu_w[inter:] = gu_w[inter:] / best_s[:, None]
+            overrides[gu_name] = (gu_w.to(gu_mod.weight.dtype), "gate_up", best_s)
+            overrides[dn_name] = ((w_orig * best_s[None, :]).to(dn_mod.weight.dtype), "down", best_s)
             continue
+
+        dev = w_orig.device
+        ch = st.act_chan_amax.detach().to(device=dev, dtype=torch.float32)
+        nz = ch[ch > 0.0]
+        if nz.numel() < 16 or float(ch.amax().item()) / max(float(nz.median().item()), MIN_SCALE) <= crest_threshold:
+            continue
+
+        x_mlp = gu_raw.to(device=dev, dtype=torch.float32)
+        gu_w0 = gu_mod.weight.data.detach().to(device=dev, dtype=torch.float32)
+        gu_b0 = (
+            gu_mod.bias.data.detach().to(device=dev, dtype=torch.float32)
+            if getattr(gu_mod, "bias", None) is not None
+            else None
+        )
+        dn_b0 = (
+            dn_mod.bias.data.detach().to(device=dev, dtype=torch.float32)
+            if getattr(dn_mod, "bias", None) is not None
+            else None
+        )
+        gu_ref = x_mlp @ gu_w0.t()
+        if gu_b0 is not None:
+            gu_ref = gu_ref + gu_b0
+        gu_ref_bf = gu_ref.to(torch.bfloat16).to(torch.float32)
+        h_ref = (
+            torch.nn.functional.silu(gu_ref_bf[:, :inter]) * gu_ref_bf[:, inter:]
+        ).to(torch.bfloat16).to(torch.float32)
+        y_mlp_ref = h_ref @ w_orig.t()
+        if dn_b0 is not None:
+            y_mlp_ref = y_mlp_ref + dn_b0
+
+        base_gu_q = solve_layer(gu_mod.weight.data, x_mlp, gu_st.act_amax, bias=gu_b0)
+        h_hat_base = _quantized_swiglu_hidden(x_mlp, base_gu_q, gu_b0, inter)
+        base_eff_amax = max(st.act_amax, float(h_hat_base.abs().amax().item()))
+        base_dn_q = solve_layer(dn_mod.weight.data, h_hat_base, base_eff_amax, y_ref=y_mlp_ref, bias=dn_b0)
+        base_mlp_out = base_dn_q["a_deq"] @ base_dn_q["w_deq"].t()
+        if dn_b0 is not None:
+            base_mlp_out = base_mlp_out + dn_b0
+        best_mlp_loss = _output_rel_loss(y_mlp_ref, base_mlp_out) * 0.99
+
+        best_s = None
+        best_gu_w: torch.Tensor | None = None
+        best_dn_w: torch.Tensor | None = None
+        best_gu_q: dict[str, Any] = base_gu_q
+        best_dn_q: dict[str, Any] = base_dn_q
+        best_h_hat: torch.Tensor = h_hat_base
+
+        gate_w_scale = float(hf8_ref.quantize_weight(gu_w0[:inter], mode="mse")[1].item())
+        tried: list[torch.Tensor] = []
+        for damping, mwg in ((0.50, 1.10), (0.50, 1.50), (0.75, 1.10), (0.75, 1.50), (0.75, 2.20)):
+            s_cand = compute_swiglu_balance_scales(
+                dn_mod.weight.data,
+                st.act_chan_amax,
+                up_w=gu_w0[inter:],
+                gate_w_scale=gate_w_scale,
+                crest_threshold=crest_threshold,
+                max_w_growth=mwg,
+                damping=damping,
+            )
+            if s_cand is None or any(torch.allclose(s_cand, prev, rtol=1e-3, atol=1e-3) for prev in tried):
+                continue
+            tried.append(s_cand)
+
+            gu_w_cand = gu_w0.clone()
+            gu_w_cand[inter:] = gu_w_cand[inter:] / s_cand[:, None]
+            gu_w_typed = gu_w_cand.to(gu_mod.weight.dtype)
+            dn_w_typed = (w_orig * s_cand[None, :]).to(dn_mod.weight.dtype)
+            gu_b_cand = None
+            if gu_b0 is not None:
+                gu_b_cand = gu_b0.clone()
+                gu_b_cand[inter:] = gu_b_cand[inter:] / s_cand
+
+            cand_gu_q = solve_layer(gu_w_typed, x_mlp, gu_st.act_amax, bias=gu_b_cand)
+            if cand_gu_q["weight_sqnr_db"] < 30.8:
+                continue
+            h_hat_cand = _quantized_swiglu_hidden(x_mlp, cand_gu_q, gu_b_cand, inter)
+            cand_eff_amax = max(float((ch / s_cand).amax().item()), float(h_hat_cand.abs().amax().item()))
+            cand_dn_q = solve_layer(dn_w_typed, h_hat_cand, cand_eff_amax, y_ref=y_mlp_ref, bias=dn_b0)
+            if cand_dn_q["weight_sqnr_db"] < 30.8:
+                continue
+            cand_mlp_out = cand_dn_q["a_deq"] @ cand_dn_q["w_deq"].t()
+            if dn_b0 is not None:
+                cand_mlp_out = cand_mlp_out + dn_b0
+            cand_mlp_loss = _output_rel_loss(y_mlp_ref, cand_mlp_out)
+            if cand_mlp_loss < best_mlp_loss:
+                best_mlp_loss = cand_mlp_loss
+                best_s = s_cand
+                best_gu_w, best_dn_w = gu_w_typed, dn_w_typed
+                best_gu_q, best_dn_q, best_h_hat = cand_gu_q, cand_dn_q, h_hat_cand
+
+        if best_s is None or best_gu_w is None or best_dn_w is None:
+            continue
+
         s_cpu = best_s.cpu()
-        st.act_chan_amax = st.act_chan_amax / s_cpu
+        h_ch_cpu = best_h_hat.detach().abs().amax(dim=0).cpu()
+        st.act_chan_amax = torch.maximum(st.act_chan_amax / s_cpu, h_ch_cpu)
         st.act_amax = float(st.act_chan_amax.amax().item())
-        st.samples = [(smp.to(torch.float32) / s_cpu[None, :]).to(smp.dtype) for smp in st.samples]
-        gu_w = gu_mod.weight.data.detach().to(torch.float32).clone()
-        gu_w[inter:] = gu_w[inter:] / best_s[:, None]
-        overrides[gu_name] = (gu_w.to(gu_mod.weight.dtype), "gate_up", best_s)
-        overrides[dn_name] = ((w_orig * best_s[None, :]).to(dn_mod.weight.dtype), "down", best_s)
+        st.samples = [best_h_hat.detach().cpu().to(raw_s.dtype)]
+        st.sampled_tokens = int(best_h_hat.shape[0])
+        overrides[gu_name] = (best_gu_w, "gate_up", best_s)
+        overrides[dn_name] = (best_dn_w, "down", best_s)
+        if solved_out is not None:
+            solved_out[gu_name] = _strip_solved(best_gu_q)
+            solved_out[dn_name] = _strip_solved(best_dn_q)
     return overrides
 
 
@@ -333,7 +518,7 @@ def calibrate_and_export(
     *, model_name: str, checkpoint: Path, output_dir: Path, requests: list[dict[str, Any]],
     device_str: str, quantize_attention: bool, max_tokens: int = 2048,
 ) -> dict[str, Any]:
-    """Run reference calibration, gated SwiGLU balancing, and export a schema-v1 ``hifp8`` checkpoint."""
+    """Run reference activation calibration, joint fused-group scaling, closed-loop SwiGLU balancing, and export."""
     from xinfer.models.interface import StageBatch
 
     plat = resolve_platform(device_str)
@@ -341,7 +526,7 @@ def calibrate_and_export(
     table = ops.registry.build_table(plat, reference_only=True)
     with ops.use_ops(table):
         model = get_model_class(model_name).from_checkpoint(
-            checkpoint, device=plat.device, ops=table, numerics="reference"
+            checkpoint, device=plat.device, ops=table, numerics="reference", processing={"noise_seed": 20261116}
         )
     input_proc = model.input_processor()
     modules, ckpt_keys = _collect_targets(model, model_name)
@@ -378,20 +563,24 @@ def calibrate_and_export(
         if hasattr(input_proc, "close"):
             input_proc.close()
 
-    overrides = apply_swiglu_balancing(modules, stats)
+    pre_solved: dict[str, dict[str, Any]] = {}
+    overrides = apply_swiglu_balancing(modules, stats, solved_out=pre_solved)
     solved, bias_rescales = {}, {}
     grouped_mods: set[str] = set()
     for mod_group in _collect_fused_groups(model, model_name, ckpt_keys):
         ws = [overrides[n][0] if n in overrides else modules[n].weight.data for n in mod_group]
         act_amax = max(stats[n].act_amax for n in mod_group)
         for n, entry in zip(mod_group, solve_fused_group(ws, stats[mod_group[0]].stacked(), act_amax)):
-            solved[ckpt_keys[n]] = entry
+            solved[ckpt_keys[n]] = _strip_solved(entry)
             grouped_mods.add(n)
     for name, mod in modules.items():
         key = ckpt_keys[name]
         if name not in grouped_mods:
-            w_t = overrides[name][0] if name in overrides else mod.weight.data
-            solved[key] = solve_layer(w_t, stats[name].stacked(), stats[name].act_amax)
+            if name in pre_solved:
+                solved[key] = pre_solved[name]
+            else:
+                w_t = overrides[name][0] if name in overrides else mod.weight.data
+                solved[key] = _strip_solved(solve_layer(w_t, stats[name].stacked(), stats[name].act_amax))
         if name in overrides and overrides[name][1] == "gate_up" and key.endswith(".weight"):
             bias_rescales[f"{key[:-7]}.bias"] = overrides[name][2].cpu()
 
