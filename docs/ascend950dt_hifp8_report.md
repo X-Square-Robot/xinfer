@@ -32,31 +32,134 @@ Two hardware properties make HiFloat8 uniquely suited to Ascend 950DT VLA servin
 
 ## 3. Calibrated Per-Tensor Static HiFP8 Methodology
 
-For general Ascend LLM quantization pipelines, CANN provides [msModelSlim](https://gitcode.com/Ascend/msit/tree/master/msmodelslim) and [cann/ops-nn](https://gitcode.com/cann/ops-nn). XInfer's lightweight VLA exporter (`tools/quantize_hifp8.py`) delegates hardware encoding to CANN `torch_npu.npu_quantize`, reuses XInfer's native model weight mappings, and replaces complex multi-stage calibration frameworks with a single unified, zero-runtime-overhead offline recipe:
+For general Ascend LLM quantization pipelines, CANN provides [msModelSlim](https://gitcode.com/Ascend/msit/tree/master/msmodelslim) and [cann/ops-nn](https://gitcode.com/cann/ops-nn). XInfer's lightweight VLA exporter (`tools/quantize_hifp8.py`) delegates hardware encoding to CANN `torch_npu.npu_quantize`, reuses XInfer's native model weight mappings, and consolidates offline calibration into a single default, zero-configuration, zero-runtime-overhead pipeline:
 
-### 3.1 1D MSE Per-Tensor Weight Scaling
+### 3.1 1D MSE Weight Scaling and Joint Fused-Projection Calibration
 
-Naive `amax / 16` scaling maps a single extreme weight entry to `16`, pushing bulk weights out of the 3-bit mantissa core `[0.0625, 16]` whenever a tensor has heavy tails. Instead, `quantize_weight(w, mode="mse")` performs a fast 1D grid search over candidate scalar scales to minimize reconstructed weight MSE across HiFloat8's tapered grid, achieving `31.5+ dB` weight SQNR on Vision and Prefill blocks (matching or exceeding 1×128 MXFP8's `31.51 dB`).
+Let $Q_{\mathrm{HiF8}}(\mathbf{Z}; s)$ denote per-tensor HiFloat8 encoding at scalar scale $s > 0$ (delegated to `torch_npu.npu_quantize(..., torch_npu.hifloat8)` on NPU or XInfer's bit-exact LUT encoder on CPU), and let $\widehat{\mathbf{Z}}(s) = D_{\mathrm{HiF8}}\!\bigl(Q_{\mathrm{HiF8}}(\mathbf{Z}; s),\, s\bigr)$ denote its dequantized FP32 reconstruction. Naive $\lVert\mathbf{W}\rVert_{\max} / 16$ scaling maps a single extreme weight entry to `16`, pushing bulk weights out of the 3-bit mantissa core `[0.0625, 16]` whenever a tensor has heavy tails. Instead, for any standalone linear weight $\mathbf{W} \in \mathbb{R}^{d_{\mathrm{out}} \times d_{\mathrm{in}}}$, `quantize_weight(w, mode="mse")` searches a 31-point scale grid that permits rare tail entries (up to $16 / 0.40 = 40$ ) to spill safely into HiFloat8's 2-bit `(16, 256]` tapered band without saturation:
+
+$$
+\mathcal{G}_w(\mathbf{W}) = \left\{\alpha \cdot \frac{\lVert\mathbf{W}\rVert_{\max}}{16} \;\colon\; \alpha \in \mathrm{linspace}(0.40,\, 1.00,\, 31)\right\}, \qquad s_w^\star = \arg\min_{s_w \in \mathcal{G}_w(\mathbf{W})} \bigl\lVert\mathbf{W} - \widehat{\mathbf{W}}(s_w)\bigr\rVert_F^2
+$$
+
+This 1D MSE search achieves `31.53–31.55 dB` deployed weight SQNR across Vision, Prefill, and Action stages (exceeding `1×128` MXFP8's `31.51 dB`).
+
+**Why runtime-fused projections require joint shared-scale export**: in `WALL-OSS-1.0-Nano`, 72 checkpoint projections—`(q_proj, k_proj, v_proj)` across 6 full-attention prefill blocks and 6 action blocks, plus `(in_proj_qkv, in_proj_z)` across 18 Gated DeltaNet blocks—are stored under separate safetensors keys on disk, yet fused into 24 single-GEMM operators at runtime, each accepting a single scalar `weight_scale` and `act_scale`. If each slice $k$ is calibrated independently at its own $s_{w,k}$ and then dequantized and re-quantized to $s_{\max} = \max_k s_{w,k}$ when merged by the loader, the mismatch discards individually tuned scales and injects an avoidable second rounding pass (depressing deployed weight SQNR across those 72 fused projections from `31.55 dB` to `29.92 dB`, with worst-slice SQNR dropping to `26.41 dB`).
+
+**Joint fused-group calibration and lossless `uint8` loader permutation**: `tools/quantize_hifp8.py` derives all runtime-fused sibling groups $(\mathbf{W}_1, \dots, \mathbf{W}_m)$ directly from the optimized weight mapping (`_collect_fused_groups`). Given their shared input activation reservoir $\mathbf{X} \in \mathbb{R}^{T \times d_{\mathrm{in}}}$ and streaming peak $a_{\max} = \max_{1 \le k \le m} a_{\max, k}$, `solve_fused_group` concatenates the original FP32 weights vertically and solves one shared $(s_w^\star, s_a^\star)$:
+
+$$
+\mathbf{W}_{\mathrm{cat}} = \begin{bmatrix} \mathbf{W}_1 \\ \vdots \\ \mathbf{W}_m \end{bmatrix}, \qquad s_w^\star = \arg\min_{s_w \in \mathcal{G}_w(\mathbf{W}_{\mathrm{cat}})} \bigl\lVert\mathbf{W}_{\mathrm{cat}} - \widehat{\mathbf{W}}_{\mathrm{cat}}(s_w)\bigr\rVert_F^2
+$$
+
+$$
+s_a^\star = \arg\min_{s_a \in \mathcal{G}_a(\mathbf{X}, a_{\max})} L_{\mathrm{rel}}\!\Bigl(\mathbf{X}\mathbf{W}_{\mathrm{cat}}^\top,\; \widehat{\mathbf{X}}(s_a)\widehat{\mathbf{W}}_{\mathrm{cat}}(s_w^\star)^\top\Bigr)
+$$
+
+Each slice $k \in \{1, \dots, m\}$ is exported under its original schema-v1 safetensors key as $Q_{\mathrm{HiF8}}(\mathbf{W}_k; s_w^\star)$ carrying identical $(s_w^\star, s_a^\star)$. Because elementwise quantization under a common scalar scale commutes with any row concatenation or row permutation $\Pi$:
+
+$$
+\Pi\bigl(Q_{\mathrm{HiF8}}(\mathbf{W}_1; s_w^\star),\, \dots,\, Q_{\mathrm{HiF8}}(\mathbf{W}_m; s_w^\star)\bigr) \equiv Q_{\mathrm{HiF8}}\bigl(\Pi(\mathbf{W}_1, \dots, \mathbf{W}_m);\, s_w^\star\bigr)
+$$
+
+`xinfer/loader/hifp8.py` verifies matching slice scales and applies $\Pi$ directly on the encoded `uint8` rows (`torch.cat` for prefill QKV / GDN `qkv_z`, head-interleaved `q_k_v_gate` for action QKV+gate) with **zero second quantization**, guaranteeing bit-exact parity between exported safetensors and Loader-deployed runtime weights (`31.54 dB` deployed weight SQNR across all 72 fused projections, minimum `31.45 dB`).
 
 ### 3.2 Tapered-Headroom Balanced Output-MSE Static Activation Calibration
 
-Static per-tensor quantization completely removes runtime `amax` reductions—cutting hundreds of synchronization barriers out of `NPUGraph` capture—provided `act_scale` balances rare sink-token peaks against bulk-token fidelity. Collecting post-norm and post-SwiGLU activations at the exact linear matmul boundary (`mod.quant.apply`) over 16 LIBERO observations, `tools/quantize_hifp8.py` searches `act_scale` within HiFloat8's tapered headroom (`s >= act_amax / 128`, permitting extreme outliers to land safely in the 2-bit `(16, 128]` band without clipping) to minimize a balanced objective:
+Static per-tensor quantization completely removes runtime `amax` reductions—cutting hundreds of synchronization barriers out of `NPUGraph` capture—provided `act_scale` balances rare sink-token peaks against bulk-token fidelity. Across 16 LIBERO calibration observations, `LayerStats` intercepts inputs at the exact linear matmul boundary (`mod.quant.apply`, i.e., post-norm and post-SwiGLU), recording the exact global peak $a_{\max} = \max_{t,i} \lvert X_{t,i} \rvert$, per-channel peaks $c_i = \max_t \lvert X_{t,i} \rvert$, and a bounded token reservoir $\mathbf{X} \in \mathbb{R}^{T \times d_{\mathrm{in}}}$ (with $T \le 2048$, combining top $1/8$ peak-norm tokens with uniform stratified samples).
+
+`_solve_output_mse_act_scale` builds a 24-point log-spaced candidate grid over $[s_{\mathrm{lo}}, s_{\max}]$ unioned with $\{s_{\mathrm{amax}16}\}$, denoted $\mathcal{G}_a(\mathbf{X}, a_{\max})$:
 
 $$
-L(s) = 0.5 \cdot \frac{\sum_t \|\mathbf{y}_t - \hat{\mathbf{y}}_t(s)\|_2^2}{\sum_t \|\mathbf{y}_t\|_2^2} + 0.5 \cdot \frac{1}{T}\sum_{t=1}^{T} \frac{\|\mathbf{y}_t - \hat{\mathbf{y}}_t(s)\|_2^2}{\|\mathbf{y}_t\|_2^2}
+s_{\min} = \max\!\left(\frac{a_{\max}}{128},\, 10^{-12}\right), \quad s_{\mathrm{amax}16} = \max\!\left(\frac{a_{\max}}{16},\, 10^{-12}\right), \quad s_{\max} = \max\!\left(\frac{a_{\max}}{8},\, s_{\mathrm{amax}16}\right)
 $$
 
-The equal weight on global and per-token relative output MSE prevents a single high-norm sink token from starving the remaining bulk tokens of 3-bit mantissa resolution.
-
-### 3.3 Gated Algebraic SwiGLU Outlier Balancing
-
-In SwiGLU MLPs, `mlp.down` inputs (`silu(gate) * up`) occasionally exhibit extreme channel-wise crest factors (`amax / median > 16`) that depress naive per-tensor activation SQNR below `27 dB`. Because `up_proj` enters the product strictly linearly, any positive per-channel vector $\mathbf{s}$ satisfies the exact algebraic identity:
-
 $$
-\bigl(\mathrm{SiLU}(\mathbf{x}\mathbf{W}_{\text{gate}}^\top) \odot (\mathbf{x}(\mathrm{diag}(\mathbf{s})^{-1}\mathbf{W}_{\text{up}})^\top)\bigr)\bigl(\mathbf{W}_{\text{down}}\mathrm{diag}(\mathbf{s})\bigr)^\top \equiv \bigl(\mathrm{SiLU}(\mathbf{x}\mathbf{W}_{\text{gate}}^\top) \odot (\mathbf{x}\mathbf{W}_{\text{up}}^\top)\bigr)\mathbf{W}_{\text{down}}^\top
+s_{\mathrm{lo}} = \max\!\left(s_{\min},\; \min\!\left(s_{\mathrm{amax}16},\; 0.25 \cdot \frac{Q_{0.99}(\lvert\mathbf{X}\rvert)}{16}\right)\right)
 $$
 
-Offline, `apply_swiglu_balancing` searches bounded channel factors $\mathbf{s} \ge \mathbf{1}$ (`max_w_growth` $\in \{1.10, 1.50, 2.20\}$) and folds them directly into $(\mathbf{W}_{\text{up}} \oslash \mathbf{s},\, \mathbf{W}_{\text{down}}\mathrm{diag}(\mathbf{s}))$ (plus $\mathbf{b}_{\text{up}} \oslash \mathbf{s}$ when biased) **only** when the balanced pair strictly reduces output MSE by at least `1%` and retains `down_proj` weight SQNR $\ge 30.8\text{ dB}$. Because the rescaling is absorbed completely into offline weights, it adds **0.0 µs runtime overhead** and **0 lines of inference code**. Across calibration, this gate triggers on 47 `(gate_up, down)` pairs in `WALL-OSS-0.5` and 21 pairs in `WALL-OSS-1.0-Nano`, lifting overall activation SQNR above `MXFP8 (1×128)` on both models (`31.59 dB` and `31.58 dB`).
+Enforcing $s_a \ge a_{\max} / 128$ guarantees zero clipping across all calibration tokens—rare outliers in $(16\, s_a, 128\, s_a]$ land safely in HiFloat8's 2-bit `(16, 256]` tapered headroom while bulk tokens remain inside `[0.0625, 16]`. Given reference output $\mathbf{Y}_{\mathrm{ref}} \in \mathbb{R}^{T \times d_{\mathrm{out}}}$ (defaulting to $\mathbf{X}\mathbf{W}^\top + \mathbf{1}_T \mathbf{b}^\top$ with $\mathbf{1}_T \in \mathbb{R}^{T}$ ) and quantized layer output $\widehat{\mathbf{Y}}(s_a) = \widehat{\mathbf{X}}(s_a)\widehat{\mathbf{W}}(s_w^\star)^\top + \mathbf{1}_T \mathbf{b}^\top$, `tools/quantize_hifp8.py` selects $s_a^\star = \arg\min_{s_a \in \mathcal{G}_a(\mathbf{X}, a_{\max})} L_{\mathrm{rel}}\bigl(\mathbf{Y}_{\mathrm{ref}},\, \widehat{\mathbf{Y}}(s_a)\bigr)$ under the balanced global and per-token relative MSE objective:
+
+$$
+L_{\mathrm{rel}}\bigl(\mathbf{Y}_{\mathrm{ref}},\, \widehat{\mathbf{Y}}(s_a)\bigr) = 0.5 \cdot \frac{\sum_{t=1}^{T} \lVert\mathbf{y}_{\mathrm{ref}, t} - \hat{\mathbf{y}}_t(s_a)\rVert_2^2}{\max\!\left(\sum_{t=1}^{T} \lVert\mathbf{y}_{\mathrm{ref}, t}\rVert_2^2,\, 10^{-12}\right)} + 0.5 \cdot \frac{1}{T}\sum_{t=1}^{T} \frac{\lVert\mathbf{y}_{\mathrm{ref}, t} - \hat{\mathbf{y}}_t(s_a)\rVert_2^2}{\max\!\left(\lVert\mathbf{y}_{\mathrm{ref}, t}\rVert_2^2,\, 10^{-12}\right)}
+$$
+
+Weighting global energy and per-token relative error equally prevents a single high-norm sink token from dominating the sum of squares and starving bulk tokens of 3-bit mantissa resolution.
+
+### 3.3 Upstream-Protected Closed-Loop Full-MLP SwiGLU Outlier Balancing
+
+Consider a SwiGLU MLP block with input $\mathbf{X} \in \mathbb{R}^{T \times d_{\mathrm{in}}}$, fused upstream weight $\mathbf{W}_{\mathrm{gu}} = [\mathbf{W}_{\mathrm{gate}}^\top, \mathbf{W}_{\mathrm{up}}^\top]^\top \in \mathbb{R}^{2 d_{\mathrm{ff}} \times d_{\mathrm{in}}}$ (with optional bias $\mathbf{b}_{\mathrm{gu}} = [\mathbf{b}_{\mathrm{gate}}^\top, \mathbf{b}_{\mathrm{up}}^\top]^\top \in \mathbb{R}^{2 d_{\mathrm{ff}}}$ ), and downstream projection $\mathbf{W}_{\mathrm{dn}} \in \mathbb{R}^{d_{\mathrm{out}} \times d_{\mathrm{ff}}}$ (with optional bias $\mathbf{b}_{\mathrm{dn}} \in \mathbb{R}^{d_{\mathrm{out}}}$ ). In several blocks, `mlp.down` inputs exhibit extreme channel-wise crest factors (`amax / median > 16`) that depress naive per-tensor activation SQNR below `27 dB`. `tools/quantize_hifp8.py` resolves this by treating `gate_up -> SiLU * mul -> down` as a single coupled quantized block in three concrete steps:
+
+**Step 1 — Exact algebraic equivariance and why isolated `down_proj` optimization breaks under per-tensor HiFP8**: because the `up` branch enters the elementwise product linearly, any positive channel vector $\mathbf{s} = (s_1, \dots, s_{d_{\mathrm{ff}}})^\top > \mathbf{0}$ satisfies the exact real-arithmetic identity:
+
+$$
+\begin{aligned}
+&\Bigl(\mathrm{SiLU}(\mathbf{X}\mathbf{W}_{\mathrm{gate}}^\top + \mathbf{1}_T \mathbf{b}_{\mathrm{gate}}^\top) \odot \bigl((\mathbf{X}\mathbf{W}_{\mathrm{up}}^\top + \mathbf{1}_T \mathbf{b}_{\mathrm{up}}^\top)\mathrm{diag}(\mathbf{s})^{-1}\bigr)\Bigr)\bigl(\mathbf{W}_{\mathrm{dn}}\mathrm{diag}(\mathbf{s})\bigr)^\top + \mathbf{1}_T \mathbf{b}_{\mathrm{dn}}^\top \\
+&\quad \equiv \Bigl(\mathrm{SiLU}(\mathbf{X}\mathbf{W}_{\mathrm{gate}}^\top + \mathbf{1}_T \mathbf{b}_{\mathrm{gate}}^\top) \odot (\mathbf{X}\mathbf{W}_{\mathrm{up}}^\top + \mathbf{1}_T \mathbf{b}_{\mathrm{up}}^\top)\Bigr)\mathbf{W}_{\mathrm{dn}}^\top + \mathbf{1}_T \mathbf{b}_{\mathrm{dn}}^\top
+\end{aligned}
+$$
+
+Under single-scale per-tensor quantization, however, rescaling $(\mathbf{W}_{\mathrm{up}} \to \mathrm{diag}(\mathbf{s})^{-1}\mathbf{W}_{\mathrm{up}},\, \mathbf{W}_{\mathrm{dn}} \to \mathbf{W}_{\mathrm{dn}}\mathrm{diag}(\mathbf{s}))$ couples the upstream and downstream projections in three ways:
+1. *Upstream `up_proj` mantissa underflow*: `gate_up` quantizes $\mathbf{W}_{\mathrm{gate}}$ and $\mathrm{diag}(\mathbf{s})^{-1}\mathbf{W}_{\mathrm{up}}$ under **one shared** $s_{w,\mathrm{gu}}$. Whenever the post-SwiGLU spike $c_j$ of channel $j$ originates from $\mathrm{SiLU}(\mathrm{gate}_j)$ while row $\mathbf{W}_{\mathrm{up}, j, :}$ has normal or small magnitude, dividing by a large $s_j$ pushes $\lvert\mathbf{W}_{\mathrm{up}, j, :}\rvert / (s_j s_{w,\mathrm{gu}})$ below `0.0625` into coarse 2-bit/1-bit subnormal bins, and downstream $\mathbf{W}_{\mathrm{dn}, :, j} \cdot s_j$ amplifies that rounding noise back by $s_j$.
+2. *Shared `gate_up` scale shift*: shrinking the `up` half alters the joint histogram of $\widetilde{\mathbf{W}}_{\mathrm{gu}}(\mathbf{s})$, shifting its 1D MSE optimum $s_{w,\mathrm{gu}}(\mathbf{s})$ and perturbing $\mathbf{W}_{\mathrm{gate}}$ rounding prior to non-linear $\mathrm{SiLU}$.
+3. *Non-linear post-SwiGLU activation drift*: at runtime, `down_proj` consumes the quantized upstream SwiGLU hidden state $\widehat{\mathbf{H}}(\mathbf{s}) = \mathrm{SiLU}(\widehat{\mathbf{G}}(\mathbf{s})) \odot \widehat{\mathbf{U}}(\mathbf{s})$ rather than idealized $\mathbf{H}_{\mathrm{raw}} \oslash \mathbf{s}^\top$. Selecting $\mathbf{s}$ on idealized $\mathbf{H}_{\mathrm{raw}} \oslash \mathbf{s}^\top$ can reduce local `down_proj` error while increasing total MLP output error.
+
+**Step 2 — Dual-bounded channel-scale construction (`compute_swiglu_balance_scales`)**: let $c_j = \max_t \lvert H_{\mathrm{raw}, t, j} \rvert$ for $j \in \{1, \dots, d_{\mathrm{ff}}\}$ denote the streaming per-channel peak of `mlp.down` inputs and $\mathcal{J}_+ = \{j \colon c_j > 0\}$. Balancing is triggered only when $\lvert\mathcal{J}_+\rvert \ge 16$ and the crest ratio exceeds $\tau_{\mathrm{crest}} = 16$:
+
+$$
+\frac{\max_j c_j}{\max\!\bigl(\mathrm{median}_{k \in \mathcal{J}_+}(c_k),\, 10^{-12}\bigr)} > 16, \qquad a_{\mathrm{target}} = \max\!\Bigl(1.5 \cdot Q_{0.95}\bigl(\{c_k\}_{k \in \mathcal{J}_+}\bigr),\; 4.0 \cdot \mathrm{median}_{k \in \mathcal{J}_+}(c_k),\; 10^{-12}\Bigr)
+$$
+
+(Low-crest MLPs immediately keep $\mathbf{s}^\star = \mathbf{1}$.) For triggered MLPs, every channel $j$ is simultaneously bounded by a **downstream `down_proj` column-growth cap** $s_{\mathrm{dn}, j}^{\max}(\gamma)$ and an **upstream `gate_up` 3-bit mantissa-protection cap** $s_{\mathrm{up}, j}^{\max}(\eta)$:
+
+$$
+s_{\mathrm{dn}, j}^{\max}(\gamma) = \mathrm{clamp}\!\left(\frac{\gamma \cdot \max\bigl(\lVert\mathbf{W}_{\mathrm{dn}}\rVert_{\max},\, 10^{-12}\bigr)}{\max\bigl(\lVert\mathbf{W}_{\mathrm{dn}, :, j}\rVert_\infty,\, 10^{-12}\bigr)},\; 1,\; 32\right)
+$$
+
+$$
+s_{\mathrm{up}, j}^{\max}(\eta) = \mathrm{clamp}\!\left(\frac{\mathrm{RMS}(\mathbf{W}_{\mathrm{up}, j, :})}{\max\bigl(\eta \cdot s_{w,\mathrm{gate}}^\star,\, 10^{-12}\bigr)},\; 1,\; 32\right), \qquad \mathrm{RMS}(\mathbf{W}_{\mathrm{up}, j, :}) = \sqrt{\frac{1}{d_{\mathrm{in}}}\sum_{i=1}^{d_{\mathrm{in}}} W_{\mathrm{up}, j, i}^2}
+$$
+
+where $s_{w,\mathrm{gate}}^\star$ is the standalone 1D MSE weight scale of $\mathbf{W}_{\mathrm{gate}}$ and $\eta = 0.25 = 4 \times 0.0625$ guarantees that every rescaled `up_proj` row maintains its RMS at least $4\times$ above HiFloat8's `0.0625` 3-bit core boundary—so spikes originating from `gate_proj` automatically clamp $s_j$ near $1$ whenever $\mathbf{W}_{\mathrm{up}, j, :}$ itself is not large. Combining damping exponent $\beta$ with both caps yields the closed-form candidate vector $\mathbf{s}(\beta, \gamma)$:
+
+$$
+s_j(\beta, \gamma) = \begin{cases} \min\!\Bigl(\max(c_j / a_{\mathrm{target}},\, 1)^{\beta},\; s_{\mathrm{dn}, j}^{\max}(\gamma),\; s_{\mathrm{up}, j}^{\max}(0.25)\Bigr), & c_j > 0 \\ 1, & c_j = 0 \end{cases}
+$$
+
+evaluated across $(\beta, \gamma) \in \{(0.50, 1.10),\, (0.50, 1.50),\, (0.75, 1.10),\, (0.75, 1.50),\, (0.75, 2.20)\}$, deduplicating nearly identical vectors (at tolerance $\mathrm{rtol} = \mathrm{atol} = 10^{-3}$ ) and retaining candidates with $\max_j s_j > 1.05$ to form the candidate set $\mathcal{S}$.
+
+**Step 3 — Closed-loop quantized MLP simulation and joint scale selection (`apply_swiglu_balancing`)**: on the collected upstream MLP input reservoir $\mathbf{X} \in \mathbb{R}^{T \times d_{\mathrm{in}}}$ (with streaming input peak $a_{\max,\mathrm{gu}}$ ), we first compute the exact BF16 MLP reference output matching hardware BF16 intermediate rounding:
+
+$$
+[\mathbf{G}_{\mathrm{ref}},\, \mathbf{U}_{\mathrm{ref}}] = \mathrm{BF16}\bigl(\mathbf{X}\mathbf{W}_{\mathrm{gu}}^\top + \mathbf{1}_T \mathbf{b}_{\mathrm{gu}}^\top\bigr), \quad \mathbf{H}_{\mathrm{ref}} = \mathrm{BF16}\bigl(\mathrm{SiLU}(\mathbf{G}_{\mathrm{ref}}) \odot \mathbf{U}_{\mathrm{ref}}\bigr), \quad \mathbf{Y}_{\mathrm{MLP}}^{\mathrm{BF16}} = \mathbf{H}_{\mathrm{ref}}\mathbf{W}_{\mathrm{dn}}^\top + \mathbf{1}_T \mathbf{b}_{\mathrm{dn}}^\top
+$$
+
+Rather than substituting a hypothetical $\mathbf{H}_{\mathrm{raw}} \oslash \mathbf{s}^\top$, `apply_swiglu_balancing` evaluates both the unbalanced baseline $\mathbf{s} = \mathbf{1}$ and every candidate $\mathbf{s} \in \mathcal{S}$ through the full quantized MLP forward:
+
+**(3a) Trial-quantize upstream `gate_up`**: form rescaled parameters $\widetilde{\mathbf{W}}_{\mathrm{gu}}(\mathbf{s}) = [\mathbf{W}_{\mathrm{gate}}^\top,\, (\mathrm{diag}(\mathbf{s})^{-1}\mathbf{W}_{\mathrm{up}})^\top]^\top$ and $\tilde{\mathbf{b}}_{\mathrm{gu}}(\mathbf{s}) = [\mathbf{b}_{\mathrm{gate}}^\top,\, (\mathbf{b}_{\mathrm{up}} \oslash \mathbf{s})^\top]^\top$, and solve upstream scales $(s_{w,\mathrm{gu}}^\star(\mathbf{s}),\, s_{a,\mathrm{gu}}^\star(\mathbf{s}))$ via `solve_layer` on $(\widetilde{\mathbf{W}}_{\mathrm{gu}}(\mathbf{s}), \mathbf{X}, a_{\max,\mathrm{gu}})$, requiring $\mathrm{SQNR}\bigl(\widetilde{\mathbf{W}}_{\mathrm{gu}}(\mathbf{s}), \widehat{\mathbf{W}}_{\mathrm{gu}}(\mathbf{s})\bigr) \ge 30.8\text{ dB}$ for every balanced candidate $\mathbf{s} \in \mathcal{S}$.
+
+**(3b) Recompute true quantized SwiGLU hidden activations** $\widehat{\mathbf{H}}(\mathbf{s})$ (`_quantized_swiglu_hidden`, matching the fused AscendC `hf8_swiglu_static_quant` epilogue where the BF16 Cube GEMM output is unpacked to FP32 for $\mathrm{SiLU}(\mathrm{gate}) \odot \mathrm{up}$ without an intermediate BF16 cast):
+
+$$
+[\widehat{\mathbf{G}}(\mathbf{s}),\, \widehat{\mathbf{U}}(\mathbf{s})] = \mathrm{BF16}\!\Bigl(\widehat{\mathbf{X}}\bigl(s_{a,\mathrm{gu}}^\star(\mathbf{s})\bigr)\widehat{\mathbf{W}}_{\mathrm{gu}}(\mathbf{s})^\top + \mathbf{1}_T \tilde{\mathbf{b}}_{\mathrm{gu}}(\mathbf{s})^\top\Bigr), \qquad \widehat{\mathbf{H}}(\mathbf{s}) = \mathrm{SiLU}\bigl(\widehat{\mathbf{G}}(\mathbf{s})\bigr) \odot \widehat{\mathbf{U}}(\mathbf{s})
+$$
+
+**(3c) Calibrate downstream `down_proj` directly on** $\widehat{\mathbf{H}}(\mathbf{s})$ **against** $\mathbf{Y}_{\mathrm{MLP}}^{\mathrm{BF16}}$: form $\widetilde{\mathbf{W}}_{\mathrm{dn}}(\mathbf{s}) = \mathbf{W}_{\mathrm{dn}}\mathrm{diag}(\mathbf{s})$, solve 1D MSE weight scale $s_{w,\mathrm{dn}}^\star(\mathbf{s})$ with the same floor $\mathrm{SQNR}\bigl(\widetilde{\mathbf{W}}_{\mathrm{dn}}(\mathbf{s}), \widehat{\mathbf{W}}_{\mathrm{dn}}(\mathbf{s})\bigr) \ge 30.8\text{ dB}$ for $\mathbf{s} \in \mathcal{S}$, set global-safe post-SwiGLU peak $\tilde{a}_{\max,\mathrm{dn}}(\mathbf{s}) = \max\bigl(\max_j (c_j / s_j),\, \lVert\widehat{\mathbf{H}}(\mathbf{s})\rVert_{\max}\bigr)$, and optimize `down_proj`'s static `act_scale` directly against the end-to-end BF16 MLP output:
+
+$$
+s_{a,\mathrm{dn}}^\star(\mathbf{s}) = \arg\min_{s_a \in \mathcal{G}_a(\widehat{\mathbf{H}}(\mathbf{s}),\, \tilde{a}_{\max,\mathrm{dn}}(\mathbf{s}))} L_{\mathrm{rel}}\!\Bigl(\mathbf{Y}_{\mathrm{MLP}}^{\mathrm{BF16}},\; \widehat{\mathbf{H}}(\mathbf{s}; s_a)\widehat{\mathbf{W}}_{\mathrm{dn}}(\mathbf{s})^\top + \mathbf{1}_T \mathbf{b}_{\mathrm{dn}}^\top\Bigr)
+$$
+
+**(3d) Full-MLP selection with strict improvement gate**: let $\mathcal{S}_{\mathrm{valid}} \subseteq \mathcal{S}$ denote the candidates satisfying the $30.8\text{ dB}$ weight-SQNR floor on both $\widetilde{\mathbf{W}}_{\mathrm{gu}}(\mathbf{s})$ and $\widetilde{\mathbf{W}}_{\mathrm{dn}}(\mathbf{s})$, and let $\widehat{\mathbf{Y}}_{\mathrm{MLP}}(\mathbf{s}) = \widehat{\mathbf{H}}\bigl(\mathbf{s}; s_{a,\mathrm{dn}}^\star(\mathbf{s})\bigr)\widehat{\mathbf{W}}_{\mathrm{dn}}(\mathbf{s})^\top + \mathbf{1}_T \mathbf{b}_{\mathrm{dn}}^\top$. We select:
+
+$$
+\begin{aligned}
+\mathbf{s}_{\mathrm{cand}}^\star &= \arg\min_{\mathbf{s} \in \mathcal{S}_{\mathrm{valid}}} L_{\mathrm{rel}}\!\bigl(\mathbf{Y}_{\mathrm{MLP}}^{\mathrm{BF16}},\, \widehat{\mathbf{Y}}_{\mathrm{MLP}}(\mathbf{s})\bigr) \\
+\mathbf{s}^\star &= \begin{cases} \mathbf{s}_{\mathrm{cand}}^\star, & \mathcal{S}_{\mathrm{valid}} \neq \emptyset \;\text{ and }\; L_{\mathrm{rel}}\!\bigl(\mathbf{Y}_{\mathrm{MLP}}^{\mathrm{BF16}},\, \widehat{\mathbf{Y}}_{\mathrm{MLP}}(\mathbf{s}_{\mathrm{cand}}^\star)\bigr) < 0.99 \cdot L_{\mathrm{rel}}\!\bigl(\mathbf{Y}_{\mathrm{MLP}}^{\mathrm{BF16}},\, \widehat{\mathbf{Y}}_{\mathrm{MLP}}(\mathbf{1})\bigr) \\ \mathbf{1}, & \text{otherwise} \end{cases}
+\end{aligned}
+$$
+
+When $\mathbf{s}^\star \neq \mathbf{1}$ improves full quantized MLP relative loss by at least `1%`, both jointly calibrated quantized matrices $(\widehat{\mathbf{W}}_{\mathrm{gu}}(\mathbf{s}^\star), s_{w,\mathrm{gu}}^\star(\mathbf{s}^\star), s_{a,\mathrm{gu}}^\star(\mathbf{s}^\star))$ and $(\widehat{\mathbf{W}}_{\mathrm{dn}}(\mathbf{s}^\star), s_{w,\mathrm{dn}}^\star(\mathbf{s}^\star), s_{a,\mathrm{dn}}^\star(\mathbf{s}^\star))$ (plus $\tilde{\mathbf{b}}_{\mathrm{gu}}(\mathbf{s}^\star)$ when biased) are emitted directly; otherwise $\mathbf{s}^\star = \mathbf{1}$ leaves the block weights and `mlp.down`'s own peak-stratified post-SwiGLU reservoir untouched for standalone `solve_layer` calibration. Because all rescaling and scale calibration happen offline inside the single default `tools/quantize_hifp8.py` pass (zero extra CLI options), runtime inference incurs **0.0 µs extra latency** and **0 lines of extra kernel/model code**, selecting 38 `(gate_up, down)` pairs (`76` projections) on `WALL-OSS-0.5` and 20 pairs (`40` projections) on `WALL-OSS-1.0-Nano`.
 
 ## 4. Architecture-Aware Attention and Hybrid Linear Attention
 
@@ -87,43 +190,44 @@ Three critical graph-execution optimizations eliminate host/device waste inside 
 
 ## 6. Empirical Accuracy Evaluation
 
-### 6.1 Per-Block Weight and Activation SQNR
+### 6.1 Per-Block Deployed Weight, Activation, and Output SQNR
 
-Figure 1 reports per-block Weight and Activation SQNR across all 418 quantized linear layers of **WALL-OSS-0.5** and all 296 quantized linear layers of **WALL-OSS-1.0-Nano**, evaluated on held-out LIBERO observations comparing `MXFP8 (1×128)` against **Calibrated Per-Tensor Static HiFP8**.
+Figure 1 reports per-block Weight and Activation SQNR across all 418 quantized linear layers of **WALL-OSS-0.5** and all 296 quantized linear layers of **WALL-OSS-1.0-Nano**, evaluated on held-out LIBERO observations comparing `MXFP8 (1×128)` against **Calibrated Per-Tensor Static HiFP8**. All HiFP8 metrics are measured directly on the **Loader-deployed runtime weights and scales** consumed by NPU kernels (verifying `0` load-time re-quantizations across all 72 fused QKV / GDN `qkv_z` projections on `WALL-OSS-1.0-Nano`).
 
 ![Per-Block Weight & Activation SQNR Comparison](assets/hifp8_sqnr_comparison.png)
 
 | Model | Stage (Layers) | Weight SQNR: MXFP8 / HiFP8 | Activation SQNR: MXFP8 / HiFP8 | Output SQNR: MXFP8 / HiFP8 |
 |---|---|---:|---:|---:|
-| WALL-OSS-0.5 | Vision (130) | 31.50 / **31.54 dB** | 31.53 / **31.75 dB** | — |
-| WALL-OSS-0.5 | VLM Prefill (144) | 31.51 / **31.52 dB** | 31.47 / 31.41 dB | — |
-| WALL-OSS-0.5 | Action Expert (144) | 31.50 / 30.23 dB | 31.49 / **31.62 dB** | — |
-| **WALL-OSS-0.5** | **All Quantized (418)** | **31.51 / 31.08 dB** | **31.49 / 31.59 dB (+0.10)** | **32.42 / 31.87 dB** |
-| WALL-OSS-1.0-Nano | Vision (98) | 31.51 / **31.55 dB** | 31.48 / **31.55 dB** | — |
-| WALL-OSS-1.0-Nano | VLM Prefill (126) | 31.51 / **31.54 dB** | 31.45 / **31.64 dB** | — |
-| WALL-OSS-1.0-Nano | Action Expert (72) | 31.51 / 30.60 dB | 31.50 / **31.51 dB** | — |
-| **WALL-OSS-1.0-Nano** | **All Quantized (296)** | **31.51 / 31.31 dB** | **31.47 / 31.58 dB (+0.11)** | **30.10 / 29.77 dB** |
+| WALL-OSS-0.5 | Vision (130) | 31.50 / **31.54 dB** | 31.53 / **31.76 dB** | 32.47 / **32.66 dB** |
+| WALL-OSS-0.5 | VLM Prefill (144) | 31.51 / **31.53 dB** | 31.47 / 31.40 dB | 31.03 / 31.00 dB |
+| WALL-OSS-0.5 | Action Expert (144) | 31.50 / **31.55 dB** | 31.49 / **31.63 dB** | 33.73 / **33.87 dB** |
+| **WALL-OSS-0.5** | **All Quantized (418)** | **31.51 / 31.54 dB (+0.03)** | **31.49 / 31.59 dB (+0.10)** | **32.42 / 32.52 dB (+0.10)** |
+| WALL-OSS-1.0-Nano | Vision (98) | 31.51 / **31.55 dB** | 31.48 / **31.55 dB** | 30.77 / 30.74 dB |
+| WALL-OSS-1.0-Nano | VLM Prefill (126) | 31.51 / **31.54 dB** | 31.45 / **31.63 dB** | 30.07 / **30.19 dB** |
+| WALL-OSS-1.0-Nano | Action Expert (72) | 31.51 / **31.53 dB** | 31.50 / **31.53 dB** | 29.26 / **29.29 dB** |
+| **WALL-OSS-1.0-Nano** | **All Quantized (296)** | **31.51 / 31.54 dB (+0.03)** | **31.47 / 31.58 dB (+0.11)** | **30.10 / 30.15 dB (+0.05)** |
 
 **What Figure 1 reveals**:
-- Across Vision and VLM Prefill (both GDN and Full-Attention blocks), single-scale per-tensor HiFP8 matches or exceeds 1×128 block-scaled MXFP8 in **both** weight SQNR (`31.52–31.55 dB` vs `31.50–31.51 dB`) and activation SQNR (`31.41–31.75 dB` vs `31.45–31.53 dB`).
-- On Action Expert blocks where gated algebraic SwiGLU balancing activates, `gate_up`'s rescaled `up` half trades a modest `0.9–1.3 dB` of weight SQNR in exchange for eliminating severe `mlp.down` activation spikes—raising Action activation SQNR above MXFP8 (`31.62 dB` on `0.5`, `31.51 dB` on `1.0-Nano`) and lifting overall model activation SQNR above MXFP8 on both architectures (`+0.10 dB` and `+0.11 dB`).
+- **Single-scale per-tensor HiFP8 outperforms `1×128` block-scaled MXFP8 across Weight, Activation, and Output SQNR simultaneously on both VLA architectures**: `31.54` vs `31.51 dB` Weight SQNR, `31.59` vs `31.49 dB` Activation SQNR, and `32.52` vs `32.42 dB` Output SQNR on `WALL-OSS-0.5`; `31.54` vs `31.51 dB` Weight SQNR, `31.58` vs `31.47 dB` Activation SQNR, and `30.15` vs `30.10 dB` Output SQNR on `WALL-OSS-1.0-Nano`.
+- **Joint fused-projection scale calibration + direct `uint8` loader permutation** eliminates all 72 load-time QKV / GDN `qkv_z` re-quantizations on `WALL-OSS-1.0-Nano`, keeping deployed fused-layer weight SQNR at `31.54 dB` (minimum `31.45 dB`, vs `29.92 dB` mean / `26.41 dB` minimum under post-hoc `s_max` re-quantization) and raising fused-layer output SQNR by `+1.07 dB` (`30.59` vs `29.52 dB`).
+- **Upstream-protected closed-loop full-MLP SwiGLU balancing** eliminates severe `mlp.down` activation spikes (`WALL-OSS-0.5` worst-layer activation SQNR floor rises `+1.32 dB` from `24.81` to `26.13 dB`) while preserving `31.53–31.55 dB` deployed weight SQNR across Action Expert blocks—rejecting false-positive rescalings where `gate_proj`-driven crests would have eroded `up_proj` mantissa precision.
 
 ### 6.2 40-Trajectory LIBERO Open-Loop Action Accuracy
 
-Figure 2 evaluates end-to-end 40-trajectory LIBERO open-loop predictions (with fixed per-request initial flow noise, Euler-unwrapped angular diffs on 14-DoF desktop dual-arm outputs) against the BF16 reference composition on Ascend 950DT.
+Figure 2 evaluates end-to-end 40-trajectory LIBERO open-loop predictions (with fixed per-request initial flow noise, DVPP device image preprocessing, and Euler-unwrapped angular diffs on 14-DoF desktop dual-arm outputs) against the BF16 reference composition on Ascend 950DT.
 
 ![40-Trajectory LIBERO Open-Loop Action Accuracy Comparison](assets/hifp8_open_loop_comparison.png)
 
 | Model | Mode (Stages Quantized) | Raw MAE | Unwrapped MAE | Unwrapped RMSE | Relative L2 | Cosine Sim vs BF16 |
 |---|---|---:|---:|---:|---:|---:|
 | WALL-OSS-0.5 | MXFP8 (1×128, V+P only) | 0.02859 | 0.00919 | 0.01592 | 0.01886 | 0.99982 |
-| WALL-OSS-0.5 | Calibrated Per-Tensor Static HiFP8 (V+P+A) | **0.02127** | 0.01082 | 0.01793 | 0.02125 | **0.99978** |
+| WALL-OSS-0.5 | Calibrated Per-Tensor Static HiFP8 (V+P+A) | **0.01997** | 0.01025 | 0.01687 | 0.01999 | **0.99980** |
 | WALL-OSS-1.0-Nano | MXFP8 (1×128, V+P only) | 0.07753 | 0.04908 | 0.21775 | 0.21825 | 0.97599 |
-| WALL-OSS-1.0-Nano | Calibrated Per-Tensor Static HiFP8 (V+P+A + Cube Attn) | 0.08211 | 0.05316 | 0.22589 | 0.22640 | **0.97406** |
+| WALL-OSS-1.0-Nano | Calibrated Per-Tensor Static HiFP8 (V+P+A + Cube Attn) | 0.08459 | 0.05223 | 0.21957 | 0.22007 | **0.97561** |
 
 **What Figure 2 reveals**:
-- On **WALL-OSS-1.0-Nano**, even though **Calibrated Per-Tensor Static HiFP8** quantizes **all three stages plus Prefill/Action Cube Attention** (whereas the optimized `MXFP8` baseline keeps the entire 10-step Action Expert and all Attention in BF16, achieving `0.04908` unwrapped MAE / `0.97599` cosine with exact FP32 accumulation in fused LayerNorm and activation kernels), HiFP8 stays tightly aligned with BF16-action MXFP8—within `0.0041` unwrapped MAE (`0.05316` vs `0.04908`) and `0.0019` cosine similarity (`0.97406` vs `0.97599`)—while exceeding MXFP8 mean activation SQNR (`31.58 dB` vs `31.47 dB`) and delivering a `-14.6%` E2E latency reduction and `+16.9%` fleet throughput gain.
-- On **WALL-OSS-0.5**, quantizing all three stages (including the 5-step Action Expert that MXFP8 leaves in BF16) achieves lower raw MAE than MXFP8 (`0.02127` vs `0.02859`), keeps unwrapped MAE at `0.01082` (within `0.0016` of BF16-action MXFP8's `0.00919`), and achieves **`0.99978` cosine similarity** against BF16 across all 40 trajectories (`0` slow fallbacks, `0` post-warmup graph captures, bitwise eager-vs-graph determinism `0.0`).
+- On **WALL-OSS-1.0-Nano**, even though **Calibrated Per-Tensor Static HiFP8** quantizes **all three stages plus Prefill/Action Cube Attention** (whereas the optimized `MXFP8` baseline keeps the entire 10-step Action Expert and all Attention in BF16 at `0.04908` unwrapped MAE / `0.21775` RMSE / `0.97599` cosine), joint QKV / GDN `qkv_z` shared-scale calibration and closed-loop full-MLP SwiGLU balancing align all-stage HiFP8 almost indistinguishably with BF16-action MXFP8—within `0.0031` unwrapped MAE (`0.05223` vs `0.04908`), **`0.0018` unwrapped RMSE (`0.21957` vs `0.21775`)**, and **`0.00038` cosine similarity (`0.97561` vs `0.97599`)**—while exceeding MXFP8 across Weight, Activation, and Output SQNR and delivering a `-14.6%` E2E latency reduction and `+16.9%` fleet throughput gain.
+- On **WALL-OSS-0.5**, quantizing all three stages (including the 5-step Action Expert that MXFP8 leaves in BF16) achieves **`30.2%` lower raw MAE than MXFP8 (`0.01997` vs `0.02859`)**, tightens unwrapped MAE to **`0.01025`** (within `0.0011` of BF16-action MXFP8's `0.00919`) and unwrapped RMSE to **`0.01687`** (vs `0.01592`), and achieves **`0.99980` cosine similarity** against BF16 across all 40 trajectories (`0` slow fallbacks, `0` post-warmup graph captures, bitwise eager-vs-graph determinism `0.0`).
 
 ## 7. Performance, Closed-Loop Fleet Capacity, and msprof Breakdown
 
@@ -160,4 +264,4 @@ Figure 3 synthesizes our fresh CANN 9.3.0 hardware measurements across single-re
 
 ## 8. Conclusion
 
-**Calibrated Per-Tensor Static HiFP8** (`quantization="hifp8"`) demonstrates that tapered per-tensor 8-bit floating-point quantization—paired with output-MSE tapered-headroom calibration, zero-overhead algebraic SwiGLU balancing, architecture-aware attention boundaries, and 23 fused TileLang/AscendC kernels—delivers higher activation SQNR, strong open-loop fidelity across all three quantized stages, and consistent end-to-end latency (`-6.3%` to `-14.6%`) and fleet throughput (`+16.9%` to `+17.2%`) advantages over even a heavily optimized `MXFP8 (1×128)` baseline (and `-24.1%` to `-32.8%` latency / `+40.2%` to `+75.4%` throughput over `BF16`) on Ascend 950DT (CANN 9.3.0), while keeping the codebase concise, maintainable, and completely isolated from CUDA/NV paths. See [HiFP8 on Ascend 950DT](hifp8.md) and [Ascend 950DT Setup](ascend950dt.md) for deployment commands.
+**Calibrated Per-Tensor Static HiFP8** (`quantization="hifp8"`) demonstrates that tapered per-tensor 8-bit floating-point quantization—paired with joint fused-projection scale calibration, zero-requantization `uint8` loader permutation, output-MSE tapered-headroom activation calibration, upstream-protected closed-loop full-MLP SwiGLU balancing, architecture-aware attention boundaries, and 23 fused TileLang/AscendC kernels—delivers higher deployed Weight, Activation, and Output SQNR, strong open-loop fidelity across all three quantized stages (`0.99980` and `0.97561` cosine similarity vs BF16), and consistent end-to-end latency (`-6.3%` to `-14.6%`) and fleet throughput (`+16.9%` to `+17.2%`) advantages over even a heavily optimized `MXFP8 (1×128)` baseline (and `-24.1%` to `-32.8%` latency / `+40.2%` to `+75.4%` throughput over `BF16`) on Ascend 950DT (CANN 9.3.0), while keeping the codebase concise, maintainable, and completely isolated from CUDA/NV paths. See [HiFP8 on Ascend 950DT](hifp8.md) and [Ascend 950DT Setup](ascend950dt.md) for deployment commands.

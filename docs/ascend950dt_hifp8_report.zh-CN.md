@@ -32,31 +32,134 @@
 
 ## 3. 带校准的逐张量静态 HiFP8 方法论
 
-通用昇腾大模型量化工具链请参考 CANN 官方仓库 [msModelSlim](https://gitcode.com/Ascend/msit/tree/master/msmodelslim) 与 [cann/ops-nn](https://gitcode.com/cann/ops-nn)。XInfer 内置的轻量化 VLA 导出脚本（`tools/quantize_hifp8.py`）直接委托 CANN `torch_npu.npu_quantize` 执行硬件编码，复用 XInfer 原生模型权重映射，以一套精简统一、零推理开销的离线三步方案取代复杂多阶段框架：
+通用昇腾大模型量化工具链请参考 CANN 官方仓库 [msModelSlim](https://gitcode.com/Ascend/msit/tree/master/msmodelslim) 与 [cann/ops-nn](https://gitcode.com/cann/ops-nn)。XInfer 内置的轻量化 VLA 导出脚本（`tools/quantize_hifp8.py`）直接委托 CANN `torch_npu.npu_quantize` 执行硬件编码，复用 XInfer 原生模型权重映射，将全部离线优化收敛为单一默认、零额外参数、零推理开销的统一校准流程：
 
-### 3.1 一维 MSE 逐张量权重缩放
+### 3.1 一维 MSE 权重缩放与运行时融合投影联合共享缩放校准
 
-朴素 `amax / 16` 缩放会因单个极端权重把整块主体压出 `[0.0625, 16]` 的 3-bit 尾数核心区。`quantize_weight(w, mode="mse")` 在 HiFloat8 变精度网格上通过快速一维搜索最小化权重重构 MSE，使 Vision 与 Prefill 块权重 SQNR 达到 `31.5+ dB`（持平并略超 1×128 MXFP8 的 `31.51 dB`）。
+记 $Q_{\mathrm{HiF8}}(\mathbf{Z}; s)$ 为标量缩放 $s > 0$ 下的逐张量 HiFloat8 编码（在 NPU 上委托 `torch_npu.npu_quantize(..., torch_npu.hifloat8)` 执行，在 CPU 上回退至逐位对齐的 LUT 编码器），并记 $\widehat{\mathbf{Z}}(s) = D_{\mathrm{HiF8}}\!\bigl(Q_{\mathrm{HiF8}}(\mathbf{Z}; s),\, s\bigr)$ 为其反量化后的 FP32 重构张量。朴素 $\lVert\mathbf{W}\rVert_{\max} / 16$ 缩放会因单个极端权重把整块主体压出 `[0.0625, 16]` 的 3-bit 尾数核心区。对任意独立线性层权重 $\mathbf{W} \in \mathbb{R}^{d_{\mathrm{out}} \times d_{\mathrm{in}}}$ ，`quantize_weight(w, mode="mse")` 在 31 个候选缩放点上执行一维网格搜索，允许极少数长尾元素（归一化峰值不超过 $16 / 0.40 = 40$ ）无损落入 HiFloat8 的 2-bit `(16, 256]` 变精度余量带而不发生饱和截断：
+
+$$
+\mathcal{G}_w(\mathbf{W}) = \left\{\alpha \cdot \frac{\lVert\mathbf{W}\rVert_{\max}}{16} \;\colon\; \alpha \in \mathrm{linspace}(0.40,\, 1.00,\, 31)\right\}, \qquad s_w^\star = \arg\min_{s_w \in \mathcal{G}_w(\mathbf{W})} \bigl\lVert\mathbf{W} - \widehat{\mathbf{W}}(s_w)\bigr\rVert_F^2
+$$
+
+该一维 MSE 寻优使 Vision、Prefill 与 Action 全部三个阶段的实际部署权重 SQNR 达到 `31.53–31.55 dB`（全面超越 `1×128` MXFP8 的 `31.51 dB`）。
+
+**为何必须对运行时融合投影做联合共享缩放校准**：在 `WALL-OSS-1.0-Nano` 中，共有 72 个检查点权重分片——6 层全注意力 Prefill 与 6 层全注意力 Action 的 `(q_proj, k_proj, v_proj)`，以及 18 层门控 DeltaNet 的 `(in_proj_qkv, in_proj_z)`——在磁盘 safetensors 中按独立键分开存储，但在实际推理中会融合为 24 次单算子 HiFP8 GEMM，而每次 HiFP8 GEMM 仅接受单一标量 `weight_scale` 与单一标量 `act_scale`。若离线阶段对各分片 $k$ 独立校准各自的 $s_{w,k}$ ，加载期在 Loader 中取 $s_{\max} = \max_k s_{w,k}$ 反量化后再二次量化，不仅无法沿用各分片原本优化的独立缩放，还会引入可避免的二次舍入误差（使这 72 个融合分片的实际部署权重 SQNR 从 `31.55 dB` 跌至 `29.92 dB`，最差分片跌至 `26.41 dB`）。
+
+**融合组联合求解与 Loader `uint8` 零二次量化直拼重排**：`tools/quantize_hifp8.py` 直接从优化态权重映射解析所有运行时融合兄弟组 $(\mathbf{W}_1, \dots, \mathbf{W}_m)$ （`_collect_fused_groups`）。给定该组共享的输入激活样本库 $\mathbf{X} \in \mathbb{R}^{T \times d_{\mathrm{in}}}$ 与流式全局峰值 $a_{\max} = \max_{1 \le k \le m} a_{\max, k}$ ，`solve_fused_group` 将原始 FP32 权重沿输出维拼接并一次性联合求解统一共享的 $(s_w^\star, s_a^\star)$ ：
+
+$$
+\mathbf{W}_{\mathrm{cat}} = \begin{bmatrix} \mathbf{W}_1 \\ \vdots \\ \mathbf{W}_m \end{bmatrix}, \qquad s_w^\star = \arg\min_{s_w \in \mathcal{G}_w(\mathbf{W}_{\mathrm{cat}})} \bigl\lVert\mathbf{W}_{\mathrm{cat}} - \widehat{\mathbf{W}}_{\mathrm{cat}}(s_w)\bigr\rVert_F^2
+$$
+
+$$
+s_a^\star = \arg\min_{s_a \in \mathcal{G}_a(\mathbf{X}, a_{\max})} L_{\mathrm{rel}}\!\Bigl(\mathbf{X}\mathbf{W}_{\mathrm{cat}}^\top,\; \widehat{\mathbf{X}}(s_a)\widehat{\mathbf{W}}_{\mathrm{cat}}(s_w^\star)^\top\Bigr)
+$$
+
+随后每个分片 $k \in \{1, \dots, m\}$ 均以相同共享缩放 $(s_w^\star, s_a^\star)$ 导出编码分片 $Q_{\mathrm{HiF8}}(\mathbf{W}_k; s_w^\star)$ 至各自的原始 schema-v1 safetensors 键。由于同一标量缩放下的逐元素量化与任意行拼接或行置换算子 $\Pi$ 严格可交换：
+
+$$
+\Pi\bigl(Q_{\mathrm{HiF8}}(\mathbf{W}_1; s_w^\star),\, \dots,\, Q_{\mathrm{HiF8}}(\mathbf{W}_m; s_w^\star)\bigr) \equiv Q_{\mathrm{HiF8}}\bigl(\Pi(\mathbf{W}_1, \dots, \mathbf{W}_m);\, s_w^\star\bigr)
+$$
+
+加载期 `xinfer/loader/hifp8.py` 校验分片缩放一致后，直接在已编码 `uint8` 行上执行 $\Pi$ （Prefill QKV / GDN `qkv_z` 执行 `torch.cat`，按头交错的 Action QKV+gate 执行 `q_k_v_gate`），**彻底消除加载期二次量化（`0` 次重编码）**，保证导出 safetensors 与 Loader 实际部署权重逐字节严格一致（72 个融合分片部署权重 SQNR 达 `31.54 dB`，最低 `31.45 dB`）。
 
 ### 3.2 变精度余量平衡输出 MSE 静态激活校准
 
-静态逐张量量化可彻底移除运行时 `amax` 归约——从 `NPUGraph` 中消灭数百次核间同步——前提是静态 `act_scale` 能在极端汇聚 token 与主体 token 精度间取得最优权衡。`tools/quantize_hifp8.py` 在 16 条 LIBERO 样本上于精确的矩阵乘输入边界（`mod.quant.apply`，即归一化与 SwiGLU 之后）收集激活，并在 HiFloat8 变精度余量区间（`s >= act_amax / 128`，允许少数离群值无损落入 2-bit `(16, 128]` 区）搜索使平衡输出误差最小的标量：
+静态逐张量量化可彻底移除运行时 `amax` 归约——从 `NPUGraph` 中消灭数百次核间同步——前提是静态 `act_scale` 能在极端汇聚 token 与主体 token 精度间取得最优权衡。`LayerStats` 在 16 条 LIBERO 校准样本上于精确的矩阵乘输入边界（`mod.quant.apply`，即归一化与 SwiGLU 之后）拦截激活，记录流式全局峰值 $a_{\max} = \max_{t,i} \lvert X_{t,i} \rvert$ 、逐通道峰值 $c_i = \max_t \lvert X_{t,i} \rvert$ ，以及容量有界的代表性样本矩阵 $\mathbf{X} \in \mathbb{R}^{T \times d_{\mathrm{in}}}$ （ $T \le 2048$ ，由前 $1/8$ 高范数峰值 token 与均匀分层抽样 token 组成）。
+
+`_solve_output_mse_act_scale` 在区间 $[s_{\mathrm{lo}}, s_{\max}]$ 上取 24 个对数均匀网格点并入 $\{s_{\mathrm{amax}16}\}$ ，构成候选集合 $\mathcal{G}_a(\mathbf{X}, a_{\max})$ ：
 
 $$
-L(s) = 0.5 \cdot \frac{\sum_t \|\mathbf{y}_t - \hat{\mathbf{y}}_t(s)\|_2^2}{\sum_t \|\mathbf{y}_t\|_2^2} + 0.5 \cdot \frac{1}{T}\sum_{t=1}^{T} \frac{\|\mathbf{y}_t - \hat{\mathbf{y}}_t(s)\|_2^2}{\|\mathbf{y}_t\|_2^2}
+s_{\min} = \max\!\left(\frac{a_{\max}}{128},\, 10^{-12}\right), \quad s_{\mathrm{amax}16} = \max\!\left(\frac{a_{\max}}{16},\, 10^{-12}\right), \quad s_{\max} = \max\!\left(\frac{a_{\max}}{8},\, s_{\mathrm{amax}16}\right)
 $$
 
-全局与逐 token 相对输出 MSE 各占一半权重，可有效防止个别高幅值汇聚 token 剥夺其余正常 token 的 3-bit 尾数分辨率。
-
-### 3.3 门控代数 SwiGLU 离群值均衡
-
-在 SwiGLU MLP 中，`mlp.down` 输入（`silu(gate) * up`）在少数层存在极高的通道波峰比（`amax / median > 16`），会导致朴素逐张量激活 SQNR 跌破 `27 dB`。由于 `up_proj` 严格线性进入逐元素乘积，对任意正通道向量 $\mathbf{s}$ 恒成立精确代数恒等式：
-
 $$
-\bigl(\mathrm{SiLU}(\mathbf{x}\mathbf{W}_{\text{gate}}^\top) \odot (\mathbf{x}(\mathrm{diag}(\mathbf{s})^{-1}\mathbf{W}_{\text{up}})^\top)\bigr)\bigl(\mathbf{W}_{\text{down}}\mathrm{diag}(\mathbf{s})\bigr)^\top \equiv \bigl(\mathrm{SiLU}(\mathbf{x}\mathbf{W}_{\text{gate}}^\top) \odot (\mathbf{x}\mathbf{W}_{\text{up}}^\top)\bigr)\mathbf{W}_{\text{down}}^\top
+s_{\mathrm{lo}} = \max\!\left(s_{\min},\; \min\!\left(s_{\mathrm{amax}16},\; 0.25 \cdot \frac{Q_{0.99}(\lvert\mathbf{X}\rvert)}{16}\right)\right)
 $$
 
-离线阶段，`apply_swiglu_balancing` 搜索有界通道因子 $\mathbf{s} \ge \mathbf{1}$ （`max_w_growth` $\in \{1.10, 1.50, 2.20\}$ ），并**仅当**均衡后输出 MSE 严格下降至少 `1%` 且 `down_proj` 权重 SQNR 保持 $\ge 30.8\text{ dB}$ 时，将其吸收至 $(\mathbf{W}_{\text{up}} \oslash \mathbf{s},\, \mathbf{W}_{\text{down}}\mathrm{diag}(\mathbf{s}))$ （及含偏置时的 $\mathbf{b}_{\text{up}} \oslash \mathbf{s}$ ）。由于缩放完全在离线权重导出时吸收，推理期 **0.0 µs 额外耗时**、**0 行额外推理代码**。校准门控在 `WALL-OSS-0.5` 上触发 47 对 `(gate_up, down)`，在 `WALL-OSS-1.0-Nano` 上触发 21 对，将两款模型的平均激活 SQNR 全部抬升至超越 `MXFP8 (1×128)`（`31.59 dB` 与 `31.58 dB`）。
+下界 $s_a \ge a_{\max} / 128$ 保证了全部校准 token 零饱和截断——落入 $(16\, s_a, 128\, s_a]$ 的极少数离群激活无损映射到 HiFloat8 的 2-bit `(16, 256]` 变精度余量带，而主体 token 全部保留在 `[0.0625, 16]` 核心区内。给定参考目标输出 $\mathbf{Y}_{\mathrm{ref}} \in \mathbb{R}^{T \times d_{\mathrm{out}}}$ （默认取 $\mathbf{X}\mathbf{W}^\top + \mathbf{1}_T \mathbf{b}^\top$ ，其中 $\mathbf{1}_T \in \mathbb{R}^{T}$ ）与量化层输出 $\widehat{\mathbf{Y}}(s_a) = \widehat{\mathbf{X}}(s_a)\widehat{\mathbf{W}}(s_w^\star)^\top + \mathbf{1}_T \mathbf{b}^\top$ ，`tools/quantize_hifp8.py` 通过最小化全局与逐 token 平衡相对输出 MSE 求解 $s_a^\star = \arg\min_{s_a \in \mathcal{G}_a(\mathbf{X}, a_{\max})} L_{\mathrm{rel}}\bigl(\mathbf{Y}_{\mathrm{ref}},\, \widehat{\mathbf{Y}}(s_a)\bigr)$ ：
+
+$$
+L_{\mathrm{rel}}\bigl(\mathbf{Y}_{\mathrm{ref}},\, \widehat{\mathbf{Y}}(s_a)\bigr) = 0.5 \cdot \frac{\sum_{t=1}^{T} \lVert\mathbf{y}_{\mathrm{ref}, t} - \hat{\mathbf{y}}_t(s_a)\rVert_2^2}{\max\!\left(\sum_{t=1}^{T} \lVert\mathbf{y}_{\mathrm{ref}, t}\rVert_2^2,\, 10^{-12}\right)} + 0.5 \cdot \frac{1}{T}\sum_{t=1}^{T} \frac{\lVert\mathbf{y}_{\mathrm{ref}, t} - \hat{\mathbf{y}}_t(s_a)\rVert_2^2}{\max\!\left(\lVert\mathbf{y}_{\mathrm{ref}, t}\rVert_2^2,\, 10^{-12}\right)}
+$$
+
+全局能量项与逐 token 相对误差项各占 `0.5` 权重，可有效防止个别高范数汇聚 token 主导平方误差和并剥夺其余正常 token 的 3-bit 尾数分辨率。
+
+### 3.3 上游尾数保护与全 MLP 闭环联合寻优的 SwiGLU 离群值均衡
+
+考虑输入为 $\mathbf{X} \in \mathbb{R}^{T \times d_{\mathrm{in}}}$ 的 SwiGLU MLP 块，其上游融合权重为 $\mathbf{W}_{\mathrm{gu}} = [\mathbf{W}_{\mathrm{gate}}^\top, \mathbf{W}_{\mathrm{up}}^\top]^\top \in \mathbb{R}^{2 d_{\mathrm{ff}} \times d_{\mathrm{in}}}$ （可选偏置 $\mathbf{b}_{\mathrm{gu}} = [\mathbf{b}_{\mathrm{gate}}^\top, \mathbf{b}_{\mathrm{up}}^\top]^\top \in \mathbb{R}^{2 d_{\mathrm{ff}}}$ ），下游投影为 $\mathbf{W}_{\mathrm{dn}} \in \mathbb{R}^{d_{\mathrm{out}} \times d_{\mathrm{ff}}}$ （可选偏置 $\mathbf{b}_{\mathrm{dn}} \in \mathbb{R}^{d_{\mathrm{out}}}$ ）。在部分块中，`mlp.down` 输入具有极高的通道波峰比（`amax / median > 16`），使朴素逐张量激活 SQNR 跌破 `27 dB`。`tools/quantize_hifp8.py` 将 `gate_up -> SiLU * mul -> down` 视为一个上下游耦合整体，按以下三步完成闭环联合寻优：
+
+**第 1 步——实数精确代数恒等式及逐张量量化下的三重上下游耦合失效机理**：由于 `up` 分支严格线性进入逐元素乘积，对任意正通道向量 $\mathbf{s} = (s_1, \dots, s_{d_{\mathrm{ff}}})^\top > \mathbf{0}$ 在精确算术下恒成立：
+
+$$
+\begin{aligned}
+&\Bigl(\mathrm{SiLU}(\mathbf{X}\mathbf{W}_{\mathrm{gate}}^\top + \mathbf{1}_T \mathbf{b}_{\mathrm{gate}}^\top) \odot \bigl((\mathbf{X}\mathbf{W}_{\mathrm{up}}^\top + \mathbf{1}_T \mathbf{b}_{\mathrm{up}}^\top)\mathrm{diag}(\mathbf{s})^{-1}\bigr)\Bigr)\bigl(\mathbf{W}_{\mathrm{dn}}\mathrm{diag}(\mathbf{s})\bigr)^\top + \mathbf{1}_T \mathbf{b}_{\mathrm{dn}}^\top \\
+&\quad \equiv \Bigl(\mathrm{SiLU}(\mathbf{X}\mathbf{W}_{\mathrm{gate}}^\top + \mathbf{1}_T \mathbf{b}_{\mathrm{gate}}^\top) \odot (\mathbf{X}\mathbf{W}_{\mathrm{up}}^\top + \mathbf{1}_T \mathbf{b}_{\mathrm{up}}^\top)\Bigr)\mathbf{W}_{\mathrm{dn}}^\top + \mathbf{1}_T \mathbf{b}_{\mathrm{dn}}^\top
+\end{aligned}
+$$
+
+然而在单标量逐张量 HiFP8 量化下，通道变换 $(\mathbf{W}_{\mathrm{up}} \to \mathrm{diag}(\mathbf{s})^{-1}\mathbf{W}_{\mathrm{up}},\, \mathbf{W}_{\mathrm{dn}} \to \mathbf{W}_{\mathrm{dn}}\mathrm{diag}(\mathbf{s}))$ 会引入三重上下游量化耦合：
+1. *上游 `up_proj` 3-bit 尾数塌缩与下游放大*：`gate_up` 使用**单一共享** $s_{w,\mathrm{gu}}$ 同时量化 $\mathbf{W}_{\mathrm{gate}}$ 与 $\mathrm{diag}(\mathbf{s})^{-1}\mathbf{W}_{\mathrm{up}}$ 。当通道 $j$ 的激活尖峰 $c_j$ 源自 $\mathrm{SiLU}(\mathrm{gate}_j)$ 、而对应行 $\mathbf{W}_{\mathrm{up}, j, :}$ 幅值正常甚至偏小时，除以较大的 $s_j$ 会把 $\lvert\mathbf{W}_{\mathrm{up}, j, :}\rvert / (s_j s_{w,\mathrm{gu}})$ 压破 `0.0625` 下界而跌入粗糙的 2-bit/1-bit 次正规区间，随后下游 $\mathbf{W}_{\mathrm{dn}, :, j} \cdot s_j$ 又将该粗糙舍入噪声反向放大 $s_j$ 倍。
+2. *`gate_up` 共享缩放漂移*：缩小 `up` 半区会改变 $\widetilde{\mathbf{W}}_{\mathrm{gu}}(\mathbf{s})$ 的整体幅值分布，移动其一维 MSE 最优解 $s_{w,\mathrm{gu}}(\mathbf{s})$ ，进而扰动 $\mathbf{W}_{\mathrm{gate}}$ 在非线性 $\mathrm{SiLU}$ 前的量化舍入。
+3. *非线性 SwiGLU 激活偏离理想线性缩放假设*：实际推理时进入 `down_proj` 的是上游量化后的真实 SwiGLU 隐状态 $\widehat{\mathbf{H}}(\mathbf{s}) = \mathrm{SiLU}(\widehat{\mathbf{G}}(\mathbf{s})) \odot \widehat{\mathbf{U}}(\mathbf{s})$ ，而非假想的线性缩放激活 $\mathbf{H}_{\mathrm{raw}} \oslash \mathbf{s}^\top$ 。仅在假想 $\mathbf{H}_{\mathrm{raw}} \oslash \mathbf{s}^\top$ 上孤立优化 `down_proj` 往往降低了 `down_proj` 局部误差，却推高了整块 MLP 的真实输出误差。
+
+**第 2 步——兼顾上下游约束的通道缩放因子闭式构造（`compute_swiglu_balance_scales`）**：记 `mlp.down` 输入的流式逐通道峰值为 $c_j = \max_t \lvert H_{\mathrm{raw}, t, j} \rvert$ （ $j \in \{1, \dots, d_{\mathrm{ff}}\}$ ），非零通道集合为 $\mathcal{J}_+ = \{j \colon c_j > 0\}$ 。仅当 $\lvert\mathcal{J}_+\rvert \ge 16$ 且通道波峰比超过阈值 $\tau_{\mathrm{crest}} = 16$ 时才触发均衡搜索：
+
+$$
+\frac{\max_j c_j}{\max\!\bigl(\mathrm{median}_{k \in \mathcal{J}_+}(c_k),\, 10^{-12}\bigr)} > 16, \qquad a_{\mathrm{target}} = \max\!\Bigl(1.5 \cdot Q_{0.95}\bigl(\{c_k\}_{k \in \mathcal{J}_+}\bigr),\; 4.0 \cdot \mathrm{median}_{k \in \mathcal{J}_+}(c_k),\; 10^{-12}\Bigr)
+$$
+
+（波峰比未超阈值的平滑 MLP 直接保持 $\mathbf{s}^\star = \mathbf{1}$ 。）对触发均衡的 MLP，每个通道 $j$ 同时受**下游 `down_proj` 列增长上限** $s_{\mathrm{dn}, j}^{\max}(\gamma)$ 与**上游 `gate_up` 3-bit 尾数保护上限** $s_{\mathrm{up}, j}^{\max}(\eta)$ 双重约束：
+
+$$
+s_{\mathrm{dn}, j}^{\max}(\gamma) = \mathrm{clamp}\!\left(\frac{\gamma \cdot \max\bigl(\lVert\mathbf{W}_{\mathrm{dn}}\rVert_{\max},\, 10^{-12}\bigr)}{\max\bigl(\lVert\mathbf{W}_{\mathrm{dn}, :, j}\rVert_\infty,\, 10^{-12}\bigr)},\; 1,\; 32\right)
+$$
+
+$$
+s_{\mathrm{up}, j}^{\max}(\eta) = \mathrm{clamp}\!\left(\frac{\mathrm{RMS}(\mathbf{W}_{\mathrm{up}, j, :})}{\max\bigl(\eta \cdot s_{w,\mathrm{gate}}^\star,\, 10^{-12}\bigr)},\; 1,\; 32\right), \qquad \mathrm{RMS}(\mathbf{W}_{\mathrm{up}, j, :}) = \sqrt{\frac{1}{d_{\mathrm{in}}}\sum_{i=1}^{d_{\mathrm{in}}} W_{\mathrm{up}, j, i}^2}
+$$
+
+其中 $s_{w,\mathrm{gate}}^\star$ 为 $\mathbf{W}_{\mathrm{gate}}$ 单独求解的一维 MSE 权重缩放因子， $\eta = 0.25 = 4 \times 0.0625$ 确保缩放后任意 `up_proj` 行的均方根幅值始终保持在 HiFloat8 `0.0625` 3-bit 核心下界的 $4\times$ 以上——即只有当 $\mathbf{W}_{\mathrm{up}, j, :}$ 本身偏大时才允许大比例缩放；若尖峰来自 `gate_proj` 而 $\mathbf{W}_{\mathrm{up}, j, :}$ 幅值正常或偏小， $s_{\mathrm{up}, j}^{\max}$ 会自动将 $s_j$ 限幅在 $1$ 附近以保护 `up_proj` 不跌出 3-bit 核心区。结合阻尼指数 $\beta$ 与上下游双重上限，得到闭式候选因子 $\mathbf{s}(\beta, \gamma)$ ：
+
+$$
+s_j(\beta, \gamma) = \begin{cases} \min\!\Bigl(\max(c_j / a_{\mathrm{target}},\, 1)^{\beta},\; s_{\mathrm{dn}, j}^{\max}(\gamma),\; s_{\mathrm{up}, j}^{\max}(0.25)\Bigr), & c_j > 0 \\ 1, & c_j = 0 \end{cases}
+$$
+
+在五点超参网格 $(\beta, \gamma) \in \{(0.50, 1.10),\, (0.50, 1.50),\, (0.75, 1.10),\, (0.75, 1.50),\, (0.75, 2.20)\}$ 上生成候选向量，去除近似重复向量（ $\mathrm{rtol} = \mathrm{atol} = 10^{-3}$ ）并仅保留满足 $\max_j s_j > 1.05$ 的有效候选构成集合 $\mathcal{S}$ 。
+
+**第 3 步——全 MLP 闭环量化仿真与上下游联合校准选优（`apply_swiglu_balancing`）**：基于上游采集的 MLP 原始输入样本库 $\mathbf{X} \in \mathbb{R}^{T \times d_{\mathrm{in}}}$ （及其流式峰值 $a_{\max,\mathrm{gu}}$ ），首先严格对齐硬件 BF16 中间舍入计算精确的参考 MLP 输出：
+
+$$
+[\mathbf{G}_{\mathrm{ref}},\, \mathbf{U}_{\mathrm{ref}}] = \mathrm{BF16}\bigl(\mathbf{X}\mathbf{W}_{\mathrm{gu}}^\top + \mathbf{1}_T \mathbf{b}_{\mathrm{gu}}^\top\bigr), \quad \mathbf{H}_{\mathrm{ref}} = \mathrm{BF16}\bigl(\mathrm{SiLU}(\mathbf{G}_{\mathrm{ref}}) \odot \mathbf{U}_{\mathrm{ref}}\bigr), \quad \mathbf{Y}_{\mathrm{MLP}}^{\mathrm{BF16}} = \mathbf{H}_{\mathrm{ref}}\mathbf{W}_{\mathrm{dn}}^\top + \mathbf{1}_T \mathbf{b}_{\mathrm{dn}}^\top
+$$
+
+摒弃假想的 $\mathbf{H}_{\mathrm{raw}} \oslash \mathbf{s}^\top$ 近似，`apply_swiglu_balancing` 对未缩放基线 $\mathbf{s} = \mathbf{1}$ 与每一个候选 $\mathbf{s} \in \mathcal{S}$ 统一执行以下完整量化 MLP 闭环前向：
+
+**（3a）试量化上游 `gate_up`**：构造等价变换后的上游参数 $\widetilde{\mathbf{W}}_{\mathrm{gu}}(\mathbf{s}) = [\mathbf{W}_{\mathrm{gate}}^\top,\, (\mathrm{diag}(\mathbf{s})^{-1}\mathbf{W}_{\mathrm{up}})^\top]^\top$ 与 $\tilde{\mathbf{b}}_{\mathrm{gu}}(\mathbf{s}) = [\mathbf{b}_{\mathrm{gate}}^\top,\, (\mathbf{b}_{\mathrm{up}} \oslash \mathbf{s})^\top]^\top$ ，在 $(\widetilde{\mathbf{W}}_{\mathrm{gu}}(\mathbf{s}), \mathbf{X}, a_{\max,\mathrm{gu}})$ 上调用 `solve_layer` 求解上游 $(s_{w,\mathrm{gu}}^\star(\mathbf{s}),\, s_{a,\mathrm{gu}}^\star(\mathbf{s}))$ （对所有均衡候选 $\mathbf{s} \in \mathcal{S}$ 要求权重 $\mathrm{SQNR}\bigl(\widetilde{\mathbf{W}}_{\mathrm{gu}}(\mathbf{s}), \widehat{\mathbf{W}}_{\mathrm{gu}}(\mathbf{s})\bigr) \ge 30.8\text{ dB}$ ）。
+
+**（3b）重算真实量化 SwiGLU 隐层激活** $\widehat{\mathbf{H}}(\mathbf{s})$ （`_quantized_swiglu_hidden`，严格对齐融合 AscendC 核 `hf8_swiglu_static_quant` 将 BF16 Cube GEMM 输出转回 FP32 计算 $\mathrm{SiLU}(\mathrm{gate}) \odot \mathrm{up}$ 后直接量化的硬件算术）：
+
+$$
+[\widehat{\mathbf{G}}(\mathbf{s}),\, \widehat{\mathbf{U}}(\mathbf{s})] = \mathrm{BF16}\!\Bigl(\widehat{\mathbf{X}}\bigl(s_{a,\mathrm{gu}}^\star(\mathbf{s})\bigr)\widehat{\mathbf{W}}_{\mathrm{gu}}(\mathbf{s})^\top + \mathbf{1}_T \tilde{\mathbf{b}}_{\mathrm{gu}}(\mathbf{s})^\top\Bigr), \qquad \widehat{\mathbf{H}}(\mathbf{s}) = \mathrm{SiLU}\bigl(\widehat{\mathbf{G}}(\mathbf{s})\bigr) \odot \widehat{\mathbf{U}}(\mathbf{s})
+$$
+
+**（3c）直接在真实** $\widehat{\mathbf{H}}(\mathbf{s})$ **上以** $\mathbf{Y}_{\mathrm{MLP}}^{\mathrm{BF16}}$ **为目标校准下游 `down_proj`**：构造 $\widetilde{\mathbf{W}}_{\mathrm{dn}}(\mathbf{s}) = \mathbf{W}_{\mathrm{dn}}\mathrm{diag}(\mathbf{s})$ 并求解一维 MSE 权重缩放 $s_{w,\mathrm{dn}}^\star(\mathbf{s})$ （同样要求 $\mathbf{s} \in \mathcal{S}$ 满足权重 SQNR $\ge 30.8\text{ dB}$ ），取安全全局峰值 $\tilde{a}_{\max,\mathrm{dn}}(\mathbf{s}) = \max\bigl(\max_j (c_j / s_j),\, \lVert\widehat{\mathbf{H}}(\mathbf{s})\rVert_{\max}\bigr)$ ，直接最小化整块 MLP 输出误差求解 `down_proj` 的静态 `act_scale`：
+
+$$
+s_{a,\mathrm{dn}}^\star(\mathbf{s}) = \arg\min_{s_a \in \mathcal{G}_a(\widehat{\mathbf{H}}(\mathbf{s}),\, \tilde{a}_{\max,\mathrm{dn}}(\mathbf{s}))} L_{\mathrm{rel}}\!\Bigl(\mathbf{Y}_{\mathrm{MLP}}^{\mathrm{BF16}},\; \widehat{\mathbf{H}}(\mathbf{s}; s_a)\widehat{\mathbf{W}}_{\mathrm{dn}}(\mathbf{s})^\top + \mathbf{1}_T \mathbf{b}_{\mathrm{dn}}^\top\Bigr)
+$$
+
+**（3d）基于整块 MLP 总误差严格下降判据选优**：记 $\mathcal{S}_{\mathrm{valid}} \subseteq \mathcal{S}$ 为上下游两块权重均满足 SQNR $\ge 30.8\text{ dB}$ 的可行候选子集，计算整块量化 MLP 输出 $\widehat{\mathbf{Y}}_{\mathrm{MLP}}(\mathbf{s}) = \widehat{\mathbf{H}}\bigl(\mathbf{s}; s_{a,\mathrm{dn}}^\star(\mathbf{s})\bigr)\widehat{\mathbf{W}}_{\mathrm{dn}}(\mathbf{s})^\top + \mathbf{1}_T \mathbf{b}_{\mathrm{dn}}^\top$ ，并按以下闭环目标做最终决策：
+
+$$
+\begin{aligned}
+\mathbf{s}_{\mathrm{cand}}^\star &= \arg\min_{\mathbf{s} \in \mathcal{S}_{\mathrm{valid}}} L_{\mathrm{rel}}\!\bigl(\mathbf{Y}_{\mathrm{MLP}}^{\mathrm{BF16}},\, \widehat{\mathbf{Y}}_{\mathrm{MLP}}(\mathbf{s})\bigr) \\
+\mathbf{s}^\star &= \begin{cases} \mathbf{s}_{\mathrm{cand}}^\star, & \mathcal{S}_{\mathrm{valid}} \neq \emptyset \;\text{ 且 }\; L_{\mathrm{rel}}\!\bigl(\mathbf{Y}_{\mathrm{MLP}}^{\mathrm{BF16}},\, \widehat{\mathbf{Y}}_{\mathrm{MLP}}(\mathbf{s}_{\mathrm{cand}}^\star)\bigr) < 0.99 \cdot L_{\mathrm{rel}}\!\bigl(\mathbf{Y}_{\mathrm{MLP}}^{\mathrm{BF16}},\, \widehat{\mathbf{Y}}_{\mathrm{MLP}}(\mathbf{1})\bigr) \\ \mathbf{1}, & \text{否则} \end{cases}
+\end{aligned}
+$$
+
+仅当最优候选 $\mathbf{s}_{\mathrm{cand}}^\star$ 相较未均衡基线 $\mathbf{s} = \mathbf{1}$ 使整块量化 MLP 相对损失严格降低至少 `1%` 时，才直接导出上下游联合校准解 $(\widehat{\mathbf{W}}_{\mathrm{gu}}(\mathbf{s}^\star), s_{w,\mathrm{gu}}^\star(\mathbf{s}^\star), s_{a,\mathrm{gu}}^\star(\mathbf{s}^\star))$ 与 $(\widehat{\mathbf{W}}_{\mathrm{dn}}(\mathbf{s}^\star), s_{w,\mathrm{dn}}^\star(\mathbf{s}^\star), s_{a,\mathrm{dn}}^\star(\mathbf{s}^\star))$ （含偏置层的 $\tilde{\mathbf{b}}_{\mathrm{gu}}(\mathbf{s}^\star)$ ）；若无正收益则保持 $\mathbf{s}^\star = \mathbf{1}$ 原权重及 `mlp.down` 自身的峰值分层样本库不变，交由独立 `solve_layer` 校准。全部寻优完全融合于 `tools/quantize_hifp8.py` 单一默认流程（零新增命令行参数），在线推理 **0.0 µs 额外耗时**、**0 行额外推理代码**，在 `WALL-OSS-0.5` 上优选激活 38 对 `(gate_up, down)`（`76` 个投影层），在 `WALL-OSS-1.0-Nano` 上优选激活 20 对（`40` 个投影层）。
 
 ## 4. 架构感知的注意力与混合线性注意力边界
 
@@ -87,43 +190,44 @@ $$
 
 ## 6. 实证精度评测
 
-### 6.1 逐块权重与激活 SQNR 对比
+### 6.1 逐块实际部署权重、激活与输出 SQNR 对比
 
-图 1 展示了 **WALL-OSS-0.5**（全部 418 个量化线性层）与 **WALL-OSS-1.0-Nano**（全部 296 个量化线性层）在留出 LIBERO 观测样本上的逐 Transformer 块权重与激活 SQNR，对比 `MXFP8 (1×128)` 与**带校准的逐张量静态 HiFP8**。
+图 1 展示了 **WALL-OSS-0.5**（全部 418 个量化线性层）与 **WALL-OSS-1.0-Nano**（全部 296 个量化线性层）在留出 LIBERO 观测样本上的逐 Transformer 块权重与激活 SQNR，对比 `MXFP8 (1×128)` 与**带校准的逐张量静态 HiFP8**。所有 HiFP8 指标均严格基于 **Loader 加载融合后实际送入 NPU 算子的运行时部署权重与缩放因子**统计（经核验 `WALL-OSS-1.0-Nano` 全部 72 个融合 QKV / GDN `qkv_z` 分片加载期二次量化次数为 `0`）。
 
 ![逐块权重与激活 SQNR 对比](assets/hifp8_sqnr_comparison.png)
 
 | 模型 | 阶段（层数） | 权重 SQNR：MXFP8 / HiFP8 | 激活 SQNR：MXFP8 / HiFP8 | 输出 SQNR：MXFP8 / HiFP8 |
 |---|---|---:|---:|---:|
-| WALL-OSS-0.5 | Vision（130） | 31.50 / **31.54 dB** | 31.53 / **31.75 dB** | — |
-| WALL-OSS-0.5 | VLM Prefill（144） | 31.51 / **31.52 dB** | 31.47 / 31.41 dB | — |
-| WALL-OSS-0.5 | Action Expert（144） | 31.50 / 30.23 dB | 31.49 / **31.62 dB** | — |
-| **WALL-OSS-0.5** | **全量化层（418）** | **31.51 / 31.08 dB** | **31.49 / 31.59 dB (+0.10)** | **32.42 / 31.87 dB** |
-| WALL-OSS-1.0-Nano | Vision（98） | 31.51 / **31.55 dB** | 31.48 / **31.55 dB** | — |
-| WALL-OSS-1.0-Nano | VLM Prefill（126） | 31.51 / **31.54 dB** | 31.45 / **31.64 dB** | — |
-| WALL-OSS-1.0-Nano | Action Expert（72） | 31.51 / 30.60 dB | 31.50 / **31.51 dB** | — |
-| **WALL-OSS-1.0-Nano** | **全量化层（296）** | **31.51 / 31.31 dB** | **31.47 / 31.58 dB (+0.11)** | **30.10 / 29.77 dB** |
+| WALL-OSS-0.5 | Vision（130） | 31.50 / **31.54 dB** | 31.53 / **31.76 dB** | 32.47 / **32.66 dB** |
+| WALL-OSS-0.5 | VLM Prefill（144） | 31.51 / **31.53 dB** | 31.47 / 31.40 dB | 31.03 / 31.00 dB |
+| WALL-OSS-0.5 | Action Expert（144） | 31.50 / **31.55 dB** | 31.49 / **31.63 dB** | 33.73 / **33.87 dB** |
+| **WALL-OSS-0.5** | **全量化层（418）** | **31.51 / 31.54 dB (+0.03)** | **31.49 / 31.59 dB (+0.10)** | **32.42 / 32.52 dB (+0.10)** |
+| WALL-OSS-1.0-Nano | Vision（98） | 31.51 / **31.55 dB** | 31.48 / **31.55 dB** | 30.77 / 30.74 dB |
+| WALL-OSS-1.0-Nano | VLM Prefill（126） | 31.51 / **31.54 dB** | 31.45 / **31.63 dB** | 30.07 / **30.19 dB** |
+| WALL-OSS-1.0-Nano | Action Expert（72） | 31.51 / **31.53 dB** | 31.50 / **31.53 dB** | 29.26 / **29.29 dB** |
+| **WALL-OSS-1.0-Nano** | **全量化层（296）** | **31.51 / 31.54 dB (+0.03)** | **31.47 / 31.58 dB (+0.11)** | **30.10 / 30.15 dB (+0.05)** |
 
 **图 1 揭示的核心结论**：
-- 在 Vision 与 VLM Prefill（含 GDN 与全注意力块）中，单标量逐张量 HiFP8 在**权重 SQNR**（`31.52–31.55 dB` vs `31.50–31.51 dB`）与**激活 SQNR**（`31.41–31.75 dB` vs `31.45–31.53 dB`）两项指标上均持平或超越 1×128 分块缩放的 MXFP8。
-- 在触发门控代数 SwiGLU 均衡的 Action Expert 块中，`gate_up` 缩放后的 `up` 半区以温和的 `0.9–1.3 dB` 权重 SQNR 代价换取了 `mlp.down` 极端激活尖峰的彻底消除——将 Action 激活 SQNR 抬升至超越 MXFP8（`0.5` 达 `31.62 dB`、`1.0-Nano` 达 `31.51 dB`），使两款模型的整体激活 SQNR 均领先 MXFP8（`+0.10 dB` 与 `+0.11 dB`）。
+- **单标量逐张量 HiFP8 在两款 VLA 架构上实现了权重 SQNR、激活 SQNR 与层输出 SQNR 三项指标同时超越 `1×128` 分块缩放 MXFP8**：`WALL-OSS-0.5` 上权重 `31.54` vs `31.51 dB`、激活 `31.59` vs `31.49 dB`、输出 `32.52` vs `32.42 dB`；`WALL-OSS-1.0-Nano` 上权重 `31.54` vs `31.51 dB`、激活 `31.58` vs `31.47 dB`、输出 `30.15` vs `30.10 dB`。
+- **运行时融合投影联合校准 + Loader `uint8` 零二次量化直拼**彻底消除了 `WALL-OSS-1.0-Nano` 上全部 72 个 QKV / GDN `qkv_z` 分片的加载期重编码损耗，使融合分片实际部署权重 SQNR 稳定在 `31.54 dB`（最低 `31.45 dB`，对比旧版 `s_max` 二次量化的平均 `29.92 dB` / 最低 `26.41 dB`），融合层输出 SQNR 提升 `+1.07 dB`（`30.59` vs `29.52 dB`）。
+- **上游尾数保护与全 MLP 闭环 SwiGLU 均衡**在彻底消除 `mlp.down` 极端激活尖峰（`WALL-OSS-0.5` 最差层激活 SQNR 下界从 `24.81 dB` 抬升 `+1.32 dB` 至 `26.13 dB`）的同时，剔除了由 `gate_proj` 主导尖峰但会损伤 `up_proj` 尾数的假阳性均衡，使 Action Expert 块实际部署权重 SQNR 保持在 `31.53–31.55 dB`。
 
 ### 6.2 40 条 LIBERO 轨迹开环动作精度
 
-图 2 在昇腾 950DT 上以固定逐请求初始噪声对比了 40 条 LIBERO 轨迹的端到端开环动作预测误差（针对 14-DoF 桌面双臂欧拉角进行周期解包），以 BF16 参考组合为基准。
+图 2 在昇腾 950DT 上以固定逐请求初始噪声与 DVPP 设备端图像预处理对比了 40 条 LIBERO 轨迹的端到端开环动作预测误差（针对 14-DoF 桌面双臂欧拉角进行周期解包），以 BF16 参考组合为基准。
 
 ![40 轨迹 LIBERO 开环动作精度对比](assets/hifp8_open_loop_comparison.png)
 
 | 模型 | 模式（量化阶段） | 原始 MAE | 解包 MAE | 解包 RMSE | 相对 L2 | 相对 BF16 余弦相似度 |
 |---|---|---:|---:|---:|---:|---:|
 | WALL-OSS-0.5 | MXFP8 (1×128, 仅 V+P) | 0.02859 | 0.00919 | 0.01592 | 0.01886 | 0.99982 |
-| WALL-OSS-0.5 | 带校准的逐张量静态 HiFP8（V+P+A） | **0.02127** | 0.01082 | 0.01793 | 0.02125 | **0.99978** |
+| WALL-OSS-0.5 | 带校准的逐张量静态 HiFP8（V+P+A） | **0.01997** | 0.01025 | 0.01687 | 0.01999 | **0.99980** |
 | WALL-OSS-1.0-Nano | MXFP8 (1×128, 仅 V+P) | 0.07753 | 0.04908 | 0.21775 | 0.21825 | 0.97599 |
-| WALL-OSS-1.0-Nano | 带校准的逐张量静态 HiFP8（V+P+A + Cube Attn） | 0.08211 | 0.05316 | 0.22589 | 0.22640 | **0.97406** |
+| WALL-OSS-1.0-Nano | 带校准的逐张量静态 HiFP8（V+P+A + Cube Attn） | 0.08459 | 0.05223 | 0.21957 | 0.22007 | **0.97561** |
 
 **图 2 揭示的核心结论**：
-- 在 **WALL-OSS-1.0-Nano** 上，尽管**带校准的逐张量静态 HiFP8** 量化了**全部三个阶段及 Prefill/Action Cube Attention**（而优化版 `MXFP8` 基线将整个 10 步动作专家与全部注意力保留在 BF16，并借助融合 LayerNorm 与激活核内的精确 FP32 累加达到 `0.04908` 解包 MAE / `0.97599` 余弦相似度），HiFP8 仍与 BF16 动作专家的 MXFP8 紧密对齐——解包 MAE 仅差 `0.0041`（`0.05316` vs `0.04908`）、余弦相似度仅差 `0.0019`（`0.97406` vs `0.97599`），同时平均激活 SQNR 领先 MXFP8（`31.58 dB` vs `31.47 dB`）并带来 `-14.6%` 端到端延迟降低与 `+16.9%` 闭环吞吐提升。
-- 在 **WALL-OSS-0.5** 上，全三阶段量化（包含 MXFP8 保留 BF16 的 5 步动作专家）的原始 MAE 低于 MXFP8（`0.02127` vs `0.02859`），解包 MAE 稳定控制在 `0.01082`（距 BF16 动作专家的 MXFP8 `0.00919` 仅差 `0.0016`），并在全部 40 条轨迹上保持 **`0.99978` 余弦相似度**（零慢速回退、零热身后图捕获、Eager 与图重放逐比特一致 `0.0`）。
+- 在 **WALL-OSS-1.0-Nano** 上，尽管**带校准的逐张量静态 HiFP8** 量化了**全部三个阶段及 Prefill/Action Cube Attention**（而优化版 `MXFP8` 基线将整个 10 步动作专家与全部注意力保留在 BF16，解包 MAE `0.04908` / RMSE `0.21775` / 余弦 `0.97599`），融合 QKV / GDN `qkv_z` 联合共享缩放校准与全 MLP 闭环 SwiGLU 均衡使全阶段 HiFP8 与保留 BF16 动作专家的 MXFP8 几乎重合——解包 MAE 仅差 `0.0031`（`0.05223` vs `0.04908`）、**解包 RMSE 仅差 `0.0018`（`0.21957` vs `0.21775`）**、**余弦相似度仅差 `0.00038`（`0.97561` vs `0.97599`）**，同时权重、激活与输出 SQNR 全面领先 MXFP8，并带来 `-14.6%` 端到端延迟降低与 `+16.9%` 闭环吞吐提升。
+- 在 **WALL-OSS-0.5** 上，全三阶段量化（包含 MXFP8 保留 BF16 的 5 步动作专家）的**原始 MAE 较 MXFP8 低 `30.2%`（`0.01997` vs `0.02859`）**，解包 MAE 收敛至 **`0.01025`**（距 BF16 动作专家的 MXFP8 `0.00919` 仅差 `0.0011`）、解包 RMSE 降至 **`0.01687`**（vs `0.01592`），并在全部 40 条轨迹上取得 **`0.99980` 余弦相似度**（零慢速回退、零热身后图捕获、Eager 与图重放逐比特一致 `0.0`）。
 
 ## 7. 性能、闭环机群容量与 msprof 硬件拆解
 
@@ -160,4 +264,4 @@ $$
 
 ## 8. 总结
 
-**带校准的逐张量静态 HiFP8**（`quantization="hifp8"`）在昇腾 950DT（CANN 9.3.0）上证明：结合变精度余量输出 MSE 静态校准、零推理开销的代数 SwiGLU 均衡、架构感知的注意力边界以及 23 个融合 TileLang/AscendC 核，可在单标量逐张量量化框架下取得领先的激活 SQNR、可靠的全三阶段开环精度，并相对深度优化的 `MXFP8 (1×128)` 基线持续取得端到端延迟（`-6.3%` 至 `-14.6%`）与闭环吞吐（`+16.9%` 至 `+17.2%`）优势（相对 `BF16` 延迟降 `-24.1%` 至 `-32.8%`、吞吐升 `+40.2%` 至 `+75.4%`），同时保持代码实现简洁且与 CUDA/NV 路径完全隔离。部署与校准命令请见 [昇腾 950DT HiFP8 指南](hifp8.zh-CN.md) 与 [昇腾 950DT 使用指南](ascend950dt.zh-CN.md)。
+**带校准的逐张量静态 HiFP8**（`quantization="hifp8"`）在昇腾 950DT（CANN 9.3.0）上证明：结合运行时融合投影联合共享缩放校准、Loader `uint8` 零二次量化直拼、变精度余量输出 MSE 静态激活校准、上游尾数保护的全 MLP 闭环 SwiGLU 均衡、架构感知的注意力边界以及 23 个融合 TileLang/AscendC 核，可在单标量逐张量量化框架下取得全面领先 `MXFP8 (1×128)` 的实际部署权重、激活与输出 SQNR，在全三阶段量化下保持优异开环保真度（相对 BF16 余弦相似度达 `0.99980` 与 `0.97561`），并持续取得端到端延迟（`-6.3%` 至 `-14.6%`）与闭环吞吐（`+16.9%` 至 `+17.2%`）优势（相对 `BF16` 延迟降 `-24.1%` 至 `-32.8%`、吞吐升 `+40.2%` 至 `+75.4%`），同时保持代码实现简洁且与 CUDA/NV 路径完全隔离。部署与校准命令请见 [昇腾 950DT HiFP8 指南](hifp8.zh-CN.md) 与 [昇腾 950DT 使用指南](ascend950dt.zh-CN.md)。

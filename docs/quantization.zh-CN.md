@@ -105,7 +105,7 @@ WALL-OSS-1.0-Nano 的各阶段不经线性层，直接调用 xcompute GEMM 系�
 
 HiFloat8（`HiF8`）是昇腾 950DT（`arch35`）原生支持的渐缩 8 位浮点格式。`xinfer/ops/reference/hifloat8.py` 中的 torch 参考实现定义了其 1 位符号、Huffman 编码点/指数/尾数布局（256 项硬件精确 LUT，半值远离零舍入）：
 - **元素**：动态范围覆盖至 `±32768`，在高密度核心区间 `[0.0625, 16]`（`2^-4` 至 `2^4`）提供 `3-bit` 尾数精度，在 `[1/256, 0.0625)` 和 `(16, 256]` 提供 `2-bit` 尾数，外侧长尾为 `1-bit` / `0-bit`（`max_normal = 32768`，`amax/16` 缩放对应 `quant_max = 16.0`）。
-- **缩放因子**：单一逐张量 FP32 缩放因子（`weight_scale` / `act_scale`），零分块缩放元字节开销。离线静态校准工具（`tools/quantize_hifp8.py`）结合 1D MSE 权重缩放、变精度余量平衡 Output-MSE 静态激活缩放（`s >= act_amax / 128`）与门控代数 SwiGLU `up_proj`/`down_proj` 通道均衡；详见 [HiFP8 指南](hifp8.zh-CN.md)与[昇腾 950DT HiFP8 技术报告](ascend950dt_hifp8_report.zh-CN.md)。
+- **缩放因子**：单一逐张量 FP32 缩放因子（`weight_scale` / `act_scale`），零分块缩放元字节开销。离线静态校准工具（`tools/quantize_hifp8.py`）结合 1D MSE 权重缩放、运行时融合 QKV / GDN `qkv_z` 投影联合共享缩放校准（配合 `xinfer/loader/hifp8.py` 无二次量化 `uint8` 直拼重排）、变精度余量平衡 Output-MSE 静态激活缩放（`s >= act_amax / 128`）与上游尾数保护的全 MLP 闭环 SwiGLU `up_proj`/`down_proj` 通道均衡；详见 [HiFP8 指南](hifp8.zh-CN.md)与[昇腾 950DT HiFP8 技术报告](ascend950dt_hifp8_report.zh-CN.md)。
 
 ## 后端
 
@@ -117,6 +117,6 @@ PyTorch 提供 MXFP8、NVFP4 和 HiFloat8 的参考算子。在 CUDA（SM120）�
 |---|---|
 | `tests/unit/test_mxfp8.py` | 参考格式、误差界和融合参考实现（CPU）；可融合形式：BF16 与 eager 组合逐位一致，MXFP8 贴近 BF16（CPU） |
 | `tests/unit/test_nvfp4.py` | 参考格式对照手算的编码和缩放因子、MSE 缩放值搜索、融合参考实现、GEMM epilogue（CPU）；`nvfp4` 和 `nvfp4_mse` 层及其可融合形式（CPU）；GEMM 系列形式对照其定义（CPU）；参考 GEMM 对比 `torch._scaled_mm` NVFP4，即 Wall-X 服务在没有 CUTLASS kernel 的形状上所用的 GEMM（GPU，sm100 或更新）；xcompute 的 NVFP4 算子在 WALL-OSS-1.0-Nano 的形状上对照参考实现（GPU） |
-| `tests/unit/test_hifp8.py`、`tests/unit/test_quantize_hifp8.py`、`tests/ascend/hifp8/` | HiFloat8 编解码参考与往返精度、变精度余量 Output-MSE 与代数 SwiGLU 通道均衡、`quantization_config.json` v1 导出，以及昇腾 `hifp8` 算子核与小模型契约（CPU/NPU） |
+| `tests/unit/test_hifp8.py`、`tests/unit/test_quantize_hifp8.py`、`tests/ascend/hifp8/` | HiFloat8 编解码参考与往返精度、运行时融合投影联合缩放校准与无损 `uint8` 加载重排、变精度余量 Output-MSE 与全 MLP 闭环 SwiGLU 通道均衡、`quantization_config.json` v1 导出，以及昇腾 `hifp8` 算子核与小模型契约（CPU/NPU） |
 
 量化改动按[精度](precision.zh-CN.md)中的方式检查：与参考组合的一致性、LIBERO SQNR/开环评测，以及内部精度门禁。

@@ -127,7 +127,7 @@ scale or element.
 
 HiFloat8 (`HiF8`) is a tapered 8-bit floating-point format supported natively on Ascend 950DT (`arch35`). The torch reference in `xinfer/ops/reference/hifloat8.py` defines its 1-sign, Huffman-encoded dot/exponent/mantissa layout (256-entry silicon-exact LUT, round-half-away-from-zero):
 - **Elements**: Dynamic range up to `±32768`, with `3-bit` mantissa precision across the high-density core `[0.0625, 16]` (`2^-4` to `2^4`), `2-bit` mantissa in `[1/256, 0.0625)` and `(16, 256]`, and `1-bit` / `0-bit` mantissa in the outer tails (`max_normal = 32768`, `quant_max = 16.0` for `amax/16` scaling).
-- **Scales**: Single per-tensor FP32 scale (`weight_scale` / `act_scale`), zero block-scale memory overhead. Offline static calibration (`tools/quantize_hifp8.py`) combines 1D MSE weight scaling, tapered-headroom balanced Output-MSE static `act_scale` optimization (`s >= act_amax / 128`), and gated algebraic SwiGLU `up_proj`/`down_proj` channel balancing; see [HiFP8](hifp8.md) and the [Ascend 950DT HiFP8 report](ascend950dt_hifp8_report.md).
+- **Scales**: Single per-tensor FP32 scale (`weight_scale` / `act_scale`), zero block-scale memory overhead. Offline static calibration (`tools/quantize_hifp8.py`) combines 1D MSE weight scaling, joint shared-scale calibration across runtime-fused QKV / GDN `qkv_z` projections (paired with lossless `uint8` permutation in `xinfer/loader/hifp8.py`), tapered-headroom balanced Output-MSE static `act_scale` optimization (`s >= act_amax / 128`), and upstream-protected closed-loop full-MLP SwiGLU `up_proj`/`down_proj` channel balancing; see [HiFP8](hifp8.md) and the [Ascend 950DT HiFP8 report](ascend950dt_hifp8_report.md).
 
 ## Backends
 
@@ -139,6 +139,6 @@ PyTorch provides reference operators for MXFP8, NVFP4, and HiFloat8. On CUDA (SM
 |---|---|
 | `tests/unit/test_mxfp8.py` | reference format, error bounds and fused references (CPU); fusable forms: BF16 equals the eager composition bitwise, MXFP8 tracks BF16 (CPU) |
 | `tests/unit/test_nvfp4.py` | reference format against hand-computed codes and scales, MSE scale search, fused references, GEMM epilogues (CPU); `nvfp4` and `nvfp4_mse` layers and their fusable forms (CPU); the GEMM-family forms against their definitions (CPU); reference GEMM vs `torch._scaled_mm` NVFP4, the GEMM the Wall-X service ran for the shapes without a CUTLASS kernel (GPU, sm100 or newer); xcompute's NVFP4 operators against the references at WALL-OSS-1.0-Nano's shapes (GPU) |
-| `tests/unit/test_hifp8.py`, `tests/unit/test_quantize_hifp8.py`, `tests/ascend/hifp8/` | HiFloat8 encode/decode reference and roundtrip precision, tapered-headroom Output-MSE & algebraic SwiGLU balancing, `quantization_config.json` v1 export, and Ascend `hifp8` kernel & tiny-model contracts (CPU/NPU) |
+| `tests/unit/test_hifp8.py`, `tests/unit/test_quantize_hifp8.py`, `tests/ascend/hifp8/` | HiFloat8 encode/decode reference and roundtrip precision, joint fused-projection scale calibration and lossless `uint8` loader permutation, tapered-headroom Output-MSE & closed-loop full-MLP SwiGLU balancing, `quantization_config.json` v1 export, and Ascend `hifp8` kernel & tiny-model contracts (CPU/NPU) |
 
 Quantization changes are checked as in [precision](precision.md): agreement with the reference composition, LIBERO SQNR/open-loop checks, and the internal precision gate.
