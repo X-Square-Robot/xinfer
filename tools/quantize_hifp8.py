@@ -50,11 +50,17 @@ MIN_SCALE = 1e-12
 def _quantize_tensor(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     """Encode ``x`` into HiFloat8 ``uint8`` via CANN ``torch_npu.npu_quantize`` on NPU or CPU LUT."""
     if x.device.type == "npu" and torch_npu is not None and callable(getattr(torch_npu, "npu_quantize", None)):
-        safe_s = torch.where(scale > 0, scale, torch.ones_like(scale)).to(device=x.device, dtype=torch.float32)
-        return torch_npu.npu_quantize(
-            x.to(torch.bfloat16), safe_s, None, torch_npu.hifloat8, -1, True
+        if scale.numel() != 1:
+            raise ValueError(f"hifloat8 per_tensor=True expects a scalar scale, got shape {tuple(scale.shape)}")
+        s32 = scale.to(device=x.device, dtype=torch.float32).reshape(1)
+        pos = s32 > 0
+        x_in = x if x.dtype in (torch.float32, torch.bfloat16, torch.float16) else x.to(torch.float32)
+        q = torch_npu.npu_quantize(
+            x_in, torch.where(pos, s32, torch.ones_like(s32)), None, torch_npu.hifloat8, -1, True
         ).view(torch.uint8)
-    return hf8_ref.quantize_values(x, scale=scale, per_tensor=True)[0]
+        q = torch.where(pos, q, torch.zeros_like(q))
+        return torch.where(torch.isnan(x_in), torch.full_like(q, 0x80), q)
+    return hf8_ref.quantize_values(x.to(torch.float32), scale=scale, per_tensor=True)[0]
 
 
 def _sqnr_db(ref: torch.Tensor, approx: torch.Tensor) -> float:
@@ -395,7 +401,7 @@ def apply_swiglu_balancing(
         h_ch_cpu = best_h_hat.detach().abs().amax(dim=0).cpu()
         st.act_chan_amax = torch.maximum(st.act_chan_amax / s_cpu, h_ch_cpu)
         st.act_amax = float(st.act_chan_amax.amax().item())
-        st.samples = [best_h_hat.detach().cpu().to(raw_s.dtype)]
+        st.samples = [best_h_hat.detach().cpu()]
         st.sampled_tokens = int(best_h_hat.shape[0])
         overrides[gu_name] = (best_gu_w, "gate_up", best_s)
         overrides[dn_name] = (best_dn_w, "down", best_s)

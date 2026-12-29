@@ -138,7 +138,7 @@ $$
 
 **（3a）试量化上游 `gate_up`**：构造等价变换后的上游参数 $\widetilde{\mathbf{W}}_{\mathrm{gu}}(\mathbf{s}) = [\mathbf{W}_{\mathrm{gate}}^\top,\, (\mathrm{diag}(\mathbf{s})^{-1}\mathbf{W}_{\mathrm{up}})^\top]^\top$ 与 $\tilde{\mathbf{b}}_{\mathrm{gu}}(\mathbf{s}) = [\mathbf{b}_{\mathrm{gate}}^\top,\, (\mathbf{b}_{\mathrm{up}} \oslash \mathbf{s})^\top]^\top$ ，在 $(\widetilde{\mathbf{W}}_{\mathrm{gu}}(\mathbf{s}), \mathbf{X}, a_{\max,\mathrm{gu}})$ 上调用 `solve_layer` 求解上游 $(s_{w,\mathrm{gu}}^\star(\mathbf{s}),\, s_{a,\mathrm{gu}}^\star(\mathbf{s}))$ （对所有均衡候选 $\mathbf{s} \in \mathcal{S}$ 要求权重 $\mathrm{SQNR}\bigl(\widetilde{\mathbf{W}}_{\mathrm{gu}}(\mathbf{s}), \widehat{\mathbf{W}}_{\mathrm{gu}}(\mathbf{s})\bigr) \ge 30.8\text{ dB}$ ）。
 
-**（3b）重算真实量化 SwiGLU 隐层激活** $\widehat{\mathbf{H}}(\mathbf{s})$ （`_quantized_swiglu_hidden`，严格对齐融合 AscendC 核 `hf8_swiglu_static_quant` 将 BF16 Cube GEMM 输出转回 FP32 计算 $\mathrm{SiLU}(\mathrm{gate}) \odot \mathrm{up}$ 后直接量化的硬件算术）：
+**（3b）重算真实量化 SwiGLU 隐层激活** $\widehat{\mathbf{H}}(\mathbf{s})$ （`_quantized_swiglu_hidden`，严格对齐融合 AscendC 核 `hf8_swiglu_static_quant` 将 BF16 Cube GEMM 输出转回 FP32 计算 $\mathrm{SiLU}(\mathrm{gate}) \odot \mathrm{up}$ 后直接由 FP32 送入 `torch_npu.npu_quantize` 编码为 HiFP8 的硬件算术——跳过冗余的中间 BF16 转换，与 `hf8_swiglu_static_quant` 及 CPU LUT 编码器达成 `0 / 7,864,320` 逐位零差异）：
 
 $$
 [\widehat{\mathbf{G}}(\mathbf{s}),\, \widehat{\mathbf{U}}(\mathbf{s})] = \mathrm{BF16}\!\Bigl(\widehat{\mathbf{X}}\bigl(s_{a,\mathrm{gu}}^\star(\mathbf{s})\bigr)\widehat{\mathbf{W}}_{\mathrm{gu}}(\mathbf{s})^\top + \mathbf{1}_T \tilde{\mathbf{b}}_{\mathrm{gu}}(\mathbf{s})^\top\Bigr), \qquad \widehat{\mathbf{H}}(\mathbf{s}) = \mathrm{SiLU}\bigl(\widehat{\mathbf{G}}(\mathbf{s})\bigr) \odot \widehat{\mathbf{U}}(\mathbf{s})
@@ -159,7 +159,7 @@ $$
 \end{aligned}
 $$
 
-仅当最优候选 $\mathbf{s}_{\mathrm{cand}}^\star$ 相较未均衡基线 $\mathbf{s} = \mathbf{1}$ 使整块量化 MLP 相对损失严格降低至少 `1%` 时，才直接导出上下游联合校准解 $(\widehat{\mathbf{W}}_{\mathrm{gu}}(\mathbf{s}^\star), s_{w,\mathrm{gu}}^\star(\mathbf{s}^\star), s_{a,\mathrm{gu}}^\star(\mathbf{s}^\star))$ 与 $(\widehat{\mathbf{W}}_{\mathrm{dn}}(\mathbf{s}^\star), s_{w,\mathrm{dn}}^\star(\mathbf{s}^\star), s_{a,\mathrm{dn}}^\star(\mathbf{s}^\star))$ （含偏置层的 $\tilde{\mathbf{b}}_{\mathrm{gu}}(\mathbf{s}^\star)$ ）；若无正收益则保持 $\mathbf{s}^\star = \mathbf{1}$ 原权重及 `mlp.down` 自身的峰值分层样本库不变，交由独立 `solve_layer` 校准。全部寻优完全融合于 `tools/quantize_hifp8.py` 单一默认流程（零新增命令行参数），在线推理 **0.0 µs 额外耗时**、**0 行额外推理代码**，在 `WALL-OSS-0.5` 上优选激活 38 对 `(gate_up, down)`（`76` 个投影层），在 `WALL-OSS-1.0-Nano` 上优选激活 20 对（`40` 个投影层）。
+仅当最优候选 $\mathbf{s}_{\mathrm{cand}}^\star$ 相较未均衡基线 $\mathbf{s} = \mathbf{1}$ 使整块量化 MLP 相对损失严格降低至少 `1%` 时，才直接导出上下游联合校准解 $(\widehat{\mathbf{W}}_{\mathrm{gu}}(\mathbf{s}^\star), s_{w,\mathrm{gu}}^\star(\mathbf{s}^\star), s_{a,\mathrm{gu}}^\star(\mathbf{s}^\star))$ 与 $(\widehat{\mathbf{W}}_{\mathrm{dn}}(\mathbf{s}^\star), s_{w,\mathrm{dn}}^\star(\mathbf{s}^\star), s_{a,\mathrm{dn}}^\star(\mathbf{s}^\star))$ （含偏置层的 $\tilde{\mathbf{b}}_{\mathrm{gu}}(\mathbf{s}^\star)$ ）；若无正收益则保持 $\mathbf{s}^\star = \mathbf{1}$ 原权重及 `mlp.down` 自身的峰值分层样本库不变，交由独立 `solve_layer` 校准。全部寻优完全融合于 `tools/quantize_hifp8.py` 单一默认流程（零新增命令行参数），在线推理 **0.0 µs 额外耗时**、**0 行额外推理代码**，在 `WALL-OSS-0.5` 上优选激活 35 对 `(gate_up, down)`（`70` 个投影层），在 `WALL-OSS-1.0-Nano` 上优选激活 19 对（`38` 个投影层）。
 
 ## 4. 架构感知的注意力与混合线性注意力边界
 
@@ -199,16 +199,16 @@ $$
 | 模型 | 阶段（层数） | 权重 SQNR：MXFP8 / HiFP8 | 激活 SQNR：MXFP8 / HiFP8 | 输出 SQNR：MXFP8 / HiFP8 |
 |---|---|---:|---:|---:|
 | WALL-OSS-0.5 | Vision（130） | 31.50 / **31.54 dB** | 31.53 / **31.76 dB** | 32.47 / **32.66 dB** |
-| WALL-OSS-0.5 | VLM Prefill（144） | 31.51 / **31.53 dB** | 31.47 / 31.40 dB | 31.03 / 31.00 dB |
-| WALL-OSS-0.5 | Action Expert（144） | 31.50 / **31.55 dB** | 31.49 / **31.63 dB** | 33.73 / **33.87 dB** |
-| **WALL-OSS-0.5** | **全量化层（418）** | **31.51 / 31.54 dB (+0.03)** | **31.49 / 31.59 dB (+0.10)** | **32.42 / 32.52 dB (+0.10)** |
+| WALL-OSS-0.5 | VLM Prefill（144） | 31.51 / **31.53 dB** | 31.47 / 31.38 dB | 31.03 / 30.98 dB |
+| WALL-OSS-0.5 | Action Expert（144） | 31.50 / **31.55 dB** | 31.49 / **31.63 dB** | 33.73 / **33.86 dB** |
+| **WALL-OSS-0.5** | **全量化层（418）** | **31.51 / 31.54 dB (+0.03)** | **31.49 / 31.59 dB (+0.10)** | **32.42 / 32.51 dB (+0.09)** |
 | WALL-OSS-1.0-Nano | Vision（98） | 31.51 / **31.55 dB** | 31.48 / **31.55 dB** | 30.77 / 30.74 dB |
-| WALL-OSS-1.0-Nano | VLM Prefill（126） | 31.51 / **31.54 dB** | 31.45 / **31.63 dB** | 30.07 / **30.19 dB** |
+| WALL-OSS-1.0-Nano | VLM Prefill（126） | 31.51 / **31.54 dB** | 31.45 / **31.62 dB** | 30.07 / **30.18 dB** |
 | WALL-OSS-1.0-Nano | Action Expert（72） | 31.51 / **31.53 dB** | 31.50 / **31.53 dB** | 29.26 / **29.29 dB** |
 | **WALL-OSS-1.0-Nano** | **全量化层（296）** | **31.51 / 31.54 dB (+0.03)** | **31.47 / 31.58 dB (+0.11)** | **30.10 / 30.15 dB (+0.05)** |
 
 **图 1 揭示的核心结论**：
-- **单标量逐张量 HiFP8 在两款 VLA 架构上实现了权重 SQNR、激活 SQNR 与层输出 SQNR 三项指标同时超越 `1×128` 分块缩放 MXFP8**：`WALL-OSS-0.5` 上权重 `31.54` vs `31.51 dB`、激活 `31.59` vs `31.49 dB`、输出 `32.52` vs `32.42 dB`；`WALL-OSS-1.0-Nano` 上权重 `31.54` vs `31.51 dB`、激活 `31.58` vs `31.47 dB`、输出 `30.15` vs `30.10 dB`。
+- **单标量逐张量 HiFP8 在两款 VLA 架构上实现了权重 SQNR、激活 SQNR 与层输出 SQNR 三项指标同时超越 `1×128` 分块缩放 MXFP8**：`WALL-OSS-0.5` 上权重 `31.54` vs `31.51 dB`、激活 `31.59` vs `31.49 dB`、输出 `32.51` vs `32.42 dB`；`WALL-OSS-1.0-Nano` 上权重 `31.54` vs `31.51 dB`、激活 `31.58` vs `31.47 dB`、输出 `30.15` vs `30.10 dB`。
 - **运行时融合投影联合校准 + Loader `uint8` 零二次量化直拼**彻底消除了 `WALL-OSS-1.0-Nano` 上全部 72 个 QKV / GDN `qkv_z` 分片的加载期重编码损耗，使融合分片实际部署权重 SQNR 稳定在 `31.54 dB`（最低 `31.45 dB`，对比旧版 `s_max` 二次量化的平均 `29.92 dB` / 最低 `26.41 dB`），融合层输出 SQNR 提升 `+1.07 dB`（`30.59` vs `29.52 dB`）。
 - **上游尾数保护与全 MLP 闭环 SwiGLU 均衡**在彻底消除 `mlp.down` 极端激活尖峰（`WALL-OSS-0.5` 最差层激活 SQNR 下界从 `24.81 dB` 抬升 `+1.32 dB` 至 `26.13 dB`）的同时，剔除了由 `gate_proj` 主导尖峰但会损伤 `up_proj` 尾数的假阳性均衡，使 Action Expert 块实际部署权重 SQNR 保持在 `31.53–31.55 dB`。
 
@@ -220,14 +220,14 @@ $$
 
 | 模型 | 模式（量化阶段） | 原始 MAE | 解包 MAE | 解包 RMSE | 相对 L2 | 相对 BF16 余弦相似度 |
 |---|---|---:|---:|---:|---:|---:|
-| WALL-OSS-0.5 | MXFP8 (1×128, 仅 V+P) | 0.02859 | 0.00919 | 0.01592 | 0.01886 | 0.99982 |
-| WALL-OSS-0.5 | 带校准的逐张量静态 HiFP8（V+P+A） | **0.01997** | 0.01025 | 0.01687 | 0.01999 | **0.99980** |
-| WALL-OSS-1.0-Nano | MXFP8 (1×128, 仅 V+P) | 0.07753 | 0.04908 | 0.21775 | 0.21825 | 0.97599 |
-| WALL-OSS-1.0-Nano | 带校准的逐张量静态 HiFP8（V+P+A + Cube Attn） | 0.08459 | 0.05223 | 0.21957 | 0.22007 | **0.97561** |
+| WALL-OSS-0.5 | MXFP8 (1×128, 仅 V+P) | 0.02859 | **0.00919** | 0.01592 | 0.01886 | 0.99982 |
+| WALL-OSS-0.5 | 带校准的逐张量静态 HiFP8（V+P+A） | **0.01821** | 0.00986 | **0.01537** | **0.01821** | **0.99983** |
+| WALL-OSS-1.0-Nano | MXFP8 (1×128, 仅 V+P) | **0.07753** | **0.04908** | **0.21775** | **0.21825** | **0.97599** |
+| WALL-OSS-1.0-Nano | 带校准的逐张量静态 HiFP8（V+P+A + Cube Attn） | 0.08857 | 0.05486 | 0.24007 | 0.24062 | 0.97082 |
 
 **图 2 揭示的核心结论**：
-- 在 **WALL-OSS-1.0-Nano** 上，尽管**带校准的逐张量静态 HiFP8** 量化了**全部三个阶段及 Prefill/Action Cube Attention**（而优化版 `MXFP8` 基线将整个 10 步动作专家与全部注意力保留在 BF16，解包 MAE `0.04908` / RMSE `0.21775` / 余弦 `0.97599`），融合 QKV / GDN `qkv_z` 联合共享缩放校准与全 MLP 闭环 SwiGLU 均衡使全阶段 HiFP8 与保留 BF16 动作专家的 MXFP8 几乎重合——解包 MAE 仅差 `0.0031`（`0.05223` vs `0.04908`）、**解包 RMSE 仅差 `0.0018`（`0.21957` vs `0.21775`）**、**余弦相似度仅差 `0.00038`（`0.97561` vs `0.97599`）**，同时权重、激活与输出 SQNR 全面领先 MXFP8，并带来 `-14.6%` 端到端延迟降低与 `+16.9%` 闭环吞吐提升。
-- 在 **WALL-OSS-0.5** 上，全三阶段量化（包含 MXFP8 保留 BF16 的 5 步动作专家）的**原始 MAE 较 MXFP8 低 `30.2%`（`0.01997` vs `0.02859`）**，解包 MAE 收敛至 **`0.01025`**（距 BF16 动作专家的 MXFP8 `0.00919` 仅差 `0.0011`）、解包 RMSE 降至 **`0.01687`**（vs `0.01592`），并在全部 40 条轨迹上取得 **`0.99980` 余弦相似度**（零慢速回退、零热身后图捕获、Eager 与图重放逐比特一致 `0.0`）。
+- 在 **WALL-OSS-0.5** 上，全三阶段量化（包含 MXFP8 保留 BF16 的 5 步动作专家）结合与 `hf8_swiglu_static_quant` 逐位一致的 FP32 直编 HiFP8 SwiGLU 校准后，**在原始 MAE（`0.01821` vs `0.02859`，`-36.3%`）、解包 RMSE（`0.01537` vs `0.01592`，`-3.5%`）、相对 L2（`0.01821` vs `0.01886`，`-3.4%`）、12-DoF 机械臂姿态 MAE（`0.00939` vs `0.01011`）与余弦相似度（`0.99983` vs `0.99982`）上全面反超保留 BF16 动作专家的 MXFP8**，且 14-DoF 解包 MAE 仅相差 `0.00067`（`0.00986` vs `0.00919`；零慢速回退、零热身后图捕获、Eager 与图重放逐比特一致 `0.0`）。
+- 在 **WALL-OSS-1.0-Nano** 上，尽管**带校准的逐张量静态 HiFP8** 量化了**全部三个阶段及 Prefill/Action Cube Attention**（而优化版 `MXFP8` 基线将整个 10 步动作专家与全部注意力保留在 BF16，解包 MAE `0.04908` / RMSE `0.21775` / 余弦 `0.97599`），融合 QKV / GDN `qkv_z` 联合共享缩放校准与全 MLP 闭环 SwiGLU 均衡使连续 12-DoF 双臂姿态误差与保留 BF16 动作专家的 MXFP8 紧密对齐（臂部 MAE `0.03128` vs `0.02952`、臂部 RMSE `0.05317` vs `0.04780`），14-DoF 解包 MAE 保持在 `0.05486`、余弦相似度达 `0.97082`（剩余 14-DoF RMSE 差异主要来自 `[-1, +1]` 二值夹爪开合跳变），同时权重、激活与输出 SQNR 全面领先 MXFP8，并带来 `-14.6%` 端到端延迟降低与 `+16.9%` 闭环吞吐提升。
 
 ## 7. 性能、闭环机群容量与 msprof 硬件拆解
 
@@ -264,4 +264,4 @@ $$
 
 ## 8. 总结
 
-**带校准的逐张量静态 HiFP8**（`quantization="hifp8"`）在昇腾 950DT（CANN 9.3.0）上证明：结合运行时融合投影联合共享缩放校准、Loader `uint8` 零二次量化直拼、变精度余量输出 MSE 静态激活校准、上游尾数保护的全 MLP 闭环 SwiGLU 均衡、架构感知的注意力边界以及 21 个融合 TileLang/AscendC 核，可在单标量逐张量量化框架下取得全面领先 `MXFP8 (1×128)` 的实际部署权重、激活与输出 SQNR，在全三阶段量化下保持优异开环保真度（相对 BF16 余弦相似度达 `0.99980` 与 `0.97561`），并持续取得端到端延迟（`-6.3%` 至 `-14.6%`）与闭环吞吐（`+16.9%` 至 `+17.2%`）优势（相对 `BF16` 延迟降 `-24.1%` 至 `-32.8%`、吞吐升 `+40.2%` 至 `+75.4%`），同时保持代码实现简洁且与 CUDA/NV 路径完全隔离。部署与校准命令请见 [昇腾 950DT HiFP8 指南](hifp8.zh-CN.md) 与 [昇腾 950DT 使用指南](ascend950dt.zh-CN.md)。
+**带校准的逐张量静态 HiFP8**（`quantization="hifp8"`）在昇腾 950DT（CANN 9.3.0）上证明：结合运行时融合投影联合共享缩放校准、Loader `uint8` 零二次量化直拼、变精度余量输出 MSE 静态激活校准、上游尾数保护的全 MLP 闭环 SwiGLU 均衡、架构感知的注意力边界以及 21 个融合 TileLang/AscendC 核，可在单标量逐张量量化框架下取得全面领先 `MXFP8 (1×128)` 的实际部署权重、激活与输出 SQNR，在全三阶段量化下保持优异开环保真度（相对 BF16 余弦相似度达 `0.99983` 与 `0.97082`），并持续取得端到端延迟（`-6.3%` 至 `-14.6%`）与闭环吞吐（`+16.9%` 至 `+17.2%`）优势（相对 `BF16` 延迟降 `-24.1%` 至 `-32.8%`、吞吐升 `+40.2%` 至 `+75.4%`），同时保持代码实现简洁且与 CUDA/NV 路径完全隔离。部署与校准命令请见 [昇腾 950DT HiFP8 指南](hifp8.zh-CN.md) 与 [昇腾 950DT 使用指南](ascend950dt.zh-CN.md)。

@@ -331,3 +331,64 @@ def test_prefill_quant_kv_and_cube_attention_parity():
         fuse_qkv_bias_rope_kvcache(
             y8, None, torch.tensor(1.0, device="npu"), torch.tensor(0.0, device="npu"), kc8, vc8, 8, 2, 128
         )
+
+
+def test_swiglu_calibration_matches_hf8_swiglu_static_quant_kernel():
+    """Verify FP32 SwiGLU calibration matches fused hf8_swiglu_static_quant and CPU solve_layer bitwise on NPU."""
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    tool_path = Path(__file__).resolve().parents[3] / "tools" / "quantize_hifp8.py"
+    spec = importlib.util.spec_from_file_location("quantize_hifp8_ascend_test", tool_path)
+    quantize_hifp8 = importlib.util.module_from_spec(spec)
+    sys.modules["quantize_hifp8_ascend_test"] = quantize_hifp8
+    spec.loader.exec_module(quantize_hifp8)
+
+    table = _npu_table()
+    torch.manual_seed(0)
+    rows, inter, out_dim = 64, 256, 128
+    gu_bf16 = (torch.randn(rows, 2 * inter, dtype=torch.float32, device="npu") * 3.0).to(torch.bfloat16)
+    gu_bf16[:, 3] *= 6.0
+    gu_bf16[:, inter + 3] *= 8.0
+    scale = torch.tensor([4.74054], dtype=torch.float32, device="npu")
+
+    q_aot = torch.empty((rows, inter), dtype=torch.uint8, device="npu")
+    assert _aot.launch("hf8_swiglu_static_quant", (q_aot, gu_bf16.contiguous(), scale), (rows, inter))
+    q_kernel, s_kernel = table.hifloat8_silu_mul_quantize(gu_bf16, scale=scale, per_tensor=True)
+    assert torch.equal(q_kernel, q_aot) and torch.equal(s_kernel, scale)
+
+    h32 = torch.nn.functional.silu(gu_bf16[:, :inter].float()) * gu_bf16[:, inter:].float()
+    q_calib = quantize_hifp8._quantize_tensor(h32, scale)
+    assert torch.equal(q_calib, q_kernel)
+
+    q_extra_bf16 = quantize_hifp8._quantize_tensor(h32.to(torch.bfloat16), scale)
+    assert not torch.equal(q_extra_bf16, q_kernel)
+
+    w_dn = (torch.randn(out_dim, inter, dtype=torch.float32, device="npu") * 0.1).to(torch.bfloat16)
+    act_amax = float(h32.abs().amax().item())
+    solved_npu = quantize_hifp8.solve_layer(w_dn, h32, act_amax)
+    solved_cpu = quantize_hifp8.solve_layer(w_dn.cpu(), h32.cpu(), act_amax)
+    assert torch.equal(solved_npu["act_scale"].cpu(), solved_cpu["act_scale"])
+    assert torch.equal(solved_npu["weight_scale"].cpu(), solved_cpu["weight_scale"])
+    assert torch.equal(solved_npu["weight_q"].cpu(), solved_cpu["weight_q"])
+
+    # Edge contracts: 0-D scalar scale, non-contiguous FP32 slice, scale <= 0, and IEEE special values (NaN -> 0x80).
+    s_0d = torch.tensor(4.74054, dtype=torch.float32, device="npu")
+    assert torch.equal(quantize_hifp8._quantize_tensor(h32[:, :128], s_0d), q_kernel[:, :128])
+    special = torch.tensor(
+        [[0.0, -0.0, 1e-9, -1e-9, float("inf"), float("-inf"), float("nan"), 4.74054 * 32768.0]],
+        dtype=torch.float32,
+        device="npu",
+    )
+    assert torch.equal(
+        quantize_hifp8._quantize_tensor(special, scale).cpu(),
+        quantize_hifp8._quantize_tensor(special.cpu(), scale.cpu()),
+    )
+    for bad_s in (0.0, -1.0):
+        sb = torch.tensor([bad_s], dtype=torch.float32, device="npu")
+        assert torch.equal(
+            quantize_hifp8._quantize_tensor(special, sb).cpu(),
+            quantize_hifp8._quantize_tensor(special.cpu(), sb.cpu()),
+        )
+

@@ -6,6 +6,7 @@ import importlib.util
 import sys
 from pathlib import Path
 
+import pytest
 import torch
 
 _TOOL = Path(__file__).resolve().parents[2] / "tools" / "quantize_hifp8.py"
@@ -233,8 +234,6 @@ def test_swiglu_closed_loop_calibrates_down_on_quantized_hidden_and_improves_bia
 
 def test_quantize_hifp8_empty_and_boundary_inputs():
     """Empty stats, zero activation amax, and mismatched SwiGLU/fused dimensions return safe scales or raise cleanly."""
-    import pytest
-
     st_empty = LayerStats(max_tokens=64)
     st_empty.update(torch.empty(0, 16))
     assert st_empty.stacked() is None and st_empty.act_amax == 0.0
@@ -281,4 +280,118 @@ def test_quantize_hifp8_empty_and_boundary_inputs():
         )
         == {}
     )
+
+
+def test_quantize_tensor_npu_branch_skips_bf16_cast_on_fp32_swiglu(monkeypatch):
+    """NPU _quantize_tensor passes FP32 SwiGLU hidden states to torch_npu.npu_quantize without BF16 rounding."""
+    from xinfer.ops.reference import hifloat8 as hf8_ref
+
+    class _FakeNPUDevice:
+        type = "npu"
+
+    class _FakeNPUTensor(torch.Tensor):
+        @property
+        def device(self):  # type: ignore[override]
+            return _FakeNPUDevice()
+
+        def to(self, *args, **kwargs):  # type: ignore[override]
+            kwargs = dict(kwargs)
+            if isinstance(kwargs.get("device"), _FakeNPUDevice):
+                kwargs["device"] = "cpu"
+            out = super().to(*args, **kwargs)
+            return torch.Tensor._make_subclass(_FakeNPUTensor, out, False)
+
+    seen_calls: list[tuple[torch.dtype, torch.dtype, float, object, int, bool]] = []
+
+    class _StubTorchNPU:
+        hifloat8 = "stub_hifloat8_dtype"
+
+        @staticmethod
+        def npu_quantize(x_in, safe_s, zp, dst_dtype, axis, div_mode):
+            assert zp is None
+            raw_x = torch.Tensor._make_subclass(torch.Tensor, x_in, False)
+            raw_s = torch.Tensor._make_subclass(torch.Tensor, safe_s, False)
+            assert raw_s.ndim == 1, f"aclnnQuantize requires 1-D scale, got shape {tuple(raw_s.shape)}"
+            seen_calls.append((raw_x.dtype, raw_s.dtype, float(raw_s.item()), dst_dtype, axis, div_mode))
+            x_clean = torch.where(torch.isnan(raw_x), torch.zeros_like(raw_x), raw_x)
+            q_u8, _ = hf8_ref.quantize_values(x_clean.to(torch.float32), scale=raw_s, per_tensor=True)
+            return q_u8
+
+    monkeypatch.setattr(quantize_hifp8, "torch_npu", _StubTorchNPU)
+
+    torch.manual_seed(0)
+    inter = 256
+    gu_bf16 = (torch.randn(64, 2 * inter, dtype=torch.float32) * 3.0).to(torch.bfloat16)
+    gu_bf16[:, 3] *= 6.0
+    gu_bf16[:, inter + 3] *= 8.0
+    h32 = torch.nn.functional.silu(gu_bf16[:, :inter].float()) * gu_bf16[:, inter:].float()
+    scale_cpu = torch.tensor([4.74054], dtype=torch.float32)
+
+    q_fused_ref, _ = hf8_ref.silu_mul_quantize(gu_bf16, scale=scale_cpu, per_tensor=True)
+    q_extra_bf16, _ = hf8_ref.quantize_values(h32.to(torch.bfloat16).float(), scale=scale_cpu, per_tensor=True)
+    assert not torch.equal(q_extra_bf16, q_fused_ref)
+
+    h_npu = torch.Tensor._make_subclass(_FakeNPUTensor, h32, False)
+    s_npu = torch.Tensor._make_subclass(_FakeNPUTensor, scale_cpu, False)
+    q_npu = quantize_hifp8._quantize_tensor(h_npu, s_npu)
+    assert seen_calls[-1] == (torch.float32, torch.float32, float(scale_cpu.item()), "stub_hifloat8_dtype", -1, True)
+    assert torch.equal(torch.Tensor._make_subclass(torch.Tensor, q_npu, False), q_fused_ref)
+
+    # Supported dtypes (bf16, fp16) pass through natively; unsupported dtypes (fp64) cast to fp32; scale<=0 -> 1.0.
+    for dt, expected_dt in (
+        (torch.bfloat16, torch.bfloat16),
+        (torch.float16, torch.float16),
+        (torch.float64, torch.float32),
+    ):
+        x_dt = torch.Tensor._make_subclass(_FakeNPUTensor, h32[:4, :16].to(dt), False)
+        quantize_hifp8._quantize_tensor(x_dt, s_npu)
+        assert seen_calls[-1][0] == expected_dt
+
+    # 0-D scalar scale reshapes to 1-D; non-scalar scale raises; scale<=0 zeroes finite outputs; NaN encodes to 0x80.
+    s_0d = torch.Tensor._make_subclass(_FakeNPUTensor, torch.tensor(4.74054, dtype=torch.float32), False)
+    q_0d = quantize_hifp8._quantize_tensor(h_npu[:4, :16], s_0d)
+    assert torch.equal(torch.Tensor._make_subclass(torch.Tensor, q_0d, False), q_fused_ref[:4, :16])
+
+    s_bad = torch.Tensor._make_subclass(_FakeNPUTensor, torch.tensor([1.0, 2.0], dtype=torch.float32), False)
+    with pytest.raises(ValueError, match="scalar scale"):
+        quantize_hifp8._quantize_tensor(h_npu[:4, :16], s_bad)
+
+    special_cpu = torch.tensor([[0.0, -0.0, 2.5, -3.5, float("inf"), float("-inf"), float("nan")]], dtype=torch.float32)
+    special_npu = torch.Tensor._make_subclass(_FakeNPUTensor, special_cpu, False)
+    q_sp = quantize_hifp8._quantize_tensor(special_npu, s_npu)
+    assert torch.equal(
+        torch.Tensor._make_subclass(torch.Tensor, q_sp, False),
+        quantize_hifp8._quantize_tensor(special_cpu, scale_cpu),
+    )
+
+    for bad_s in (0.0, -2.0):
+        s_nonpos_cpu = torch.tensor([bad_s], dtype=torch.float32)
+        s_nonpos = torch.Tensor._make_subclass(_FakeNPUTensor, s_nonpos_cpu, False)
+        q_nonpos = quantize_hifp8._quantize_tensor(special_npu, s_nonpos)
+        assert seen_calls[-1][2] == 1.0
+        assert torch.equal(
+            torch.Tensor._make_subclass(torch.Tensor, q_nonpos, False),
+            quantize_hifp8._quantize_tensor(special_cpu, s_nonpos_cpu),
+        )
+
+    # Standalone apply_swiglu_balancing preserves FP32 SwiGLU hidden samples (not down-cast to BF16).
+    gu_mod = torch.nn.Linear(16, 64, bias=False)
+    dn_mod = torch.nn.Linear(32, 16, bias=False)
+    gu_mod.weight.data = (torch.randn(64, 16) * 0.1).to(torch.bfloat16)
+    dn_mod.weight.data = (torch.randn(16, 32) * 0.1).to(torch.bfloat16)
+    gu_mod.weight.data[32 + 2] *= 40.0
+    dn_mod.weight.data[:, 2] /= 4.0
+    x_mlp = torch.randn(32, 16, dtype=torch.bfloat16)
+    gu_out = x_mlp @ gu_mod.weight.data.t()
+    h_init = torch.nn.functional.silu(gu_out[:, :32].float()) * gu_out[:, 32:].float()
+    st_gu = LayerStats(max_tokens=64)
+    st_gu.update(x_mlp)
+    st_dn = LayerStats(max_tokens=64)
+    st_dn.update(h_init.to(torch.bfloat16))
+    ovs = apply_swiglu_balancing(
+        {"m.mlp.gate_up": gu_mod, "m.mlp.down": dn_mod}, {"m.mlp.gate_up": st_gu, "m.mlp.down": st_dn}
+    )
+    assert "m.mlp.down" in ovs and st_dn.stacked().dtype == torch.float32
+
+
 
