@@ -201,3 +201,27 @@ def test_normalizer_requires_exact_key_and_shape(tmp_path, monkeypatch):
     monkeypatch.setattr(WallXQwen35, "from_checkpoint", classmethod(lambda cls, *a, **kw: fake_model))
     loaded = WallOSS10Nano.from_checkpoint(tmp_path, device="cpu")
     assert loaded.load_report.unused_keys == expected_unused
+
+
+def test_hf_assets_processor_subdir(tmp_path):
+    import json
+
+    from xinfer.models.wall_oss_1_0_nano.config import PROPRI_TOKEN_ID, WallOSS10NanoConfig
+    from xinfer.models.wall_oss_1_0_nano.processing import load_tokenizer
+
+    write_checkpoint(tmp_path)
+    assets_proc = tmp_path / "assets" / "processor"
+    assets_proc.mkdir(parents=True)
+    (tmp_path / "preprocessor_config.json").rename(assets_proc / "preprocessor_config.json")
+    cfg = WallOSS10NanoConfig.load(tmp_path)
+    assert cfg.action_norm.min.shape == (H, D) and cfg.state_norm.min.shape == (D,)
+
+    tokenizers = pytest.importorskip("tokenizers")
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+
+    tok = tokenizers.Tokenizer(WordLevel(vocab={f"<tok_{i}>": i for i in range(PROPRI_TOKEN_ID)}, unk_token="<tok_0>"))
+    tok.pre_tokenizer = Whitespace()
+    tok.save(str(assets_proc / "tokenizer.json"))
+    (assets_proc / "tokenizer_config.json").write_text(json.dumps({"added_tokens_decoder": {}}))
+    assert load_tokenizer(tmp_path, cfg).token_to_id("<|propri|>") == PROPRI_TOKEN_ID

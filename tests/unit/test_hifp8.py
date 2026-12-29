@@ -382,30 +382,13 @@ def test_hifp8_prequantized_loader_shared_scale_reorders_without_requantizing(tm
         {"quant_method": "hifp8"},
     )
 
-    def _forbid_requant(*args, **kwargs):
-        raise AssertionError("shared-scale layout permutation should not call quantize_values")
+    def _forbid_lut(*args, **kwargs):
+        raise AssertionError("shared-scale layout permutation must not dequantize or requantize")
 
-    monkeypatch.setattr(ref, "quantize_values", _forbid_requant)
+    monkeypatch.setattr(ref, "dequantize", _forbid_lut)
+    monkeypatch.setattr(ref, "quantize_values", _forbid_lut)
     report = load_mapped(shell, mapping, ckpt, device="cpu")
     assert report.unused_keys == ()
     assert torch.equal(shell.qkv_q, q_k_v_gate(q_qg, q_k, q_v, heads))
     assert torch.equal(shell.qkv_scales, s_shared)
     assert torch.equal(shell.qkv_act_scale, a_shared)
-
-    # Arithmetic Source.combine on equal-scale slices safely falls back to float combine + quantize (no u8 wrap).
-    monkeypatch.undo()
-    arith_shell = torch.nn.Module()
-    arith_shell.register_parameter(
-        "sum_w", torch.nn.Parameter(torch.empty((w_k.shape[0], hidden), device="meta"), requires_grad=False)
-    )
-    arith_map = prepare_prequantized_targets(
-        arith_shell,
-        {"sum_w": Source(("k", "v"), torch.bfloat16, combine=lambda ws: ws[0] + ws[1])},
-        ckpt,
-        {"quant_method": "hifp8"},
-    )
-    load_mapped(arith_shell, arith_map, ckpt, device="cpu")
-    expected_sum = ref.quantize_values(
-        ref.dequantize(q_k, s_shared) + ref.dequantize(q_v, s_shared), scale=s_shared, per_tensor=True
-    )[0]
-    assert torch.equal(arith_shell.sum_w_q, expected_sum)

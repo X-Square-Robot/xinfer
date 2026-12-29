@@ -53,8 +53,9 @@ PREFILL_STAGE_OPS_NVFP4 = ("gemm_epilogue", "zero_centered_rms_norm", "add_zero_
 VISION_STAGE_OPS_HIFLOAT8 = ("gemm_epilogue", "layer_norm_cast", "pos_embed_interp", "rot_pos", "segment_attention",
                              "hifloat8_quantize", "hifloat8_layer_norm_quantize", "hifloat8_qkv_rope_epilogue",
                              "hifloat8_gemm_epilogue")
-PREFILL_STAGE_OPS_HIFLOAT8 = ("qkv_norm_split", "rope_full", "gated_causal_attention", "gated_delta_net",
-                              "hifloat8_quantize", "hifloat8_zero_centered_rms_norm_quantize",
+PREFILL_STAGE_OPS_HIFLOAT8 = ("zero_centered_rms_norm", "add_zero_centered_rms_norm", "qkv_norm_split", "rope_full",
+                              "gated_causal_attention", "gated_delta_net", "hifloat8_quantize",
+                              "hifloat8_zero_centered_rms_norm_quantize",
                               "hifloat8_add_zero_centered_rms_norm_quantize", "hifloat8_gemm_epilogue",
                               "hifloat8_gemm_glu_quantize", "hifloat8_qkv_rope_epilogue")
 QUANT_METHODS = ("mxfp8", "nvfp4", "nvfp4_mse", "hifp8")  # the GEMM formats of a stage; None: BF16
@@ -170,47 +171,44 @@ class OptimizedVision(_FormatStage):
         x = x + ops.pos_embed_interp(self.pos_embed, grids, c.spatial_merge_size)
         angles = ops.rot_pos(self.inv_freq, grids, c.spatial_merge_size)
         cos, sin = angles.cos(), angles.sin()
-        hf8_add_ln = getattr(ops.hifloat8_layer_norm_quantize, "add_quant", None) if self.fmt == "hifloat8" else None
-        mx_add_ln = getattr(ops.mxfp8_layer_norm_quantize, "add_quant", None) if self.fmt == "mxfp8" else None
-        if callable(hf8_add_ln) and len(self.blocks) > 0:
-            b0 = self.blocks[0]
-            normed = ops.hifloat8_layer_norm_quantize(
-                x, b0.norm1_weight, b0.norm1_bias, c.eps, **self._scale_kw(b0, "qkv_weight"),
-            )
-            last_idx = len(self.blocks) - 1
-            for idx, block in enumerate(self.blocks):
-                x, fc2_out = self._block_hf8_fused(block, x, normed, cos, sin, cu_seqlens, hf8_add_ln)
-                if idx < last_idx:
-                    nb = self.blocks[idx + 1]
-                    x, normed = hf8_add_ln(
-                        ops, fc2_out, x, nb.norm1_weight, nb.norm1_bias, c.eps,
-                        **self._scale_kw(nb, "qkv_weight"),
-                    )
-                else:
-                    x = x + fc2_out
-        elif callable(mx_add_ln) and len(self.blocks) > 0:
-            n, h, heads, d = x.shape[0], c.hidden_size, c.num_heads, c.head_dim
-            normed = ops.mxfp8_layer_norm_quantize(
-                x, self.blocks[0].norm1_weight, self.blocks[0].norm1_bias, c.eps
-            )
-            last_idx = len(self.blocks) - 1
-            for idx, block in enumerate(self.blocks):
-                q, k, v = ops.mxfp8_qkv_rope_split(
-                    normed, self._weight(block, "qkv_weight"), block.qkv_bias, cos, sin, heads, d
-                )
-                o = ops.segment_attention(q, k, v, cu_seqlens, scale=d ** -0.5).reshape(n, h)
+        n, h, heads, d = x.shape[0], c.hidden_size, c.num_heads, c.head_dim
+        norm = ops.layer_norm_cast if self.fmt is None else self._op("layer_norm_quantize")
+        add_ln = None if self.fmt is None else getattr(norm, "add_quant", None)
+        if not callable(add_ln):
+            add_ln = None
+        last_idx = len(self.blocks) - 1
+        normed = (
+            norm(x, self.blocks[0].norm1_weight, self.blocks[0].norm1_bias, c.eps,
+                 **self._scale_kw(self.blocks[0], "qkv_weight"))
+            if add_ln is not None and len(self.blocks) > 0
+            else None
+        )
+        for idx, block in enumerate(self.blocks):
+            if add_ln is None:
+                normed = norm(x, block.norm1_weight, block.norm1_bias, c.eps, **self._scale_kw(block, "qkv_weight"))
+            q, k, v = self._qkv_split(normed, block, cos, sin, n, heads, d)
+            o = ops.segment_attention(q, k, v, cu_seqlens, scale=d ** -0.5).reshape(n, h)
+            if add_ln is not None:
                 proj = self._gemm(o, block, "proj_weight", block.proj_bias)
-                x, normed = mx_add_ln(proj, x, block.norm2_weight, block.norm2_bias, c.eps)
-                hidden = self._gemm(normed, block, "fc1_weight", block.fc1_bias, activation="gelu_tanh", out_quant=True)
-                if idx < last_idx:
-                    fc2 = self._gemm(hidden, block, "fc2_weight", block.fc2_bias)
-                    nxt = self.blocks[idx + 1]
-                    x, normed = mx_add_ln(fc2, x, nxt.norm1_weight, nxt.norm1_bias, c.eps)
-                else:
-                    x = self._gemm(hidden, block, "fc2_weight", block.fc2_bias, residual=x)
-        else:
-            for block in self.blocks:
-                x = self._block(block, x, cos, sin, cu_seqlens)
+                x, normed = add_ln(
+                    proj, x, block.norm2_weight, block.norm2_bias, c.eps, **self._scale_kw(block, "fc1_weight")
+                )
+            else:
+                x = self._gemm(o, block, "proj_weight", block.proj_bias, residual=x)
+                normed = norm(x, block.norm2_weight, block.norm2_bias, c.eps, **self._scale_kw(block, "fc1_weight"))
+            out_quant = (
+                {} if self.fmt is None
+                else {"out_quant": True, **self._scale_kw(block, "fc2_weight", key="out_scale")}
+            )
+            hidden = self._gemm(normed, block, "fc1_weight", block.fc1_bias, activation="gelu_tanh", **out_quant)
+            if add_ln is not None and idx < last_idx:
+                fc2 = self._gemm(hidden, block, "fc2_weight", block.fc2_bias)
+                nxt = self.blocks[idx + 1]
+                x, normed = add_ln(
+                    fc2, x, nxt.norm1_weight, nxt.norm1_bias, c.eps, **self._scale_kw(nxt, "qkv_weight")
+                )
+            else:
+                x = self._gemm(hidden, block, "fc2_weight", block.fc2_bias, residual=x)
         m = self.merger
         merged = ops.layer_norm_cast(x, m.norm_weight, m.norm_bias, c.eps).reshape(-1, self.merge_width)
         if self.fmt in ("nvfp4", "hifloat8"):  # the merger's GEMMs are NVFP4 / HiFP8, else BF16
@@ -224,55 +222,14 @@ class OptimizedVision(_FormatStage):
         hidden = ops.gemm_epilogue(merged, m.fc1_weight, m.fc1_bias, activation="gelu")
         return ops.gemm_epilogue(hidden, m.fc2_weight, m.fc2_bias)
 
-    def _block(self, block, x, cos, sin, cu_seqlens):
-        """One ViT block."""
-        c, ops = self.config, self.ops
-        n, h, heads, d = x.shape[0], c.hidden_size, c.num_heads, c.head_dim
-        norm = ops.layer_norm_cast if self.fmt is None else self._op("layer_norm_quantize")
-        normed = norm(x, block.norm1_weight, block.norm1_bias, c.eps, **self._scale_kw(block, "qkv_weight"))
+    def _qkv_split(self, normed, block, cos, sin, n: int, heads: int, d: int):
+        w, b = self._weight(block, "qkv_weight"), block.qkv_bias
         if self.fmt in (None, "mxfp8"):
-            q, k, v = self._op("qkv_rope_split")(normed, self._weight(block, "qkv_weight"), block.qkv_bias, cos, sin,
-                                                 heads, d)
-        elif self.fmt == "hifloat8" and hasattr(ops.hifloat8_qkv_rope_epilogue, "split"):
-            q, k, v = ops.hifloat8_qkv_rope_epilogue.split(
-                normed, self._weight(block, "qkv_weight"), block.qkv_bias, cos, sin, heads, d
-            )
-        else:
-            qkv = self._op("qkv_rope_epilogue")(normed, self._weight(block, "qkv_weight"), block.qkv_bias, cos, sin,
-                                                heads, d)
-            q, k, v = qkv.view(n, 3, heads, d).unbind(1)
-        o = ops.segment_attention(q, k, v, cu_seqlens, scale=d ** -0.5).reshape(n, h)
-        x = self._gemm(o, block, "proj_weight", block.proj_bias, residual=x)
-        normed = norm(x, block.norm2_weight, block.norm2_bias, c.eps, **self._scale_kw(block, "fc1_weight"))
-        out_quant = (
-            {} if self.fmt is None
-            else {"out_quant": True, **self._scale_kw(block, "fc2_weight", key="out_scale")}
-        )
-        hidden = self._gemm(normed, block, "fc1_weight", block.fc1_bias, activation="gelu_tanh", **out_quant)
-        return self._gemm(hidden, block, "fc2_weight", block.fc2_bias, residual=x)
-
-    def _block_hf8_fused(self, block, x, normed_in, cos, sin, cu_seqlens, add_ln_quant):
-        c, ops = self.config, self.ops
-        n, h, heads, d = x.shape[0], c.hidden_size, c.num_heads, c.head_dim
-        if hasattr(ops.hifloat8_qkv_rope_epilogue, "split"):
-            q, k, v = ops.hifloat8_qkv_rope_epilogue.split(
-                normed_in, self._weight(block, "qkv_weight"), block.qkv_bias, cos, sin, heads, d
-            )
-        else:
-            qkv = self._op("qkv_rope_epilogue")(
-                normed_in, self._weight(block, "qkv_weight"), block.qkv_bias, cos, sin, heads, d
-            )
-            q, k, v = qkv.view(n, 3, heads, d).unbind(1)
-        o = ops.segment_attention(q, k, v, cu_seqlens, scale=d ** -0.5).reshape(n, h)
-        proj = self._gemm(o, block, "proj_weight", block.proj_bias)
-        x, normed = add_ln_quant(
-            ops, proj, x, block.norm2_weight, block.norm2_bias, c.eps, **self._scale_kw(block, "fc1_weight"),
-        )
-        hidden = self._gemm(
-            normed, block, "fc1_weight", block.fc1_bias, activation="gelu_tanh",
-            out_quant=True, **self._scale_kw(block, "fc2_weight", key="out_scale"),
-        )
-        return x, self._gemm(hidden, block, "fc2_weight", block.fc2_bias)
+            return self._op("qkv_rope_split")(normed, w, b, cos, sin, heads, d)
+        split = getattr(self._op("qkv_rope_epilogue"), "split", None)
+        if callable(split):
+            return split(normed, w, b, cos, sin, heads, d)
+        return self._op("qkv_rope_epilogue")(normed, w, b, cos, sin, heads, d).view(n, 3, heads, d).unbind(1)
 
     def hifp8_targets(self, prefix: str = "vision") -> set[str]:
         if self.fmt != "hifloat8":

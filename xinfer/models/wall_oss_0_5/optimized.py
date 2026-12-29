@@ -75,7 +75,6 @@ def resolve_model_quant_config(
     *,
     device,
     numerics: str = "optimized",
-    prequant_cfg: Mapping | None = None,
     quantization_config=None,
     path=None,
 ) -> ResolvedQuantConfig:
@@ -92,7 +91,6 @@ def resolve_model_quant_config(
         QUANT_PRESETS,
         default_groups=PREQUANT_DEFAULT_GROUPS,
         quantization_config=quantization_config,
-        prequant_cfg=prequant_cfg,
     )
     quant = resolved.config
     resolved_prequant = resolved.prequant_cfg
@@ -145,181 +143,81 @@ def resolve_model_quant_config(
     return ResolvedQuantConfig(config=quant, quantization=effective, prequant_cfg=resolved_prequant)
 
 
-def _resolve_quant_config(
-    quantization,
-    *,
-    device,
-    numerics: str = "optimized",
-    prequant_cfg: Mapping | None = None,
-    quantization_config=None,
-    path=None,
-) -> tuple[QuantConfig, dict | None]:
-    """Resolve and validate ``quantization`` and optional pre-quantized metadata for ``WallOSS05``."""
-    resolved = resolve_model_quant_config(
-        quantization,
-        device=device,
-        numerics=numerics,
-        prequant_cfg=prequant_cfg,
-        quantization_config=quantization_config,
-        path=path,
-    )
-    return resolved.config, resolved.prequant_cfg
-
-
-def resolve_quant_config(quantization, *, device, numerics: str = "optimized",
-                         prequant_cfg: Mapping | None = None, quantization_config=None,
-                         path=None) -> QuantConfig:
-    """Resolve and validate ``quantization`` for ``WallOSS05``, returning the validated ``QuantConfig``."""
-    return resolve_model_quant_config(
-        quantization,
-        device=device,
-        numerics=numerics,
-        prequant_cfg=prequant_cfg,
-        quantization_config=quantization_config,
-        path=path,
-    ).config
-
-
 class _StageQuant:
-    """Generic dispatch adapter bridging ``ParamGroup`` stages to ``QuantMethod`` or ``{op_prefix}_*`` ops."""
+    """Dispatch adapter bridging ``ParamGroup`` stages to ``mxfp8`` or ``hifp8`` operators."""
 
     def __init__(self, ops, method):
         self.ops = ops
         self.method = method
         self.fmt = method.name
         self.op_prefix = "hifloat8" if self.fmt == "hifp8" else self.fmt
-        self.quantize_attention = bool(getattr(method, "quantize_attention", False))
+        self.allow_cpu = bool(getattr(method, "allow_cpu", False))
 
-    def _act_scale(self, group: ParamGroup | None, scale_attr: str | None, prefix: str | None):
-        if self.fmt != "hifp8" or group is None or scale_attr is None:
-            return None
-        candidates = [f"{scale_attr}_act_scale"]
-        if scale_attr == "weight":
-            candidates.append("act_scale")
-        if scale_attr.endswith("_weight"):
-            candidates.append(f"{scale_attr[:-7]}_act_scale")
-        if scale_attr in ("o", "down"):
-            candidates.append(f"{scale_attr}_t_act_scale")
-        for attr in candidates:
-            buf = getattr(group, attr, None)
-            if buf is not None:
-                return buf
+    def _scale_kw(
+        self, group: ParamGroup | None, scale_attr: str | None, prefix: str | None = None, *, out: bool = False
+    ) -> dict:
+        if self.fmt != "hifp8":
+            return {}
+        s_key, pt_key = ("out_scale", "out_per_tensor") if out else ("scale", "per_tensor")
+        if group is not None and scale_attr is not None:
+            candidates = [f"{scale_attr}_act_scale"]
+            if scale_attr == "weight":
+                candidates.append("act_scale")
+            elif scale_attr.endswith("_weight"):
+                candidates.append(f"{scale_attr[:-7]}_act_scale")
+            for attr in candidates:
+                buf = getattr(group, attr, None)
+                if buf is not None:
+                    return {s_key: buf, pt_key: True}
         if prefix and prefix in getattr(self.method, "act_scales", {}):
-            return self.method.act_scales[prefix]
+            return {s_key: self.method.act_scales[prefix], pt_key: True}
         raise ValueError(
             f"Calibrated Per-Tensor Static HiFP8 requires calibrated '{scale_attr}_act_scale' buffers"
         )
 
-    def quantize_weight(self, group: ParamGroup, name: str, *, target_name: str | None = None,
-                        transpose: bool = False, prefix: str | None = None) -> None:
-        out_name = target_name or name
-        if getattr(group, name, None) is None and (
-            hasattr(group, f"{out_name}_q") or hasattr(group, f"{name}_q")
-        ):
-            q_buf = getattr(group, f"{out_name}_q", None)
-            if q_buf is None:
-                q_buf = getattr(group, f"{name}_q", None)
-            if q_buf is not None and hasattr(self.method, "_check_tensor_device"):
-                self.method._check_tensor_device(q_buf.device)
-            if out_name != name and hasattr(group, f"{name}_q") and not hasattr(group, f"{out_name}_q"):
-                for suffix in ("_q", "_scales", "_extra", "_act_scale"):
-                    if hasattr(group, f"{name}{suffix}"):
-                        buf = getattr(group, f"{name}{suffix}")
-                        delattr(group, f"{name}{suffix}")
-                        group.register_buffer(f"{out_name}{suffix}", buf, persistent=False)
-            return
-        weight = getattr(group, name)
-        delattr(group, name)
-        weight = weight.t().contiguous() if transpose else weight.contiguous()
-        if hasattr(self.method, "quantize_weight"):
-            packed = self.method.quantize_weight(weight, prefix=prefix)
-        else:
-            packed = getattr(self.ops, f"{self.op_prefix}_quantize")(weight)
-        if not isinstance(packed, tuple):
-            packed = (packed,)
-        group.register_buffer(f"{out_name}_q", packed[0], persistent=False)
-        if len(packed) > 1:
-            group.register_buffer(f"{out_name}_scales", packed[1], persistent=False)
-        if len(packed) > 2:
-            group.register_buffer(f"{out_name}_extra", packed[2], persistent=False)
+    def quantize_weight(self, group: ParamGroup, *names: str) -> None:
+        group.quantize(self.fmt, self.ops, *names, allow_cpu=self.allow_cpu)
 
     @staticmethod
     def weight(group: ParamGroup, name: str):
-        if hasattr(group, f"{name}_q"):
-            items = [getattr(group, f"{name}_q")]
-            if hasattr(group, f"{name}_scales"):
-                items.append(getattr(group, f"{name}_scales"))
-            if hasattr(group, f"{name}_extra"):
-                items.append(getattr(group, f"{name}_extra"))
-            return tuple(items)
-        return getattr(group, name)
+        return group.quantized(name) if hasattr(group, f"{name}_q") else getattr(group, name)
 
     def quantize(self, x: torch.Tensor, *, prefix: str | None = None,
                  group: ParamGroup | None = None, scale_attr: str | None = None):
-        act_s = self._act_scale(group, scale_attr, prefix)
-        if hasattr(self.method, "quantize_activation"):
-            if act_s is not None:
-                return self.method.quantize_activation(x, prefix=prefix, scale=act_s)
-            return self.method.quantize_activation(x, prefix=prefix)
-        return getattr(self.ops, f"{self.op_prefix}_quantize")(x)
+        return getattr(self.ops, f"{self.op_prefix}_quantize")(x, **self._scale_kw(group, scale_attr, prefix))
 
     def rmsnorm_quantize(self, x: torch.Tensor, weight: torch.Tensor, eps: float, *, prefix: str | None = None,
                          group: ParamGroup | None = None, scale_attr: str | None = None):
-        act_s = self._act_scale(group, scale_attr, prefix)
-        if hasattr(self.method, "rmsnorm_quantize"):
-            if act_s is not None:
-                return self.method.rmsnorm_quantize(x, weight, eps, prefix=prefix, scale=act_s)
-            return self.method.rmsnorm_quantize(x, weight, eps, prefix=prefix)
         op_name = "hifloat8_rms_norm_quantize" if self.fmt == "hifp8" else f"{self.op_prefix}_rmsnorm_quantize"
-        return getattr(self.ops, op_name)(x, weight, eps)
+        return getattr(self.ops, op_name)(x, weight, eps, **self._scale_kw(group, scale_attr, prefix))
 
     def gemm_epilogue(self, x, weight, bias=None, *, activation=None, residual=None, out_quant: bool = False,
                       prefix: str | None = None, out_group: ParamGroup | None = None,
                       out_scale_attr: str | None = None):
-        out_s = self._act_scale(out_group, out_scale_attr, prefix) if out_quant else None
-        if hasattr(self.method, "gemm_epilogue"):
-            if out_s is not None:
-                return self.method.gemm_epilogue(
-                    x, weight, bias, activation=activation, residual=residual, out_quant=out_quant,
-                    prefix=prefix, out_scale=out_s,
-                )
-            return self.method.gemm_epilogue(
-                x, weight, bias, activation=activation, residual=residual, out_quant=out_quant, prefix=prefix
-            )
+        kw = self._scale_kw(out_group, out_scale_attr, prefix, out=True) if out_quant else {}
         return getattr(self.ops, f"{self.op_prefix}_gemm_epilogue")(
-            x, weight, bias, activation=activation, residual=residual, out_quant=out_quant
+            x, weight, bias, activation=activation, residual=residual, out_quant=out_quant, **kw
         )
 
     def gemm_glu_quantize(self, x, weight, *, prefix: str | None = None,
                           group: ParamGroup | None = None, scale_attr: str | None = None):
-        act_s = self._act_scale(group, scale_attr, prefix)
-        if hasattr(self.method, "gemm_glu_quantize"):
-            if act_s is not None:
-                return self.method.gemm_glu_quantize(x, weight, prefix=prefix, scale=act_s)
-            return self.method.gemm_glu_quantize(x, weight, prefix=prefix)
-        return getattr(self.ops, f"{self.op_prefix}_gemm_glu_quantize")(x, weight)
+        return getattr(self.ops, f"{self.op_prefix}_gemm_glu_quantize")(
+            x, weight, **self._scale_kw(group, scale_attr, prefix)
+        )
 
-    def qkv_rope_epilogue(self, x, weight, bias, cos, sin, num_heads: int, head_dim: int,
-                          *, prefix: str | None = None):
-        if hasattr(self.method, "qkv_rope_epilogue"):
-            return self.method.qkv_rope_epilogue(x, weight, bias, cos, sin, num_heads, head_dim, prefix=prefix)
+    def qkv_rope_epilogue(self, x, weight, bias, cos, sin, num_heads: int, head_dim: int):
         return getattr(self.ops, f"{self.op_prefix}_qkv_rope_epilogue")(x, weight, bias, cos, sin, num_heads, head_dim)
 
     def add_rms_norm_quantize(self, x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float,
                               *, prefix: str | None = None, group: ParamGroup | None = None,
                               scale_attr: str | None = None):
-        if hasattr(self.method, "add_rmsnorm_quantize"):
-            act_s = self._act_scale(group, scale_attr, prefix)
-            if act_s is not None:
-                return self.method.add_rmsnorm_quantize(x, residual, weight, eps, prefix=prefix, scale=act_s)
-            return self.method.add_rmsnorm_quantize(x, residual, weight, eps, prefix=prefix)
         if self.fmt == "hifp8":
-            act_s = self._act_scale(group, scale_attr, prefix)
-            return self.ops.hifloat8_add_rms_norm_quantize(x, residual, weight, eps, scale=act_s, per_tensor=True)
-        if self.fmt == "mxfp8":
-            add_quant = getattr(self.ops.mxfp8_rmsnorm_quantize, "add_quant", None)
-            if add_quant is not None:
-                return add_quant(x, residual, weight, eps)
+            return self.ops.hifloat8_add_rms_norm_quantize(
+                x, residual, weight, eps, **self._scale_kw(group, scale_attr, prefix)
+            )
+        add_quant = getattr(self.ops.mxfp8_rmsnorm_quantize, "add_quant", None)
+        if add_quant is not None:
+            return add_quant(x, residual, weight, eps)
         x_sum, normed = self.ops.add_rms_norm(x, residual, weight, eps)
         return x_sum, self.quantize(
             normed.reshape(-1, normed.shape[-1]), prefix=prefix, group=group, scale_attr=scale_attr
@@ -327,19 +225,9 @@ class _StageQuant:
 
     def silu_mul_quantize(self, gu: torch.Tensor, *, prefix: str | None = None,
                           group: ParamGroup | None = None, scale_attr: str | None = None):
-        if hasattr(self.method, "silu_mul_quantize"):
-            act_s = self._act_scale(group, scale_attr, prefix)
-            if act_s is not None:
-                return self.method.silu_mul_quantize(gu, prefix=prefix, scale=act_s)
-            return self.method.silu_mul_quantize(gu, prefix=prefix)
-        if self.fmt == "hifp8":
-            act_s = self._act_scale(group, scale_attr, prefix)
-            return self.ops.hifloat8_silu_mul_quantize(gu, scale=act_s, per_tensor=True)
-        if self.fmt == "mxfp8":
-            return self.ops.mxfp8_silu_mul_quantize(gu)
-        half_gu = gu.shape[-1] // 2
-        hidden = self.ops.silu_and_mul(gu[:, :half_gu], gu[:, half_gu:])
-        return self.quantize(hidden, prefix=prefix, group=group, scale_attr=scale_attr)
+        return getattr(self.ops, f"{self.op_prefix}_silu_mul_quantize")(
+            gu, **self._scale_kw(group, scale_attr, prefix)
+        )
 
 
 def _stage_quant(ops, config: QuantConfig | None, group: str, in_features: int | None = None,
@@ -446,8 +334,9 @@ class OptimizedVision(nn.Module):
                         f"{op_pfx}_gemm_epilogue", f"{op_pfx}_qkv_rope_epilogue",
                     ))
                 else:
-                    stage.extend((f"{op_pfx}_silu_mul_quantize", f"{op_pfx}_quantize", f"{op_pfx}_rmsnorm_quantize",
-                                  f"{op_pfx}_gemm_epilogue", f"{op_pfx}_qkv_rope_epilogue"))
+                    stage.extend(("add_rms_norm", f"{op_pfx}_silu_mul_quantize", f"{op_pfx}_quantize",
+                                  f"{op_pfx}_rmsnorm_quantize", f"{op_pfx}_gemm_epilogue",
+                                  f"{op_pfx}_qkv_rope_epilogue"))
             for qm in (self._patch_quant, self._merger_quant):
                 if qm is not None:
                     stage.extend((f"{qm.op_prefix}_quantize", f"{qm.op_prefix}_gemm_epilogue"))
@@ -469,17 +358,12 @@ class OptimizedVision(nn.Module):
 
     def quantize_weights(self) -> None:
         if self._patch_quant is not None:
-            self._patch_quant.quantize_weight(self.patch, "weight", prefix="vision.patch_embed")
+            self._patch_quant.quantize_weight(self.patch, "weight")
         if self._blocks_quant is not None:
-            for i, block in enumerate(self.blocks):
-                prefix = f"vision.blocks.{i}"
-                self._blocks_quant.quantize_weight(block, "qkv_weight", prefix=f"{prefix}.attn.qkv")
-                self._blocks_quant.quantize_weight(block, "proj_weight", prefix=f"{prefix}.attn.proj")
-                self._blocks_quant.quantize_weight(block, "gate_up_weight", prefix=f"{prefix}.mlp.gate_up")
-                self._blocks_quant.quantize_weight(block, "down_weight", prefix=f"{prefix}.mlp.down")
+            for block in self.blocks:
+                self._blocks_quant.quantize_weight(block, "qkv_weight", "proj_weight", "gate_up_weight", "down_weight")
         if self._merger_quant is not None:
-            self._merger_quant.quantize_weight(self.merger, "fc1_weight", prefix="vision.merger.fc1")
-            self._merger_quant.quantize_weight(self.merger, "fc2_weight", prefix="vision.merger.fc2")
+            self._merger_quant.quantize_weight(self.merger, "fc1_weight", "fc2_weight")
 
     def forward(self, pixel_values, layout):
         """Image token embeddings (see ``VisionTower.forward``; the same layout and output order).
@@ -511,6 +395,8 @@ class OptimizedVision(nn.Module):
         bq = self._blocks_quant
         if bq is not None:
             attn_op = ops.varlen_attention
+            qkv_ep = getattr(ops, f"{bq.op_prefix}_qkv_rope_epilogue", None)
+            split_fn = getattr(qkv_ep, "split", None)
             normed = bq.rmsnorm_quantize(
                 x, self.blocks[0].norm1, eps, prefix="vision.blocks.0.attn.qkv",
                 group=self.blocks[0], scale_attr="qkv_weight",
@@ -518,61 +404,36 @@ class OptimizedVision(nn.Module):
             for i, block in enumerate(self.blocks):
                 cu_seqlens = layout["cu_full"] if i in c.fullatt_block_indexes else layout["cu_window"]
                 prefix = f"vision.blocks.{i}"
-                if bq.fmt == "mxfp8" and hasattr(ops.mxfp8_qkv_rope_epilogue, "split"):
-                    q, k, v = ops.mxfp8_qkv_rope_epilogue.split(
-                        normed, bq.weight(block, "qkv_weight"), block.qkv_bias, cos, sin, heads, d
-                    )
-                elif bq.fmt == "hifp8" and hasattr(ops.hifloat8_qkv_rope_epilogue, "split"):
-                    q, k, v = ops.hifloat8_qkv_rope_epilogue.split(
+                if callable(split_fn):
+                    q, k, v = split_fn(
                         normed, bq.weight(block, "qkv_weight"), block.qkv_bias, cos, sin, heads, d
                     )
                 else:
                     qkv = bq.qkv_rope_epilogue(normed, bq.weight(block, "qkv_weight"), block.qkv_bias, cos, sin,
-                                               heads, d, prefix=f"{prefix}.attn.qkv")
+                                               heads, d)
                     q, k, v = qkv.view(n, 3, heads, d).unbind(1)
                 o = attn_op(q, k, v, cu_seqlens).reshape(n, -1)
                 o_q = bq.quantize(o, prefix=f"{prefix}.attn.proj", group=block, scale_attr="proj_weight")
-                if bq.fmt in ("hifp8", "mxfp8"):
-                    o_out = bq.gemm_epilogue(o_q, bq.weight(block, "proj_weight"), bias=block.proj_bias,
-                                             prefix=f"{prefix}.attn.proj")
-                    x, normed = bq.add_rms_norm_quantize(
-                        o_out, x, block.norm2, eps, prefix=f"{prefix}.mlp.gate_up",
-                        group=block, scale_attr="gate_up_weight",
-                    )
-                    gu = bq.gemm_epilogue(normed, bq.weight(block, "gate_up_weight"), bias=block.gate_up_bias,
-                                          prefix=f"{prefix}.mlp.gate_up")
-                    hidden_q = bq.silu_mul_quantize(
-                        gu, prefix=f"{prefix}.mlp.down", group=block, scale_attr="down_weight"
-                    )
-                    down_out = bq.gemm_epilogue(hidden_q, bq.weight(block, "down_weight"), bias=block.down_bias,
-                                                prefix=f"{prefix}.mlp.down")
-                    if i + 1 < len(self.blocks):
-                        x, normed = bq.add_rms_norm_quantize(
-                            down_out, x, self.blocks[i + 1].norm1, eps, prefix=f"vision.blocks.{i + 1}.attn.qkv",
-                            group=self.blocks[i + 1], scale_attr="qkv_weight",
-                        )
-                    else:
-                        x, normed = ops.add_rms_norm(down_out, x, self.merger.norm, eps)
-                else:
-                    x = bq.gemm_epilogue(o_q, bq.weight(block, "proj_weight"), bias=block.proj_bias, residual=x,
+                o_out = bq.gemm_epilogue(o_q, bq.weight(block, "proj_weight"), bias=block.proj_bias,
                                          prefix=f"{prefix}.attn.proj")
-                    normed = bq.rmsnorm_quantize(
-                        x, block.norm2, eps, prefix=f"{prefix}.mlp.gate_up",
-                        group=block, scale_attr="gate_up_weight",
+                x, normed = bq.add_rms_norm_quantize(
+                    o_out, x, block.norm2, eps, prefix=f"{prefix}.mlp.gate_up",
+                    group=block, scale_attr="gate_up_weight",
+                )
+                gu = bq.gemm_epilogue(normed, bq.weight(block, "gate_up_weight"), bias=block.gate_up_bias,
+                                      prefix=f"{prefix}.mlp.gate_up")
+                hidden_q = bq.silu_mul_quantize(
+                    gu, prefix=f"{prefix}.mlp.down", group=block, scale_attr="down_weight"
+                )
+                down_out = bq.gemm_epilogue(hidden_q, bq.weight(block, "down_weight"), bias=block.down_bias,
+                                            prefix=f"{prefix}.mlp.down")
+                if i + 1 < len(self.blocks):
+                    x, normed = bq.add_rms_norm_quantize(
+                        down_out, x, self.blocks[i + 1].norm1, eps, prefix=f"vision.blocks.{i + 1}.attn.qkv",
+                        group=self.blocks[i + 1], scale_attr="qkv_weight",
                     )
-                    gu = bq.gemm_epilogue(normed, bq.weight(block, "gate_up_weight"), bias=block.gate_up_bias,
-                                          prefix=f"{prefix}.mlp.gate_up")
-                    hidden_q = bq.silu_mul_quantize(gu, prefix=f"{prefix}.mlp.down", group=block,
-                                                    scale_attr="down_weight")
-                    x = bq.gemm_epilogue(hidden_q, bq.weight(block, "down_weight"), bias=block.down_bias, residual=x,
-                                         prefix=f"{prefix}.mlp.down")
-                    if i + 1 < len(self.blocks):
-                        normed = bq.rmsnorm_quantize(
-                            x, self.blocks[i + 1].norm1, eps, prefix=f"vision.blocks.{i + 1}.attn.qkv",
-                            group=self.blocks[i + 1], scale_attr="qkv_weight",
-                        )
-                    else:
-                        normed = ops.rms_norm(x, self.merger.norm, eps)
+                else:
+                    x, normed = ops.add_rms_norm(down_out, x, self.merger.norm, eps)
         else:
             normed = ops.rms_norm(x, self.blocks[0].norm1, eps)
             for i, block in enumerate(self.blocks):
@@ -658,12 +519,8 @@ class OptimizedPrefill(nn.Module):
     def quantize_weights(self) -> None:
         if self._quant is None:
             return
-        for i, layer in enumerate(self.layers):
-            prefix = f"prefill.layers.{i}"
-            self._quant.quantize_weight(layer, "qkv", prefix=f"{prefix}.qkv")
-            self._quant.quantize_weight(layer, "o", prefix=f"{prefix}.o")
-            self._quant.quantize_weight(layer, "gate_up", prefix=f"{prefix}.mlp.gate_up")
-            self._quant.quantize_weight(layer, "down", prefix=f"{prefix}.mlp.down")
+        for layer in self.layers:
+            self._quant.quantize_weight(layer, "qkv", "o", "gate_up", "down")
 
     def forward(self, h, cos, sin, prompt_kv):
         """Run expert 0 and write ``prompt_kv`` ``[layers, 2, 1, kv_heads, P, head_dim]``.
@@ -792,12 +649,8 @@ class OptimizedAction(nn.Module):
     def quantize_weights(self) -> None:
         if self._quant is None:
             return
-        for i, layer in enumerate(self.layers):
-            prefix = f"action.layers.{i}"
-            self._quant.quantize_weight(layer, "qkv", prefix=f"{prefix}.qkv")
-            self._quant.quantize_weight(layer, "o", prefix=f"{prefix}.o")
-            self._quant.quantize_weight(layer, "gate_up", prefix=f"{prefix}.mlp.gate_up")
-            self._quant.quantize_weight(layer, "down", prefix=f"{prefix}.mlp.down")
+        for layer in self.layers:
+            self._quant.quantize_weight(layer, "qkv", "o", "gate_up", "down")
 
     def step_sizes(self, steps: int, device) -> list[float]:
         """``t[k + 1] − t[k]`` of the FP32 flow times ``linspace(0, 1, steps + 1) · 0.999`` on ``device``."""

@@ -490,9 +490,11 @@ def _write_nano_hifp8_ckpt(tiny, dst_dir: Path, *, quantize_attention: bool = Tr
 def test_hifp8_static_prequantized_both_numerics_and_exclusions(tmp_path, tiny):
     """Calibrated per-tensor static HiFP8 preserves BF16 in_a/in_b & action head in both numerics."""
     from xinfer.models.wall_oss_1_0_nano.model import WallOSS10Nano
+    from xinfer.observability.op_profile import ReferenceRecorder
 
     ckpt_dir = _write_nano_hifp8_ckpt(tiny, tmp_path / "static_hifp8", quantize_attention=True)
-    table = ops.registry.build_table(resolve_platform("cpu"))
+    refs = ReferenceRecorder()
+    table = ops.registry.build_table(resolve_platform("cpu")).wrapped(refs)
     for numerics in ("reference", "optimized"):
         with ops.use_ops(table):
             m = WallOSS10Nano.from_checkpoint(
@@ -506,7 +508,11 @@ def test_hifp8_static_prequantized_both_numerics_and_exclusions(tmp_path, tiny):
                 assert m.get_submodule("prefill_layers.0.mixer.in_a").quant.name == "bf16"
                 assert m.get_submodule("prefill_layers.0.mixer.in_b").quant.name == "bf16"
                 assert m.get_submodule("flow_head.w1").quant.name == "bf16"
+            else:
+                assert "hifloat8_qkv_rope_epilogue" in m.capabilities().stage_ops["action"]
+            refs.seen.clear()
             out = _sample(m, _inputs(m))
+        assert refs.seen <= set().union(*m.capabilities().stage_ops.values())
         assert out.shape == (1, H, D) and torch.isfinite(out).all()
 
     # Toggle quantize_attention=False routes action/prefill attention to BF16 cache attention.

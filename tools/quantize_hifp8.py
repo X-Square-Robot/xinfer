@@ -298,41 +298,6 @@ def apply_swiglu_balancing(
         gu_st = stats.get(gu_name)
         gu_raw = gu_st.stacked() if gu_st is not None else None
         if gu_raw is None or gu_raw.numel() == 0 or gu_st is None or gu_st.act_amax <= 0.0:
-            x_orig = raw_s.to(device=w_orig.device, dtype=torch.float32)
-            base_q = solve_layer(w_orig, x_orig, st.act_amax)
-            if base_q["a_deq"] is None:
-                continue
-            y_ref = x_orig @ w_orig.t()
-            best_loss = _output_rel_loss(y_ref, base_q["a_deq"] @ base_q["w_deq"].t()) * 0.99
-            best_s: torch.Tensor | None = None
-            for mwg in (1.10, 1.50, 2.20):
-                s_cand = compute_swiglu_balance_scales(
-                    dn_mod.weight.data, st.act_chan_amax, crest_threshold=crest_threshold, max_w_growth=mwg
-                )
-                if s_cand is None:
-                    continue
-                s_cpu = s_cand.cpu()
-                cand_amax = float((st.act_chan_amax / s_cpu).amax().item())
-                if cand_amax <= 0.0:
-                    continue
-                w_cand = (w_orig * s_cand[None, :]).to(dn_mod.weight.dtype)
-                x_cand = (raw_s.to(torch.float32) / s_cpu[None, :]).to(raw_s.dtype)
-                cand_q = solve_layer(w_cand, x_cand, cand_amax)
-                if cand_q["a_deq"] is None or cand_q["weight_sqnr_db"] < 30.8:
-                    continue
-                loss_after = _output_rel_loss(y_ref, cand_q["a_deq"] @ cand_q["w_deq"].t())
-                if loss_after < best_loss:
-                    best_loss, best_s = loss_after, s_cand
-            if best_s is None:
-                continue
-            s_cpu = best_s.cpu()
-            st.act_chan_amax = st.act_chan_amax / s_cpu
-            st.act_amax = float(st.act_chan_amax.amax().item())
-            st.samples = [(smp.to(torch.float32) / s_cpu[None, :]).to(smp.dtype) for smp in st.samples]
-            gu_w = gu_mod.weight.data.detach().to(torch.float32).clone()
-            gu_w[inter:] = gu_w[inter:] / best_s[:, None]
-            overrides[gu_name] = (gu_w.to(gu_mod.weight.dtype), "gate_up", best_s)
-            overrides[dn_name] = ((w_orig * best_s[None, :]).to(dn_mod.weight.dtype), "down", best_s)
             continue
 
         dev = w_orig.device

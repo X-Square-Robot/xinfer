@@ -340,7 +340,7 @@ def _capture_static_qparam_matmul(
 
 
 def add_layernorm_quant(
-    ops,
+    fallback_norm,
     x: torch.Tensor,
     residual: torch.Tensor,
     weight: torch.Tensor,
@@ -376,7 +376,7 @@ def add_layernorm_quant(
         ):
             return sum_out.reshape(x.shape), (q, s_sc)
     sum_out = x + residual
-    return sum_out, ops.hifloat8_layer_norm_quantize(sum_out, weight, bias, eps, scale=scale, per_tensor=True)
+    return sum_out, fallback_norm(sum_out, weight, bias, eps, scale=scale, per_tensor=True)
 
 
 def gdn_norm_quant(

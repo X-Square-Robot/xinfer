@@ -107,7 +107,7 @@ finally:
     policy.engine.shutdown()
 ```
 
-`QuantConfig(options={"hifp8": {...}})` 仅保留最小必要配置项：`quantize_attention`（`bool`）、`quantization_config`（路径或字典）、`act_scales`（单测用内存字典）以及 `allow_cpu`（`bool`，仅用于 CPU 参考单测）。
+`QuantConfig(options={"hifp8": {...}})` 仅保留最小必要配置项：`quantize_attention`（`bool`）、`act_scales`（单测用内存字典）以及 `allow_cpu`（`bool`，仅用于 CPU 参考单测）；如需覆盖 `quantization_config.json`，请向 `Policy` / `from_checkpoint` 传入顶层 `quantization_config=...` 参数。
 
 ## 实测结果总览（昇腾 950DT，CANN 9.3.0）
 

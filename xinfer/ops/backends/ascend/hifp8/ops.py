@@ -1137,7 +1137,11 @@ def hifloat8_identity_layer_norms_quantize(
 
 
 # Direct method bindings on registered operators (no globals() monkeypatching).
-hifloat8_layer_norm_quantize.add_quant = _mm.add_layernorm_quant
+hifloat8_layer_norm_quantize.add_quant = (
+    lambda x, residual, weight, bias, eps, *, scale=None, per_tensor=True: _mm.add_layernorm_quant(
+        hifloat8_layer_norm_quantize, x, residual, weight, bias, eps, scale=scale, per_tensor=per_tensor
+    )
+)
 hifloat8_add_zero_centered_rms_norm_quantize.fused_keep_quant = _mm.gdn_norm_quant
 hifloat8_gemm_epilogue.gdn_quant_out = _mm.gdn_quant_out
 

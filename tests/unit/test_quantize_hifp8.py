@@ -117,23 +117,20 @@ def test_swiglu_balancing_rejects_gate_outlier_when_full_quantized_mlp_worsens()
     gu_out = x_in @ gate_up.weight.data.t()
     act_in = torch.nn.functional.silu(gu_out[:, :inter].float()) * gu_out[:, inter:].float()
 
-    # Isolated down-only stats (no gate_up stats) sees a lower down-layer loss because it ignores gate_up requant.
-    st_dn_only = LayerStats(max_tokens=256)
-    st_dn_only.update(act_in.to(torch.bfloat16))
-    assert float(st_dn_only.act_chan_amax.amax() / st_dn_only.act_chan_amax.median()) > 16.0
-    unscoped = apply_swiglu_balancing(
-        {"layer.mlp.gate_up": gate_up, "layer.mlp.down": down}, {"layer.mlp.down": st_dn_only}, crest_threshold=16.0
-    )
-    assert "layer.mlp.down" in unscoped
-
-    # With gate_up stats present, the full quantized MLP loss check catches the degradation and rejects the balance.
     st_gu = LayerStats(max_tokens=256)
     st_gu.update(x_in)
     st_dn = LayerStats(max_tokens=256)
     st_dn.update(act_in.to(torch.bfloat16))
+    assert float(st_dn.act_chan_amax.amax() / st_dn.act_chan_amax.median()) > 16.0
     amax_before = st_dn.act_amax
     samples_before = st_dn.stacked().clone()
 
+    # Missing gate_up stats skips safely without mutating down stats.
+    assert apply_swiglu_balancing(
+        {"layer.mlp.gate_up": gate_up, "layer.mlp.down": down}, {"layer.mlp.down": st_dn}, crest_threshold=16.0
+    ) == {}
+
+    # With gate_up stats present, the full quantized MLP loss check catches the degradation and rejects the balance.
     overrides = apply_swiglu_balancing(
         {"layer.mlp.gate_up": gate_up, "layer.mlp.down": down},
         {"layer.mlp.gate_up": st_gu, "layer.mlp.down": st_dn},
@@ -271,9 +268,17 @@ def test_quantize_hifp8_empty_and_boundary_inputs():
 
     # Mismatched SwiGLU intermediate dimensions are safely skipped even with high-crest activations.
     gu_bad = torch.nn.Linear(16, 24, bias=False)
+    st_gu_spike = LayerStats(max_tokens=64)
     st_dn_spike = LayerStats(max_tokens=64)
     x_spike = torch.ones(8, 16, dtype=torch.bfloat16)
     x_spike[:, 0] = 64.0
+    st_gu_spike.update(x_spike)
     st_dn_spike.update(x_spike)
-    assert apply_swiglu_balancing({"m.mlp.gate_up": gu_bad, "m.mlp.down": dn_valid}, {"m.mlp.down": st_dn_spike}) == {}
+    assert (
+        apply_swiglu_balancing(
+            {"m.mlp.gate_up": gu_bad, "m.mlp.down": dn_valid},
+            {"m.mlp.gate_up": st_gu_spike, "m.mlp.down": st_dn_spike},
+        )
+        == {}
+    )
 

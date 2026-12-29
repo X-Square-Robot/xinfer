@@ -12,12 +12,7 @@ from xinfer.ops import active_ops
 from xinfer.ops.layout.mxfp8 import gate_up_interleave, rope_pair_permutation
 
 HIFP8_ALIASES = frozenset({"hifp8", "hifloat8"})
-ALLOWED_HIFP8_OPTIONS = frozenset({"quantize_attention", "quantization_config", "act_scales", "allow_cpu"})
-
-
-def is_hifp8_method(name: str | None) -> bool:
-    """Return True when ``name`` names HiFP8 (canonical ``"hifp8"`` or legacy alias ``"hifloat8"``)."""
-    return name in HIFP8_ALIASES
+ALLOWED_HIFP8_OPTIONS = frozenset({"quantize_attention", "act_scales", "allow_cpu"})
 
 
 def normalize_loaded_config(cfg: Mapping[str, Any]) -> dict[str, Any]:
@@ -122,7 +117,6 @@ class HiFP8(QuantMethod):
 
     Options under ``QuantConfig.options["hifp8"]``:
     - ``quantize_attention``: enable HiFP8 Cube Attention on supported QK-Norm attention stacks.
-    - ``quantization_config``: optional path or mapping overriding ``quantization_config.json``.
     - ``act_scales``: optional mapping of layer prefix -> scalar FP32 activation scale tensor/float.
     - ``allow_cpu``: allow CPU reference execution in unit tests.
     """
@@ -170,13 +164,11 @@ class HiFP8(QuantMethod):
         self,
         *,
         quantize_attention: bool = False,
-        quantization_config: Any = None,
         act_scales: Mapping[str, Any] | None = None,
         allow_cpu: bool = False,
     ):
         super().__init__()
         self.quantize_attention = bool(quantize_attention)
-        self.quantization_config = quantization_config
         self.act_scales = dict(act_scales or {})
         self.allow_cpu = bool(allow_cpu)
 
@@ -189,13 +181,8 @@ class HiFP8(QuantMethod):
             )
         self._quantize = ops.hifloat8_quantize
         self._rmsnorm_quantize = ops.hifloat8_rms_norm_quantize
-        self._add_rmsnorm_quantize = ops.hifloat8_add_rms_norm_quantize
-        self._layernorm_quantize = ops.hifloat8_layer_norm_quantize
         self._silu_mul_quantize = ops.hifloat8_silu_mul_quantize
         self._gemm = ops.hifloat8_gemm
-        self._gemm_epilogue = ops.hifloat8_gemm_epilogue
-        self._gemm_glu_quantize = ops.hifloat8_gemm_glu_quantize
-        self._qkv_rope_epilogue = ops.hifloat8_qkv_rope_epilogue
         self._gemm_rope = ops.hifloat8_gemm_rope
         self._gemm_silu_mul = ops.hifloat8_gemm_silu_mul
         self._gemm_residual = ops.hifloat8_gemm_residual
@@ -225,73 +212,6 @@ class HiFP8(QuantMethod):
             raise RuntimeError(
                 f"HiFP8 quantization is Ascend-exclusive and requires an NPU device, got {device}"
             )
-
-    def quantize_weight(self, weight: torch.Tensor, *, prefix: str | None = None) -> tuple[torch.Tensor, torch.Tensor]:
-        self._check_tensor_device(weight.device)
-        return self._quantize(weight, per_tensor=True)
-
-    def quantize_activation(
-        self, x: torch.Tensor, *, prefix: str | None = None, scale=None
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        self._check_tensor_device(x.device)
-        act_s = self._static_scale_for(prefix, scale)
-        return self._quantize(x, scale=act_s, per_tensor=True)
-
-    def rmsnorm_quantize(
-        self, x: torch.Tensor, weight: torch.Tensor, eps: float, *, prefix: str | None = None, scale=None
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        self._check_tensor_device(x.device)
-        act_s = self._static_scale_for(prefix, scale)
-        return self._rmsnorm_quantize(x, weight, eps, scale=act_s, per_tensor=True)
-
-    def layernorm_quantize(
-        self, x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, eps: float,
-        *, prefix: str | None = None, scale=None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        self._check_tensor_device(x.device)
-        act_s = self._static_scale_for(prefix, scale)
-        return self._layernorm_quantize(x, weight, bias, eps, scale=act_s, per_tensor=True)
-
-    def add_rmsnorm_quantize(
-        self, x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float,
-        *, prefix: str | None = None, scale=None,
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
-        self._check_tensor_device(x.device)
-        act_s = self._static_scale_for(prefix, scale)
-        return self._add_rmsnorm_quantize(x, residual, weight, eps, scale=act_s, per_tensor=True)
-
-    def silu_mul_quantize(
-        self, gu: torch.Tensor, *, prefix: str | None = None, scale=None
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        self._check_tensor_device(gu.device)
-        act_s = self._static_scale_for(prefix, scale)
-        return self._silu_mul_quantize(gu, scale=act_s, per_tensor=True)
-
-    def gemm_epilogue(
-        self, x, weight, bias=None, *, activation=None, residual=None, out_quant: bool = False,
-        prefix: str | None = None, out_scale=None,
-    ):
-        self._check_tensor_device(x[0].device if isinstance(x, tuple) else x.device)
-        resolved_out_s = out_scale if out_scale is not None else (
-            self._static_scale_for(prefix) if out_quant else None
-        )
-        return self._gemm_epilogue(
-            x, weight, bias, activation=activation, residual=residual,
-            out_quant=out_quant, out_scale=resolved_out_s, out_per_tensor=True,
-        )
-
-    def gemm_glu_quantize(
-        self, x, weight, *, prefix: str | None = None, scale=None
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        self._check_tensor_device(x[0].device if isinstance(x, tuple) else x.device)
-        act_s = self._static_scale_for(prefix, scale)
-        return self._gemm_glu_quantize(x, weight, scale=act_s, per_tensor=True)
-
-    def qkv_rope_epilogue(
-        self, x, weight, bias, cos, sin, num_heads: int, head_dim: int, *, prefix: str | None = None
-    ) -> torch.Tensor:
-        self._check_tensor_device(x[0].device if isinstance(x, tuple) else x.device)
-        return self._qkv_rope_epilogue(x, weight, bias, cos, sin, num_heads, head_dim)
 
     def process_weights_after_loading(self, layer) -> None:
         layout = layer.layout
@@ -331,7 +251,6 @@ class HiFP8(QuantMethod):
     def _input(
         self, x: torch.Tensor, *, prefix: str | None = None, norm=None, input_act: str | None = None, scale=None
     ):
-        self._check_tensor_device(x.device)
         shape = x.shape[:-1]
         flat = x.reshape(-1, x.shape[-1])
         scale = self._static_scale_for(prefix, scale)
@@ -399,7 +318,6 @@ __all__ = [
     "ALLOWED_HIFP8_OPTIONS",
     "HIFP8_ALIASES",
     "HiFP8",
-    "is_hifp8_method",
     "normalize_hifp8_config",
     "normalize_loaded_config",
     "normalize_quant_config",

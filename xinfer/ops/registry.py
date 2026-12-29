@@ -244,7 +244,10 @@ class OpTable:
             def _attach(source_fn, target_fn, _impl=implementation):
                 for attr, sub in (getattr(source_fn, "__dict__", None) or {}).items():
                     if not attr.startswith("_") and attr != "bind" and callable(sub):
-                        setattr(target_fn, attr, wrap(replace(_impl, function=sub)))
+                        if attr.startswith("can_"):
+                            setattr(target_fn, attr, sub)
+                        else:
+                            setattr(target_fn, attr, wrap(replace(_impl, function=sub)))
                 return target_fn
 
             function = _attach(implementation.function, wrap(implementation))

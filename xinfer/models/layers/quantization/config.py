@@ -111,31 +111,6 @@ def validate_method_options(method: str, options: Any) -> dict[str, Any]:
     return method_cls.validate_options(options)
 
 
-def _inline_quantization_config(quantization: Any) -> Any:
-    """Extract a unique inline ``options[<method>]["quantization_config"]`` override if present."""
-    opts = None
-    if isinstance(quantization, QuantConfig):
-        opts = quantization.options
-    elif isinstance(quantization, Mapping):
-        raw_opts = quantization.get("options")
-        if isinstance(raw_opts, Mapping):
-            opts = raw_opts
-    if not isinstance(opts, Mapping):
-        return None
-    found: Any = None
-    has_found = False
-    for method_opts in opts.values():
-        if isinstance(method_opts, Mapping) and method_opts.get("quantization_config") is not None:
-            candidate = method_opts["quantization_config"]
-            if has_found and candidate != found:
-                raise ValueError(
-                    "conflicting quantization_config specified across quantization options"
-                )
-            found = candidate
-            has_found = True
-    return found
-
-
 def _extract_raw_options(quant_or_method: Any) -> Mapping[str, Any]:
     if isinstance(quant_or_method, QuantConfig):
         return quant_or_method.options
@@ -179,12 +154,6 @@ def validate_quant_platform(
     raw_opts = _extract_raw_options(quant_or_method)
     if raw_opts:
         methods.extend(k for k in raw_opts if isinstance(k, str))
-        if prequant_cfg is None:
-            inline_cfg = _inline_quantization_config(quant_or_method)
-            if inline_cfg is not None:
-                loaded_inline = load_quantization_config(None, inline_cfg)
-                if loaded_inline is not None and isinstance(loaded_inline.get("quant_method"), str):
-                    methods.append(loaded_inline["quant_method"])
 
     checked: set[type[QuantMethod]] = set()
     for name in methods:
@@ -263,12 +232,11 @@ def resolve_quant_config(
     *,
     default_groups: tuple[str, ...] = (),
     quantization_config: Any = None,
-    prequant_cfg: Mapping[str, Any] | None = None,
 ) -> ResolvedQuantConfig:
     """Unified model-layer quantization configuration resolver.
 
-    1. Reads checkpoint quantization metadata at most once (explicit ``quantization_config``,
-       inline ``options[<method>]["quantization_config"]``, or ``path / quantization_config.json``).
+    1. Reads checkpoint quantization metadata at most once (explicit ``quantization_config``
+       or ``path / quantization_config.json``).
     2. Resolves ``QuantConfig`` against ``presets`` (or the method's pre-quantized resolver)
        and checks for conflicts between checkpoint metadata and user ``quantization``.
     3. Computes the canonical effective quantization value for ``model.quantization``.
@@ -276,26 +244,11 @@ def resolve_quant_config(
     When no pre-quantized metadata is present, resolves ``quantization`` without importing
     unreferenced quantization method modules.
     """
-    user_quantization = quantization
-    inline_explicit = _inline_quantization_config(quantization)
-    if quantization_config is not None and inline_explicit is not None and quantization_config != inline_explicit:
-        raise ValueError(
-            "conflicting quantization_config specified both at top level and in quantization options"
-        )
-    if prequant_cfg is not None and quantization_config is None and inline_explicit is None:
-        loaded_cfg: dict[str, Any] | None = _normalize_loaded_mapping(prequant_cfg)
-    else:
-        explicit = quantization_config if quantization_config is not None else inline_explicit
-        loaded_cfg = load_quantization_config(path, explicit)
-
+    loaded_cfg = load_quantization_config(path, quantization_config)
     if loaded_cfg is None:
         quant = normalize_quant_config(quant_config(quantization, presets))
-        preset_inline = _inline_quantization_config(quant) if quantization_config is None else None
-        if preset_inline is None:
-            effective = _effective_quantization(quant, user_quantization, presets, None)
-            return ResolvedQuantConfig(config=quant, quantization=effective, prequant_cfg=None)
-        loaded_cfg = load_quantization_config(path, preset_inline)
-        quantization = quant
+        effective = _effective_quantization(quant, quantization, presets, None)
+        return ResolvedQuantConfig(config=quant, quantization=effective, prequant_cfg=None)
 
     method = loaded_cfg.get("quant_method")
     mod = _load_method_module(method) if isinstance(method, str) else None
@@ -303,29 +256,8 @@ def resolve_quant_config(
     if not callable(resolver):
         raise ValueError(f"unsupported checkpoint quantization_config {loaded_cfg!r}")
     quant = resolver(path, loaded_cfg, quantization, presets, default_groups)
-    effective = _effective_quantization(quant, user_quantization, presets, loaded_cfg)
+    effective = _effective_quantization(quant, quantization, presets, loaded_cfg)
     return ResolvedQuantConfig(config=quant, quantization=effective, prequant_cfg=loaded_cfg)
-
-
-def resolve_checkpoint_quant_config(
-    path: str | Path | None,
-    quantization: Any,
-    presets: Mapping[str, QuantConfig],
-    *,
-    default_groups: tuple[str, ...] = (),
-    quantization_config: Any = None,
-    prequant_cfg: Mapping[str, Any] | None = None,
-) -> tuple[QuantConfig, dict[str, Any] | None]:
-    """Resolve ``quantization`` and optional pre-quantized checkpoint metadata into ``(QuantConfig, prequant_cfg)``."""
-    resolved = resolve_quant_config(
-        path,
-        quantization,
-        presets,
-        default_groups=default_groups,
-        quantization_config=quantization_config,
-        prequant_cfg=prequant_cfg,
-    )
-    return resolved.config, resolved.prequant_cfg
 
 
 __all__ = [
@@ -334,7 +266,6 @@ __all__ = [
     "canonical_method_name",
     "load_quantization_config",
     "normalize_quant_config",
-    "resolve_checkpoint_quant_config",
     "resolve_quant_config",
     "validate_method_options",
     "validate_quant_platform",

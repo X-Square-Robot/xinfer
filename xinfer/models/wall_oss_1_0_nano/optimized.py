@@ -41,9 +41,9 @@ OPTIMIZED_STAGE_OPS = {
                "flow_velocity_euler"),
 }
 ACTION_STAGE_OPS_HIFP8 = (
-    "hifloat8_quantize", "hifloat8_gemm_epilogue", "hifloat8_gemm_glu_quantize", "zero_centered_rms_norm", "rope_full",
-    "gated_kvcache_attention", "modulated_rms_norm", "gated_residual_modulated_rms_norm",
-    "identity_layer_norms_", "hifloat8_modulated_rms_norm_quantize",
+    "hifloat8_quantize", "hifloat8_gemm_epilogue", "hifloat8_gemm_glu_quantize", "hifloat8_qkv_rope_epilogue",
+    "zero_centered_rms_norm", "rope_full", "gated_kvcache_attention", "modulated_rms_norm",
+    "gated_residual_modulated_rms_norm", "identity_layer_norms_", "hifloat8_modulated_rms_norm_quantize",
     "hifloat8_gated_residual_modulated_rms_norm_quantize", "hifloat8_identity_layer_norms_quantize",
     "flow_input_embed", "flow_velocity_euler",
 )

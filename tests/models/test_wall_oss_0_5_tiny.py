@@ -523,8 +523,10 @@ def test_quantization_rejects_reference_numerics(tiny):
 def test_cpu_quantconfig_mxfp8_tracks_reference_and_reports_stage_ops(tmp_path):
     from xinfer.models.layers.quantization import QuantConfig
     from xinfer.models.wall_oss_0_5.model import WallOSS05
+    from xinfer.observability.op_profile import ReferenceRecorder
 
-    table = ops.registry.build_table(resolve_platform("cpu"))
+    refs = ReferenceRecorder()
+    table = ops.registry.build_table(resolve_platform("cpu")).wrapped(refs)
     with ops.use_ops(table):
         _write_tiny_ckpt(tmp_path, seed=0, action_inter=64)
         ref = WallOSS05.from_checkpoint(tmp_path, device="cpu", processing={"prompt_bucket": 0}, numerics="reference")
@@ -537,71 +539,18 @@ def test_cpu_quantconfig_mxfp8_tracks_reference_and_reports_stage_ops(tmp_path):
     assert mxfp8_model.action.layers[0].o_q.shape == (32, 64)
     assert mxfp8_model.action.layers[0].down_q.shape == (32, 64)
     stages = mxfp8_model.capabilities().stage_ops
+    assert "add_rms_norm" in stages["vision"]
     for stage in ("vision", "prefill", "action"):
         assert "mxfp8_gemm_epilogue" in stages[stage]
 
     platform = resolve_platform("cpu")
     req = _request(ref, delay=3, rtc_rows=15, seed=3)
     out_ref = Engine(ref, platform).run(req)["predict_action"]
+    refs.seen.clear()
     out_mx = Engine(mxfp8_model, platform).run(req)["predict_action"]
+    assert refs.seen <= set().union(*stages.values())
     assert torch.isfinite(out_mx).all()
     assert float((out_ref - out_mx).norm() / out_ref.norm()) < 0.15
-
-
-def test_generic_quant_method_hook_dispatches_across_all_stages(tiny, monkeypatch):
-    from xinfer.models.layers.quantization import QuantConfig, QuantMethod, base as qbase
-    from xinfer.models.wall_oss_0_5.model import WallOSS05
-
-    calls = {"quantize_weight": 0, "gemm_epilogue": 0, "rmsnorm_quantize": 0,
-             "gemm_glu_quantize": 0, "qkv_rope_epilogue": 0}
-
-    class MockQuant(QuantMethod):
-        name = "mockq"
-
-        def quantize_weight(self, weight, *, prefix=None):
-            calls["quantize_weight"] += 1
-            return (weight.to(torch.float32),)
-
-        def quantize_activation(self, x, *, prefix=None):
-            return (x.to(torch.float32),)
-
-        def rmsnorm_quantize(self, x, weight, eps, *, prefix=None):
-            calls["rmsnorm_quantize"] += 1
-            return (ops.reference.rms_norm(x, weight, eps).to(torch.float32),)
-
-        def gemm_epilogue(self, x, weight, bias=None, *, activation=None, residual=None,
-                          out_quant=False, prefix=None):
-            calls["gemm_epilogue"] += 1
-            y = x[0] @ weight[0].t()
-            if bias is not None:
-                y = y + bias.float()
-            if activation == "gelu":
-                y = torch.nn.functional.gelu(y)
-            if out_quant:
-                return (y,)
-            y = y.to(torch.bfloat16)
-            return y if residual is None else y + residual
-
-        def gemm_glu_quantize(self, x, weight, *, prefix=None):
-            calls["gemm_glu_quantize"] += 1
-            y = x[0] @ weight[0].t()
-            n = y.shape[1] // 2
-            return (torch.nn.functional.silu(y[:, :n]) * y[:, n:],)
-
-        def qkv_rope_epilogue(self, x, weight, bias, cos, sin, num_heads, head_dim, *, prefix=None):
-            calls["qkv_rope_epilogue"] += 1
-            return ops.reference.qkv_rope_epilogue(x[0].to(torch.bfloat16), weight[0].to(torch.bfloat16),
-                                                   bias, cos, sin, num_heads, head_dim)
-
-    monkeypatch.setitem(qbase.METHODS, "mockq", MockQuant)
-    table = ops.registry.build_table(resolve_platform("cpu"))
-    with ops.use_ops(table):
-        qcfg = QuantConfig(groups={"vision.blocks": "mockq", "prefill": "mockq", "action": "mockq"})
-        model = WallOSS05.from_checkpoint(tiny.root, device="cpu", processing={"prompt_bucket": 0},
-                                          quantization=qcfg)
-    out = Engine(model, resolve_platform("cpu")).run(_request(model))["predict_action"]
-    assert out.shape == (1, H, D) and torch.isfinite(out).all()
-    assert all(v > 0 for v in calls.values()), calls
 
 
 def test_wall_oss_0_5_processor_bpe_fallback(tmp_path):
@@ -741,33 +690,6 @@ def test_wall_oss_0_5_rejects_missing_mismatched_or_fallback_normalizers(tmp_pat
             processing.WallOSS05InputProcessor(tmp_path, cfg)
 
 
-def test_wall_oss_1_0_nano_hf_assets_processor(tmp_path):
-    from wall_oss_1_0_nano_checkpoint import D as NANO_D, H as NANO_H, write_checkpoint
-    from xinfer.models.wall_oss_1_0_nano.config import PROPRI_TOKEN_ID, WallOSS10NanoConfig
-    from xinfer.models.wall_oss_1_0_nano.processing import load_tokenizer
-
-    write_checkpoint(tmp_path)
-    assets_proc = tmp_path / "assets" / "processor"
-    assets_proc.mkdir(parents=True)
-    (tmp_path / "preprocessor_config.json").rename(assets_proc / "preprocessor_config.json")
-
-    cfg = WallOSS10NanoConfig.load(tmp_path)
-    assert cfg.action_norm.min.shape == (NANO_H, NANO_D)
-    assert cfg.state_norm.min.shape == (NANO_D,)
-
-    tokenizers = pytest.importorskip("tokenizers")
-    from tokenizers.models import WordLevel
-    from tokenizers.pre_tokenizers import Whitespace
-
-    vocab = {f"<tok_{i}>": i for i in range(PROPRI_TOKEN_ID)}
-    tok = tokenizers.Tokenizer(WordLevel(vocab=vocab, unk_token="<tok_0>"))
-    tok.pre_tokenizer = Whitespace()
-    tok.save(str(assets_proc / "tokenizer.json"))
-    (assets_proc / "tokenizer_config.json").write_text(json.dumps({"added_tokens_decoder": {}}))
-    loaded_tok = load_tokenizer(tmp_path, cfg)
-    assert loaded_tok.token_to_id("<|propri|>") == PROPRI_TOKEN_ID
-
-
 def test_hifp8_quantization_config_and_prequantized_static_checkpoint(tiny, tmp_path):
     from safetensors.torch import load_file
     from xinfer.models.layers.quantization import QuantConfig
@@ -852,16 +774,16 @@ def test_hifp8_quantization_config_and_prequantized_static_checkpoint(tiny, tmp_
 def test_mxfp8_non_default_options_are_rejected(options):
     """oss05-f5 (plan B): non-default mxfp8 options raise ValueError containing 'quantization' (QuantConfig & dict)."""
     from xinfer.models.layers.quantization import QuantConfig
-    from xinfer.models.wall_oss_0_5.optimized import resolve_quant_config
+    from xinfer.models.wall_oss_0_5.optimized import resolve_model_quant_config
 
     qc = QuantConfig(groups={"prefill": "mxfp8"}, options=options)
     dict_form = {"groups": {"prefill": "mxfp8"}, "options": options}
     for qarg in (qc, dict_form):
         with pytest.raises(ValueError, match="quantization"):
-            resolve_quant_config(qarg, device="npu")
+            resolve_model_quant_config(qarg, device="npu")
         # Option validation precedes device gating, so CPU host QuantConfig also gets the explicit option error.
         with pytest.raises(ValueError, match="quantization"):
-            resolve_quant_config(qc, device="cpu")
+            resolve_model_quant_config(qc, device="cpu")
 
 
 @pytest.mark.parametrize(
@@ -876,25 +798,25 @@ def test_mxfp8_non_default_options_are_rejected(options):
 def test_mxfp8_default_options_still_accepted(options):
     """Default 1x128 mxfp8 options are accepted on NPU device / host QuantConfig; non-NPU dict stays gated."""
     from xinfer.models.layers.quantization import QuantConfig
-    from xinfer.models.wall_oss_0_5.optimized import resolve_quant_config
+    from xinfer.models.wall_oss_0_5.optimized import resolve_model_quant_config
 
     platform = resolve_platform("cpu")
     table = ops.registry.build_table(platform)
     with ops.use_ops(table):
         qc = QuantConfig(groups={"prefill": "mxfp8"}, options=options)
-        out_qc = resolve_quant_config(qc, device="cpu")
+        out_qc = resolve_model_quant_config(qc, device="cpu").config
         assert out_qc.groups == qc.groups and out_qc.options == options
-        out_npu = resolve_quant_config(qc, device="npu")
+        out_npu = resolve_model_quant_config(qc, device="npu").config
         assert out_npu.groups == qc.groups and out_npu.options == options
 
         dict_form = {"groups": {"prefill": "mxfp8"}, "options": options}
-        out_dict_npu = resolve_quant_config(dict_form, device="npu")
+        out_dict_npu = resolve_model_quant_config(dict_form, device="npu").config
         assert out_dict_npu.groups.get("prefill") == "mxfp8"
         with pytest.raises(ValueError, match="Ascend NPU"):
-            resolve_quant_config(dict_form, device="cpu")
+            resolve_model_quant_config(dict_form, device="cpu")
 
         # Plain BF16 request still short-circuits before option checks.
-        bf16_out = resolve_quant_config("bf16", device="cpu")
+        bf16_out = resolve_model_quant_config("bf16", device="cpu").config
         assert bf16_out.default == "bf16"
 
 

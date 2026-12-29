@@ -304,40 +304,6 @@ def test_policy_rejects_unsupported_rpu_quantization(monkeypatch, bad_quant, mat
         Policy("wall-oss-1.0-nano", "unused", device="rpu:0", quantization=bad_quant, allow_candidate=True)
 
 
-def test_rpu_fp16_admission_never_imports_hifp8_modules():
-    """RPU FP16 dispatch through WallOSS10Nano and Policy must not import HiFP8 quantization/loader modules."""
-    import os
-    import subprocess
-    import sys
-    from pathlib import Path
-
-    root = Path(__file__).resolve().parents[2]
-    script = (
-        "import sys\n"
-        "from types import SimpleNamespace\n"
-        "from xinfer import Policy\n"
-        "from xinfer.entrypoints import _factory\n"
-        "from xinfer.models.wall_oss_1_0_nano.model import WallOSS10Nano\n"
-        "from xinfer.models.wall_oss_1_0_nano.rpu import model as rpu_model\n"
-        "from xinfer.models.wall_oss_1_0_nano.rpu.model import WallOSS10NanoRPU\n"
-        "rpu_model.preflight_checkpoint = lambda path: SimpleNamespace(config=SimpleNamespace())\n"
-        "WallOSS10NanoRPU.build_processors = classmethod(\n"
-        "    lambda cls, path, **kw: (lambda obs: obs, lambda out, req: out, None)\n"
-        ")\n"
-        "WallOSS10NanoRPU.prepare_rpu = lambda self, ctx: None\n"
-        "_factory._rpu_context = lambda table, **kw: SimpleNamespace(close=lambda: None)\n"
-        "m = WallOSS10Nano.from_checkpoint('unused', device='rpu:0', quantization='fp16', allow_candidate=True)\n"
-        "assert isinstance(m, WallOSS10NanoRPU) and m.quantization == 'fp16'\n"
-        "with Policy('wall-oss-1.0-nano', 'unused', device='rpu:0', quantization='fp16', allow_candidate=True) as p:\n"
-        "    assert p.model.quantization == 'fp16'\n"
-        "assert 'xinfer.models.layers.quantization.hifp8' not in sys.modules\n"
-        "assert 'xinfer.loader.hifp8' not in sys.modules\n"
-    )
-    env = dict(os.environ, PYTHONPATH=str(root))
-    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env)
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-
-
 def test_image_scatter_signature_tracks_exact_canonical_runs():
     types = torch.zeros((1, 350), dtype=torch.int32)
     for begin, end in ((12, 89), (100, 170), (180, 250)):

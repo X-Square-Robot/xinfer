@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+import inspect
 
 import torch
 
@@ -289,6 +290,11 @@ FORMULAS: dict[str, Callable[..., OpCost]] = {formula.__name__: formula for form
     prefix_kvcache_attention, flow_velocity_euler)}
 FORMULAS["mxfp8_qkv_rope_split"] = mxfp8_qkv_rope_epilogue
 FORMULAS["qkv_rope_split"] = qkv_rope_epilogue
+_SIGNATURES = {name: inspect.signature(fn) for name, fn in FORMULAS.items()}
+_MX_KVCACHE_BIAS_ROPE_SIG = inspect.signature(
+    lambda x_pair, weight_pair, bias, cos, sin, keys, values, num_heads, kv_heads, head_dim, *, start=0, q_bnsd=True:
+    None
+)
 
 
 def op_cost(name: str, args: tuple, kwargs: Mapping[str, object], outputs) -> OpCost:
@@ -306,5 +312,29 @@ def op_cost(name: str, args: tuple, kwargs: Mapping[str, object], outputs) -> Op
     """
     formula = FORMULAS.get(name)
     if formula is not None:
-        return formula(*args, **kwargs)
+        try:
+            return formula(*args, **kwargs)
+        except TypeError:
+            if name == "mxfp8_qkv_rope_epilogue":
+                try:
+                    bound = _MX_KVCACHE_BIAS_ROPE_SIG.bind(*args, **kwargs).arguments
+                except TypeError:
+                    bound = None
+                if (
+                    bound is not None
+                    and isinstance(bound["x_pair"], (tuple, list))
+                    and isinstance(bound["weight_pair"], (tuple, list))
+                    and isinstance(bound["keys"], torch.Tensor)
+                    and isinstance(bound["values"], torch.Tensor)
+                ):
+                    x, weight = bound["x_pair"], bound["weight_pair"]
+                    return _gemm(
+                        "mxfp8", *x, *weight, bound["bias"],
+                        x[0].shape[1], weight[0].shape[0], (bound["cos"], bound["sin"]),
+                    )
+            try:
+                _SIGNATURES[name].bind(*args, **kwargs)
+            except TypeError:
+                return OpCost(0, _bytes(*args, *kwargs.values()), _bytes(outputs), "memory")
+            raise
     return OpCost(0, _bytes(*args, *kwargs.values()), _bytes(outputs), "memory")

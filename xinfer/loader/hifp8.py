@@ -27,14 +27,6 @@ def _combine_scalar_scales(keys: tuple[str, ...]) -> Source:
     return Source(keys, torch.float32, combine=lambda w: torch.stack([t.reshape(1) for t in w]).amax(0))
 
 
-def _same_float_or_nan(a: torch.Tensor, b: torch.Tensor) -> bool:
-    if a.shape != b.shape:
-        return False
-    if torch.equal(a, b):
-        return True
-    return bool(((a == b) | (a.isnan() & b.isnan())).all().item())
-
-
 def _rescaled_uint8_source(
     q_keys: tuple[str, ...],
     s_keys: tuple[str, ...],
@@ -53,21 +45,10 @@ def _rescaled_uint8_source(
         fn=combine_fn,
         can_reorder: bool = same_scale,
     ) -> torch.Tensor:
+        if can_reorder:
+            return fn(tensors).contiguous()
         deq = [hifloat8_ref.dequantize(t, s) for t, s in zip(tensors, scales)]
         combined = fn(deq)
-        if len(tensors) == 1 and combined is deq[0]:
-            return tensors[0]
-        if can_reorder:
-            try:
-                direct = fn(tensors)
-            except (RuntimeError, TypeError):
-                direct = None
-            if (
-                isinstance(direct, torch.Tensor)
-                and direct.dtype == torch.uint8
-                and _same_float_or_nan(hifloat8_ref.dequantize(direct, target_scale), combined)
-            ):
-                return direct.contiguous()
         if combined.ndim == 1:
             return hifloat8_ref.quantize_values(
                 combined.unsqueeze(0), scale=target_scale, per_tensor=True

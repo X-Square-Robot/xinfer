@@ -107,7 +107,7 @@ finally:
     policy.engine.shutdown()
 ```
 
-Allowed keys inside `QuantConfig(options={"hifp8": {...}})` are intentionally minimal: `quantize_attention` (`bool`), `quantization_config` (path or dict), `act_scales` (in-memory dict for unit tests), and `allow_cpu` (`bool`, CPU reference tests only).
+Allowed keys inside `QuantConfig(options={"hifp8": {...}})` are intentionally minimal: `quantize_attention` (`bool`), `act_scales` (in-memory dict for unit tests), and `allow_cpu` (`bool`, CPU reference tests only); pass top-level `quantization_config=...` to `Policy` / `from_checkpoint` when overriding `quantization_config.json`.
 
 ## Summary Results (Ascend 950DT, CANN 9.3.0)
 
