@@ -82,72 +82,6 @@ class Normalizer:
         state = torch.load(path, map_location="cpu", weights_only=True)
         return cls(state[f"min.{key}"].numpy().astype(np.float32), state[f"delta.{key}"].numpy().astype(np.float32))
 
-    @classmethod
-    def load_from_checkpoint(cls, checkpoint: Path, kind: str, key: str) -> tuple[Normalizer, str]:
-        """Load ``normalizer_<kind>.pth`` or fall back to embedded safetensors normalizers."""
-        import torch
-
-        pth = checkpoint / f"normalizer_{kind}.pth"
-        pth_state = torch.load(pth, map_location="cpu", weights_only=True) if pth.exists() else None
-        pth_keys: set[str] = set()
-        if pth_state is not None:
-            pth_keys = {
-                k.removeprefix("min.")
-                for k in pth_state
-                if k.startswith("min.") and f"delta.{k.removeprefix('min.')}" in pth_state
-            }
-            if key in pth_keys:
-                return cls(
-                    pth_state[f"min.{key}"].numpy().astype(np.float32),
-                    pth_state[f"delta.{key}"].numpy().astype(np.float32),
-                ), key
-
-        ckpt = None
-        sf_matches: dict[str, str] = {}
-        if (checkpoint / "model.safetensors").exists() or (checkpoint / "model.safetensors.index.json").exists():
-            from xinfer.loader import SafetensorsCheckpoint
-
-            ckpt = SafetensorsCheckpoint(checkpoint)
-            all_sf = set(ckpt.keys())
-            for prefix in (f"model.action_processor.normalizer_{kind}.", f"action_preprocessor.normalizer_{kind}."):
-                for k in all_sf:
-                    if k.startswith(f"{prefix}min."):
-                        emb = k.removeprefix(f"{prefix}min.")
-                        if f"{prefix}delta.{emb}" in all_sf and emb not in sf_matches:
-                            sf_matches[emb] = prefix
-            if key in sf_matches:
-                p = sf_matches[key]
-                return cls(
-                    ckpt.get(f"{p}min.{key}").numpy().astype(np.float32),
-                    ckpt.get(f"{p}delta.{key}").numpy().astype(np.float32),
-                ), key
-
-        def _pick(avail: set[str]) -> str | None:
-            if key in avail:
-                return key
-            if key == NORM_KEY and "ex_normal" in avail:
-                return "ex_normal"
-            if len(avail) == 1:
-                return next(iter(avail))
-            return None
-
-        if pth_state is not None:
-            fb = _pick(pth_keys)
-            if fb is not None:
-                return cls(
-                    pth_state[f"min.{fb}"].numpy().astype(np.float32),
-                    pth_state[f"delta.{fb}"].numpy().astype(np.float32),
-                ), fb
-        if ckpt is not None:
-            fb = _pick(set(sf_matches))
-            if fb is not None:
-                p = sf_matches[fb]
-                return cls(
-                    ckpt.get(f"{p}min.{fb}").numpy().astype(np.float32),
-                    ckpt.get(f"{p}delta.{fb}").numpy().astype(np.float32),
-                ), fb
-        raise KeyError(f"normalizer_{kind} lacks key {key!r} in {checkpoint}")
-
 
 @dataclass(frozen=True)
 class ModelGeometry:
@@ -390,19 +324,10 @@ class WallOSS10NanoConfig:
         horizon = int(task["action_horizon_flow"])
         dof_config = tuple((k, int(d)) for k, d in task["dof_config"].items())
         agent_pos_config = tuple((k, int(d)) for k, d in task["agent_pos_config"].items())
-        action_dim = sum(d for _, d in dof_config)
-        state_dim = sum(d for _, d in agent_pos_config)
-        action_norm, resolved_norm_key = Normalizer.load_from_checkpoint(root, "action", norm_key)
-        state_norm, _ = Normalizer.load_from_checkpoint(root, "propri", resolved_norm_key)
-        if action_norm.min.shape == (action_dim,) and action_norm.delta.shape == (action_dim,):
-            action_norm = Normalizer(
-                np.broadcast_to(action_norm.min, (horizon, action_dim)).copy(),
-                np.broadcast_to(action_norm.delta, (horizon, action_dim)).copy(),
-            )
-        if (action_norm.min.shape != (horizon, action_dim)
-                or action_norm.delta.shape != (horizon, action_dim)
-                or state_norm.min.shape != (state_dim,)
-                or state_norm.delta.shape != (state_dim,)):
+        action_norm = Normalizer.load(root / "normalizer_action.pth", norm_key)
+        state_norm = Normalizer.load(root / "normalizer_propri.pth", norm_key)
+        if (action_norm.min.shape != (horizon, sum(d for _, d in dof_config))
+                or state_norm.min.shape != (sum(d for _, d in agent_pos_config),)):
             raise ValueError("normalizer statistics do not match the checkpoint's action/state layout")
         size_cfg = image.get("size") or {}
         min_pixels = int(size_cfg.get("shortest_edge", image.get("min_pixels", 65536)))
@@ -434,9 +359,9 @@ class WallOSS10NanoConfig:
             merge_size=int(image["merge_size"]),
             image_mean=tuple(image["image_mean"]),
             image_std=tuple(image["image_std"]),
-            norm_key=resolved_norm_key,
+            norm_key=norm_key,
             embodiment=names[embodiment_type],
-            frequency_hz=FREQUENCY_HZ.get(resolved_norm_key, 32),
+            frequency_hz=FREQUENCY_HZ[norm_key],
             relative_action=bool(text.get("use_relative_action", False)),
             state_bins=int(epilogue["state_bins"]),
             max_instruction_words=int(text.get("max_instruction_words", 256)),

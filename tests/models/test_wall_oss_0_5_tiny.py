@@ -61,7 +61,7 @@ def _config(root: Path, *, horizon: int = H, action_inter: int = 48, vit_inter: 
 
 def _write_tiny_ckpt(
     root: Path, *, seed: int = 0, horizon: int = H, action_inter: int = 48, vit_inter: int = 40,
-    resolution=None, shape_override=None, extra_tensors=None, write_pth_norm: bool = True,
+    resolution=None, shape_override=None,
 ):
     from xinfer.models.wall_oss_0_5.config import WallOSS05Config
     from xinfer.models.wall_oss_0_5.model import WallOSS05, weight_mapping
@@ -79,12 +79,9 @@ def _write_tiny_ckpt(
             shape = shape_override(key, shape)
         tensors[key] = torch.randn(shape) * 0.2
     tensors["model.embed_tokens.weight"] = torch.randn(ROWS, 64) * 0.2
-    if extra_tensors:
-        tensors.update(extra_tensors)
     save_file(tensors, str(root / "model.safetensors"))
-    if write_pth_norm:
-        stats = {"min.ex_normal": torch.randn(horizon, D), "delta.ex_normal": torch.rand(horizon, D) + 0.5}
-        torch.save(stats, root / "normalizer_action.pth")
+    stats = {"min.ex_normal": torch.randn(horizon, D), "delta.ex_normal": torch.rand(horizon, D) + 0.5}
+    torch.save(stats, root / "normalizer_action.pth")
 
 
 @pytest.fixture(scope="module")
@@ -443,11 +440,10 @@ def test_image_preprocess_device_is_validated():
         ProcessingConfig(image_preprocess_device="cuda")
 
 
-def test_hf_layout_pads_vit_mlp_and_broadcasts_1d_and_embedded_normalizers(tmp_path):
+def test_hf_layout_pads_vit_mlp(tmp_path):
     from xinfer.models.wall_oss_0_5.model import WallOSS05
 
     horizon_hf, stored_vit_w = 32, 36
-    act_min_1d, act_delta_1d = torch.randn(D), torch.rand(D) + 0.5
 
     def _vit_unpadded_shape(key: str, shape: tuple[int, ...]) -> tuple[int, ...]:
         if "mlp.gate_up_proj.weight" in key:
@@ -462,21 +458,13 @@ def test_hf_layout_pads_vit_mlp_and_broadcasts_1d_and_embedded_normalizers(tmp_p
     with ops.use_ops(table):
         _write_tiny_ckpt(
             tmp_path, seed=1, horizon=horizon_hf, action_inter=64, vit_inter=stored_vit_w,
-            resolution={"face_view": 112}, shape_override=_vit_unpadded_shape, write_pth_norm=False,
-            extra_tensors={
-                "action_preprocessor.normalizer_action.min.ex_normal": act_min_1d,
-                "action_preprocessor.normalizer_action.delta.ex_normal": act_delta_1d,
-                "action_preprocessor.normalizer_propri.min.ex_normal": torch.zeros(D),
-                "action_preprocessor.normalizer_propri.delta.ex_normal": torch.ones(D),
-            },
+            resolution={"face_view": 112}, shape_override=_vit_unpadded_shape,
         )
-        # Load without standalone normalizer_*.pth (uses embedded safetensors fallback)
         opt = WallOSS05.from_checkpoint(tmp_path, device="cpu", processing={"prompt_bucket": 0})
         ref = WallOSS05.from_checkpoint(tmp_path, device="cpu", processing={"prompt_bucket": 0}, numerics="reference")
     assert opt.load_report.unused_keys == ()
     assert ref.load_report.unused_keys == ()
     assert opt.action_min.shape == (horizon_hf, D)
-    assert torch.equal(opt.action_min[0], act_min_1d) and torch.equal(opt.action_min[-1], act_min_1d)
     blk0 = opt.vision.blocks[0]
     assert blk0.gate_up_weight.shape == (256, 32)
     assert (blk0.gate_up_weight[stored_vit_w:128] == 0).all()
@@ -484,12 +472,6 @@ def test_hf_layout_pads_vit_mlp_and_broadcasts_1d_and_embedded_normalizers(tmp_p
     assert (blk0.gate_up_bias[stored_vit_w:128] == 0).all()
     assert (blk0.gate_up_bias[128 + stored_vit_w:] == 0).all()
     assert (blk0.down_weight[:, stored_vit_w:] == 0).all()
-
-    # Also verify standalone 1D [D] normalizer_action.pth broadcasts cleanly
-    torch.save({"min.ex_normal": act_min_1d, "delta.ex_normal": act_delta_1d}, tmp_path / "normalizer_action.pth")
-    with ops.use_ops(table):
-        opt_pth = WallOSS05.from_checkpoint(tmp_path, device="cpu", processing={"prompt_bucket": 0})
-    assert torch.equal(opt_pth.action_min, opt.action_min)
 
     # Run all 3 stages with H=32
     from xinfer.models.layers.vision.qwen2_5_vit import vision_layout
@@ -622,19 +604,15 @@ def test_generic_quant_method_hook_dispatches_across_all_stages(tiny, monkeypatc
     assert all(v > 0 for v in calls.values()), calls
 
 
-def test_wall_oss_0_5_processor_handles_1d_normalizer_and_bpe_fallback(tmp_path):
+def test_wall_oss_0_5_processor_bpe_fallback(tmp_path):
     from xinfer.models.wall_oss_0_5.config import BASE_VOCAB_SIZE, PAD_TOKEN_ID, WallOSS05Config
-    from xinfer.models.wall_oss_0_5.processing import (
-        Normalizer, WallOSS05InputProcessor, load_wall_oss_0_5_normalizer_tensors,
-    )
+    from xinfer.models.wall_oss_0_5.processing import WallOSS05InputProcessor
 
     _config(tmp_path)
-    for name in ("action", "propri"):
-        torch.save({"min.ex_normal": torch.zeros(D), "delta.ex_normal": torch.ones(D)},
-                   tmp_path / f"normalizer_{name}.pth")
-    min_t, delta_t = load_wall_oss_0_5_normalizer_tensors(tmp_path, "action", "ex_normal")
-    assert min_t.shape == (D,) and delta_t.shape == (D,)
-    assert Normalizer.load_from_checkpoint(tmp_path, "propri", "ex_normal").min.shape == (D,)
+    torch.save({"min.ex_normal": torch.zeros(H, D), "delta.ex_normal": torch.ones(H, D)},
+               tmp_path / "normalizer_action.pth")
+    torch.save({"min.ex_normal": torch.zeros(D), "delta.ex_normal": torch.ones(D)},
+               tmp_path / "normalizer_propri.pth")
 
     tokenizers = pytest.importorskip("tokenizers")
     from tokenizers.decoders import ByteLevel as ByteLevelDecoder
@@ -664,24 +642,114 @@ def test_wall_oss_0_5_processor_handles_1d_normalizer_and_bpe_fallback(tmp_path)
     assert req.tensors["input_ids"].ndim == 2
 
 
-def test_wall_oss_1_0_nano_hf_assets_processor_and_embedded_normalizer_fallback(tmp_path):
+def test_wall_oss_0_5_rejects_missing_mismatched_or_fallback_normalizers(tmp_path, monkeypatch):
+    from safetensors.torch import load_file
+    from xinfer.models.wall_oss_0_5 import processing
+    from xinfer.models.wall_oss_0_5.config import ACTION_TOKEN, ACTION_TOKEN_ID, WallOSS05Config
+    from xinfer.models.wall_oss_0_5.model import WallOSS05
+
+    special = {
+        processing.IMAGE_PAD: IMAGE_TOKEN,
+        processing.VISION_START: 251,
+        processing.VISION_END: 252,
+        ACTION_TOKEN: ACTION_TOKEN_ID,
+    }
+    pattern = "(" + "|".join(re.escape(token) for token in special) + ")"
+    fake_tok = SimpleNamespace(
+        encode=lambda text, add_special_tokens=False: SimpleNamespace(
+            ids=[special.get(part, 1) for part in re.split(pattern, text) if part]
+        ),
+        get_added_tokens_decoder=lambda: {
+            index: SimpleNamespace(content=token) for token, index in special.items()
+        },
+    )
+    monkeypatch.setattr(processing, "load_tokenizer", lambda checkpoint: fake_tok)
+
+    table = ops.registry.build_table(resolve_platform("cpu"))
+    with ops.use_ops(table):
+        _write_tiny_ckpt(tmp_path, seed=0)
+        # Embed safetensors normalizer keys as in production checkpoints: must appear in unused_keys
+        # (never silently stripped or used as a fallback when .pth files are missing or mismatched).
+        embedded = {
+            "action_preprocessor.normalizer_action.min.ex_normal": torch.zeros(H, D),
+            "action_preprocessor.normalizer_action.delta.ex_normal": torch.ones(H, D),
+            "action_preprocessor.normalizer_propri.min.ex_normal": torch.zeros(D),
+            "action_preprocessor.normalizer_propri.delta.ex_normal": torch.ones(D),
+        }
+        sf_tensors = load_file(str(tmp_path / "model.safetensors"))
+        sf_tensors.update(embedded)
+        save_file(sf_tensors, str(tmp_path / "model.safetensors"))
+        torch.save({"min.ex_normal": torch.zeros(D), "delta.ex_normal": torch.ones(D)},
+                   tmp_path / "normalizer_propri.pth")
+
+        cfg = replace(WallOSS05Config.load(tmp_path), resolution={"face_view": 112})
+        loaded = WallOSS05.from_checkpoint(tmp_path, device="cpu", processing={"prompt_bucket": 0})
+        assert set(embedded) <= set(loaded.load_report.unused_keys)
+        proc = processing.WallOSS05InputProcessor(tmp_path, cfg)
+        assert proc.action_norm.min.shape == (H, D) and proc.state_norm.min.shape == (D,)
+
+        # Explicit typo / unknown norm_key -> KeyError in both model and input processor.
+        with pytest.raises(KeyError):
+            WallOSS05.from_checkpoint(tmp_path, device="cpu", norm_key="ex_norml")
+        with pytest.raises(KeyError):
+            processing.WallOSS05InputProcessor(
+                tmp_path, cfg, processing.ProcessingConfig(norm_key="ex_norml")
+            )
+
+        # Action (ex_normal) vs propri (other_dataset) dataset mismatch -> KeyError (no single-key fallback).
+        torch.save({"min.other_dataset": torch.zeros(D), "delta.other_dataset": torch.ones(D)},
+                   tmp_path / "normalizer_propri.pth")
+        with pytest.raises(KeyError):
+            processing.WallOSS05InputProcessor(tmp_path, cfg)
+
+        # Cross-model alias ("ex_normal" -> "x2_normal") with multiple available keys -> KeyError.
+        multi_act = {
+            "min.x2_normal": torch.zeros(H, D), "delta.x2_normal": torch.ones(H, D),
+            "min.other_dataset": torch.zeros(H, D), "delta.other_dataset": torch.ones(H, D),
+        }
+        multi_prop = {
+            "min.x2_normal": torch.zeros(D), "delta.x2_normal": torch.ones(D),
+            "min.other_dataset": torch.zeros(D), "delta.other_dataset": torch.ones(D),
+        }
+        torch.save(multi_act, tmp_path / "normalizer_action.pth")
+        torch.save(multi_prop, tmp_path / "normalizer_propri.pth")
+        with pytest.raises(KeyError):
+            WallOSS05.from_checkpoint(tmp_path, device="cpu")
+        with pytest.raises(KeyError):
+            processing.WallOSS05InputProcessor(tmp_path, cfg)
+
+        # 1D [D] action normalizer -> ValueError (no silent 1D -> [H, D] broadcast).
+        torch.save({"min.ex_normal": torch.zeros(D), "delta.ex_normal": torch.ones(D)},
+                   tmp_path / "normalizer_action.pth")
+        torch.save({"min.ex_normal": torch.zeros(D), "delta.ex_normal": torch.ones(D)},
+                   tmp_path / "normalizer_propri.pth")
+        with pytest.raises(ValueError, match="action normalizer"):
+            WallOSS05.from_checkpoint(tmp_path, device="cpu")
+        with pytest.raises(ValueError, match="normalizer"):
+            processing.WallOSS05InputProcessor(tmp_path, cfg)
+
+        # Missing .pth files -> FileNotFoundError even when embedded safetensors normalizer keys exist.
+        torch.save({"min.ex_normal": torch.zeros(H, D), "delta.ex_normal": torch.ones(H, D)},
+                   tmp_path / "normalizer_action.pth")
+        (tmp_path / "normalizer_propri.pth").unlink()
+        with pytest.raises(FileNotFoundError):
+            processing.WallOSS05InputProcessor(tmp_path, cfg)
+        (tmp_path / "normalizer_action.pth").unlink()
+        with pytest.raises(FileNotFoundError):
+            WallOSS05.from_checkpoint(tmp_path, device="cpu")
+        with pytest.raises(FileNotFoundError):
+            processing.WallOSS05InputProcessor(tmp_path, cfg)
+
+
+def test_wall_oss_1_0_nano_hf_assets_processor(tmp_path):
     from wall_oss_1_0_nano_checkpoint import D as NANO_D, H as NANO_H, write_checkpoint
     from xinfer.models.wall_oss_1_0_nano.config import PROPRI_TOKEN_ID, WallOSS10NanoConfig
     from xinfer.models.wall_oss_1_0_nano.processing import load_tokenizer
 
     write_checkpoint(tmp_path)
-    # Move preprocessor_config.json into assets/processor/ and remove .pth normalizers
     assets_proc = tmp_path / "assets" / "processor"
     assets_proc.mkdir(parents=True)
     (tmp_path / "preprocessor_config.json").rename(assets_proc / "preprocessor_config.json")
-    (tmp_path / "normalizer_action.pth").unlink()
-    (tmp_path / "normalizer_propri.pth").unlink()
-    save_file({
-        "model.action_processor.normalizer_action.min.x2_normal": torch.zeros(NANO_D),
-        "model.action_processor.normalizer_action.delta.x2_normal": torch.ones(NANO_D),
-        "model.action_processor.normalizer_propri.min.x2_normal": torch.zeros(NANO_D),
-        "model.action_processor.normalizer_propri.delta.x2_normal": torch.ones(NANO_D),
-    }, str(tmp_path / "model.safetensors"))
 
     cfg = WallOSS10NanoConfig.load(tmp_path)
     assert cfg.action_norm.min.shape == (NANO_H, NANO_D)

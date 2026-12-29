@@ -127,3 +127,77 @@ def test_rtc_prefix_and_response_compose_back_to_the_pinned_poses(config):
     assert response["action_pred"].dtype == np.float32 and response["action_pred"].shape == (H, 14)
     np.testing.assert_array_equal(response["action_pred"][:, :7], np.asarray(response["follow1_pos"], np.float32))
     np.testing.assert_allclose(response["action_pred"][:d], target, atol=2e-5)
+
+
+def test_normalizer_requires_exact_key_and_shape(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import torch
+    from safetensors.torch import save_file
+
+    from xinfer.loader import LoadReport
+    from xinfer.models.wall_oss_1_0_nano.config import WallOSS10NanoConfig
+    from xinfer.models.wall_oss_1_0_nano.model import WallOSS10Nano
+    from xinfer.models.wallx.qwen35 import WallXQwen35
+
+    write_checkpoint(tmp_path)
+    save_file(
+        {
+            "model.action_processor.normalizer_action.min.x2_normal": torch.zeros(H, D),
+            "model.action_processor.normalizer_action.delta.x2_normal": torch.ones(H, D),
+            "model.action_processor.normalizer_propri.min.x2_normal": torch.zeros(D),
+            "model.action_processor.normalizer_propri.delta.x2_normal": torch.ones(D),
+        },
+        str(tmp_path / "model.safetensors"),
+    )
+
+    # Explicit typo norm_key -> KeyError (no single-key auto-selection).
+    with pytest.raises(KeyError):
+        WallOSS10NanoConfig.load(tmp_path, norm_key="x2_norml")
+
+    # Action (x2_normal) vs propri (other_dataset) mismatch -> KeyError.
+    torch.save({"min.other_dataset": torch.zeros(D), "delta.other_dataset": torch.ones(D)},
+               tmp_path / "normalizer_propri.pth")
+    with pytest.raises(KeyError):
+        WallOSS10NanoConfig.load(tmp_path)
+
+    # Cross-model alias ("x2_normal" -> "ex_normal") with multiple available keys -> KeyError.
+    torch.save(
+        {
+            "min.ex_normal": torch.zeros(H, D), "delta.ex_normal": torch.ones(H, D),
+            "min.other_dataset": torch.zeros(H, D), "delta.other_dataset": torch.ones(H, D),
+        },
+        tmp_path / "normalizer_action.pth",
+    )
+    torch.save(
+        {
+            "min.ex_normal": torch.zeros(D), "delta.ex_normal": torch.ones(D),
+            "min.other_dataset": torch.zeros(D), "delta.other_dataset": torch.ones(D),
+        },
+        tmp_path / "normalizer_propri.pth",
+    )
+    with pytest.raises(KeyError):
+        WallOSS10NanoConfig.load(tmp_path)
+
+    # 1D [D] action normalizer -> ValueError (no silent 1D -> [H, D] broadcast).
+    write_checkpoint(tmp_path)
+    torch.save({"min.x2_normal": torch.zeros(D), "delta.x2_normal": torch.ones(D)},
+               tmp_path / "normalizer_action.pth")
+    with pytest.raises(ValueError, match="normalizer"):
+        WallOSS10NanoConfig.load(tmp_path)
+
+    # Missing .pth normalizers -> FileNotFoundError even when model.safetensors embeds normalizer keys.
+    write_checkpoint(tmp_path)
+    (tmp_path / "normalizer_propri.pth").unlink()
+    with pytest.raises(FileNotFoundError):
+        WallOSS10NanoConfig.load(tmp_path)
+    (tmp_path / "normalizer_action.pth").unlink()
+    with pytest.raises(FileNotFoundError):
+        WallOSS10NanoConfig.load(tmp_path)
+
+    # WallOSS10Nano.from_checkpoint preserves model.action_processor.normalizer_* in load_report.unused_keys.
+    expected_unused = ("model.action_processor.normalizer_action.min.x2_normal",)
+    fake_model = SimpleNamespace(load_report=LoadReport(loaded=1, unused_keys=expected_unused))
+    monkeypatch.setattr(WallXQwen35, "from_checkpoint", classmethod(lambda cls, *a, **kw: fake_model))
+    loaded = WallOSS10Nano.from_checkpoint(tmp_path, device="cpu")
+    assert loaded.load_report.unused_keys == expected_unused

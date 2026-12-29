@@ -220,69 +220,6 @@ class Normalizer:
             state[f"delta.{key}"].numpy().astype(np.float32),
         )
 
-    @classmethod
-    def load_from_checkpoint(cls, checkpoint: Path, kind: str, key: str) -> Normalizer:
-        """Load ``normalizer_<kind>.pth`` or fall back to safetensors ``action_preprocessor.normalizer_<kind>.*``."""
-        min_t, delta_t = load_wall_oss_0_5_normalizer_tensors(checkpoint, kind, key)
-        return cls(min_t.numpy().astype(np.float32), delta_t.numpy().astype(np.float32))
-
-
-def _resolve_norm_key(available_keys: set[str], requested: str) -> str | None:
-    if requested in available_keys:
-        return requested
-    if requested == "ex_normal":
-        if "x2_normal" in available_keys:
-            return "x2_normal"
-        if len(available_keys) == 1:
-            return next(iter(available_keys))
-    return None
-
-
-def load_wall_oss_0_5_normalizer_tensors(checkpoint: Path, kind: str, key: str) -> tuple[torch.Tensor, torch.Tensor]:
-    """Load ``(min, delta)`` FP32 tensors from ``normalizer_<kind>.pth`` or embedded safetensors keys."""
-    checkpoint = Path(checkpoint)
-    pth = checkpoint / f"normalizer_{kind}.pth"
-    pth_state = torch.load(pth, map_location="cpu", weights_only=True) if pth.exists() else None
-    if pth_state is not None:
-        pth_keys = {
-            k.removeprefix("min.")
-            for k in pth_state
-            if k.startswith("min.") and f"delta.{k.removeprefix('min.')}" in pth_state
-        }
-        if key in pth_keys:
-            return pth_state[f"min.{key}"].to(torch.float32), pth_state[f"delta.{key}"].to(torch.float32)
-    else:
-        pth_keys = set()
-
-    prefix = f"action_preprocessor.normalizer_{kind}."
-    ckpt = None
-    sf_keys: set[str] = set()
-    if (checkpoint / "model.safetensors").exists() or (checkpoint / "model.safetensors.index.json").exists():
-        from xinfer.loader import SafetensorsCheckpoint
-
-        ckpt = SafetensorsCheckpoint(checkpoint)
-        all_sf = set(ckpt.keys())
-        sf_keys = {
-            k.removeprefix(f"{prefix}min.")
-            for k in all_sf
-            if k.startswith(f"{prefix}min.") and f"{prefix}delta.{k.removeprefix(f'{prefix}min.')}" in all_sf
-        }
-        if key in sf_keys:
-            return ckpt.get(f"{prefix}min.{key}").to(torch.float32), ckpt.get(f"{prefix}delta.{key}").to(torch.float32)
-
-    if pth_state is not None:
-        fallback = _resolve_norm_key(pth_keys, key)
-        if fallback is not None:
-            return pth_state[f"min.{fallback}"].to(torch.float32), pth_state[f"delta.{fallback}"].to(torch.float32)
-    if ckpt is not None:
-        fallback = _resolve_norm_key(sf_keys, key)
-        if fallback is not None:
-            return (
-                ckpt.get(f"{prefix}min.{fallback}").to(torch.float32),
-                ckpt.get(f"{prefix}delta.{fallback}").to(torch.float32),
-            )
-    raise KeyError(f"normalizer_{kind} lacks key {key!r} in {checkpoint}")
-
 
 def load_tokenizer(checkpoint: Path):
     """Load ``tokenizer.json`` (or build from ``vocab.json``/``merges.txt``) and add Wall-X tokens."""
@@ -587,20 +524,10 @@ class WallOSS05InputProcessor:
         self.model_config = model_config
         self.tokenizer = load_tokenizer(checkpoint)
         self._tokenize = SegmentTokenizer(self.tokenizer)
-        self.action_norm = Normalizer.load_from_checkpoint(checkpoint, "action", self.config.norm_key)
-        self.state_norm = Normalizer.load_from_checkpoint(checkpoint, "propri", self.config.norm_key)
+        self.action_norm = Normalizer.load(checkpoint / "normalizer_action.pth", self.config.norm_key)
+        self.state_norm = Normalizer.load(checkpoint / "normalizer_propri.pth", self.config.norm_key)
         h, d = model_config.action_horizon, model_config.action_dim
-        if self.action_norm.min.shape == (d,) and self.action_norm.delta.shape == (d,):
-            self.action_norm = Normalizer(
-                np.broadcast_to(self.action_norm.min, (h, d)).copy(),
-                np.broadcast_to(self.action_norm.delta, (h, d)).copy(),
-            )
-        if (
-            self.action_norm.min.shape != (h, d)
-            or self.action_norm.delta.shape != (h, d)
-            or self.state_norm.min.shape != (model_config.state_dim,)
-            or self.state_norm.delta.shape != (model_config.state_dim,)
-        ):
+        if self.action_norm.min.shape != (h, d) or self.state_norm.min.shape != (model_config.state_dim,):
             raise ValueError("normalizer statistics do not match the checkpoint's action/state layout")
         if not model_config.use_state_string_representation:
             raise ValueError("only checkpoints with use_state_string_representation are supported")

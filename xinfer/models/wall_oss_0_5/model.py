@@ -58,7 +58,7 @@ from xinfer.models.wall_oss_0_5.optimized import (
     pad_vit_gate_up,
     resolve_model_quant_config,
 )
-from xinfer.models.wall_oss_0_5.processing import load_wall_oss_0_5_normalizer_tensors, pad_prompt
+from xinfer.models.wall_oss_0_5.processing import pad_prompt
 from xinfer.ops import active_ops, use_ops
 
 DTYPE = torch.bfloat16
@@ -267,7 +267,7 @@ class WallOSS05(VLAModel, nn.Module):
 
         Args:
             path: Checkpoint directory with ``config.json``, ``config.yml``, the safetensors weights and
-                ``normalizer_action.pth`` (or embedded ``action_preprocessor.normalizer_*`` tensors).
+                ``normalizer_action.pth``.
             device: Target device, e.g. ``"npu:1"``, ``"cuda"`` or ``"cpu"``.
             ops: The caller's op table. Not read here: the layers bind the table active through
                 ``xinfer.ops.use_ops`` when the model is built, so callers build inside that context.
@@ -283,7 +283,7 @@ class WallOSS05(VLAModel, nn.Module):
 
         Raises:
             ValueError: Unsupported quantization/device combination, unknown ``numerics``, or an action normalizer
-                that does not match ``[action_horizon, action_dim]`` or ``[action_dim]``.
+                that is not ``[action_horizon, action_dim]``.
         """
         resolved_quant = resolve_model_quant_config(
             quantization,
@@ -313,20 +313,11 @@ class WallOSS05(VLAModel, nn.Module):
             from xinfer.loader.hifp8 import prepare_prequantized_targets
 
             mapping = prepare_prequantized_targets(model, mapping, checkpoint, prequant_cfg)
-        ignore_prefixes = (
-            ("action_preprocessor.normalizer_",)
-            if any(k.startswith("action_preprocessor.normalizer_") for k in checkpoint.keys())
-            else ()
-        )
-        model.load_report = load_mapped(model, mapping, checkpoint, device=device, ignore_prefixes=ignore_prefixes)
-        action_min, action_delta = load_wall_oss_0_5_normalizer_tensors(Path(path), "action", norm_key)
-        if action_min.shape == (config.action_dim,) and action_delta.shape == (config.action_dim,):
-            action_min = action_min.unsqueeze(0).expand(config.action_horizon, config.action_dim).contiguous()
-            action_delta = action_delta.unsqueeze(0).expand(config.action_horizon, config.action_dim).contiguous()
-        model.action_min = action_min
-        model.action_delta = action_delta
-        if (model.action_min.shape != (config.action_horizon, config.action_dim)
-                or model.action_delta.shape != (config.action_horizon, config.action_dim)):
+        model.load_report = load_mapped(model, mapping, checkpoint, device=device)
+        stats = torch.load(Path(path) / "normalizer_action.pth", map_location="cpu", weights_only=True)
+        model.action_min = stats[f"min.{norm_key}"].to(torch.float32)
+        model.action_delta = stats[f"delta.{norm_key}"].to(torch.float32)
+        if model.action_min.shape != (config.action_horizon, config.action_dim):
             raise ValueError("action normalizer does not match the action horizon and dimension")
         model = model.to(device).eval()
         if numerics == "optimized":
