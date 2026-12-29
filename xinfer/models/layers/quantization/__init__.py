@@ -22,10 +22,12 @@ from xinfer.models.layers.quantization.base import (
 )
 from xinfer.models.layers.quantization.config import (
     QUANT_CONFIG_FILE,
+    ResolvedQuantConfig,
     canonical_method_name,
     load_quantization_config,
     normalize_quant_config,
     resolve_checkpoint_quant_config,
+    resolve_quant_config,
     validate_method_options,
     validate_quant_platform,
 )
@@ -37,6 +39,7 @@ __all__ = [
     "QKVLayout",
     "QuantConfig",
     "QuantMethod",
+    "ResolvedQuantConfig",
     "Unquantized",
     "active_quant",
     "canonical_method_name",
@@ -46,6 +49,7 @@ __all__ = [
     "process_weights",
     "quant_config",
     "resolve_checkpoint_quant_config",
+    "resolve_quant_config",
     "use_quant",
     "validate_method_options",
     "validate_quant_platform",

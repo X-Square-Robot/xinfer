@@ -21,7 +21,7 @@ from xinfer.models.layers.quantization import (
     use_quant,
 )
 from xinfer.models.layers.quantization.config import (
-    resolve_checkpoint_quant_config,
+    resolve_quant_config,
     validate_method_options,
     validate_quant_platform,
 )
@@ -198,16 +198,22 @@ class WallXQwen35(VLAModel, nn.Module):
     def from_checkpoint(cls, path, *, device, ops=None, processing=None, numerics="optimized", quantization=None,
                         quantization_config=None, **_ignored):
         """Load a checkpoint directory (configuration, ``model.safetensors``)."""
-        quant, prequant_cfg = resolve_checkpoint_quant_config(
+        resolved_quant = resolve_quant_config(
             path,
             quantization,
             QUANT_PRESETS,
             default_groups=QUANT_GROUPS_ALL,
             quantization_config=quantization_config,
         )
+        quant = resolved_quant.config
+        prequant_cfg = resolved_quant.prequant_cfg
         validate_quant_platform(quant, device, prequant_cfg=prequant_cfg, numerics=numerics)
 
-        uses_hf8 = "hifp8" in quant.groups.values() or quant.default == "hifp8"
+        uses_hf8 = (
+            "hifp8" in quant.groups.values()
+            or quant.default == "hifp8"
+            or (prequant_cfg is not None and prequant_cfg.get("quant_method") == "hifp8")
+        )
         if not uses_hf8:
             if (quant.default != "bf16" or quant.options or not set(quant.groups).issubset(QUANT_GROUPS)
                     or not set(quant.groups.values()).issubset({"bf16", "mxfp8", "nvfp4", "nvfp4_mse"})):
@@ -255,10 +261,9 @@ class WallXQwen35(VLAModel, nn.Module):
                         if _reference_hf8_excluded(mod_name):
                             mod.quant = Unquantized()
         model.quant_config = quant
-        if uses_hf8:
-            model.quantization = "hifp8"
-        elif isinstance(quantization, str):
-            model.quantization = quantization
+        model.quantization = (
+            quant if resolved_quant.quantization is resolved_quant.config else resolved_quant.quantization
+        )
         mapping = model.checkpoint_mapping()
         if prequant_cfg is not None and prequant_cfg.get("quant_method") == "hifp8":
             from xinfer.loader.hifp8 import prepare_prequantized_targets

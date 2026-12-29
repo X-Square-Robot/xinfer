@@ -52,11 +52,11 @@ from xinfer.models.wall_oss_0_5.optimized import (
     OptimizedAction,
     OptimizedPrefill,
     OptimizedVision,
-    _resolve_quant_config,
     compact_rope,
     optimized_weight_mapping,
     pad_vit_down,
     pad_vit_gate_up,
+    resolve_model_quant_config,
 )
 from xinfer.models.wall_oss_0_5.processing import load_wall_oss_0_5_normalizer_tensors, pad_prompt
 from xinfer.ops import active_ops, use_ops
@@ -285,14 +285,18 @@ class WallOSS05(VLAModel, nn.Module):
             ValueError: Unsupported quantization/device combination, unknown ``numerics``, or an action normalizer
                 that does not match ``[action_horizon, action_dim]`` or ``[action_dim]``.
         """
-        quant, prequant_cfg = _resolve_quant_config(
+        resolved_quant = resolve_model_quant_config(
             quantization,
             device=device,
             numerics=numerics,
             quantization_config=quantization_config,
             path=path,
         )
-        uses_hf8 = "hifp8" in {quant.default, *quant.groups.values()}
+        quant = resolved_quant.config
+        prequant_cfg = resolved_quant.prequant_cfg
+        uses_hf8 = "hifp8" in {quant.default, *quant.groups.values()} or (
+            prequant_cfg is not None and prequant_cfg.get("quant_method") == "hifp8"
+        )
         hf8_opts = quant.options.get("hifp8", {}) if uses_hf8 else {}
         config = WallOSS05Config.load(path)
         checkpoint = SafetensorsCheckpoint(path)
@@ -303,10 +307,7 @@ class WallOSS05(VLAModel, nn.Module):
             else checkpoint.shape(f"{embed_key}.weight_q")[0]
         )
         model = cls(config, Path(path), embedding_rows=rows, processing=processing, numerics=numerics, quant=quant)
-        if uses_hf8:
-            model.quantization = "hifp8"
-        elif isinstance(quantization, str):
-            model.quantization = quantization
+        model.quantization = resolved_quant.quantization
         mapping = (optimized_weight_mapping if numerics == "optimized" else weight_mapping)(model)
         if prequant_cfg is not None and prequant_cfg.get("quant_method") == "hifp8":
             from xinfer.loader.hifp8 import prepare_prequantized_targets

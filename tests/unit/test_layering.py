@@ -17,6 +17,8 @@ FORBIDDEN = {
     "engine": {"models.layers", "loader", "entrypoints", "config"},
     "config": {"models.layers", "loader", "entrypoints", "frontend"},
     "frontend": {"engine", "models.layers", "loader", "ops", "config", "entrypoints"},
+    # Entry points interact with models through VLAModel, never reaching into models.layers internals.
+    "entrypoints": {"models.layers"},
     # Profiling sits beside the runtime: it may use ops and platforms, never a model, a layer or the engine.
     "observability": {"engine", "models", "frontend", "loader", "config", "entrypoints"},
 }

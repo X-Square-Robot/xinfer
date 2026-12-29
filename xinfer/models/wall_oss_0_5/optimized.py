@@ -25,7 +25,8 @@ from torch import nn
 from xinfer.models.layers.basic import ParamGroup
 from xinfer.models.layers.quantization import QuantConfig, make_method
 from xinfer.models.layers.quantization.config import (
-    resolve_checkpoint_quant_config,
+    ResolvedQuantConfig,
+    resolve_quant_config as resolve_base_quant_config,
     validate_method_options,
     validate_quant_platform,
 )
@@ -69,7 +70,7 @@ OPTIMIZED_STAGE_OPS = {
 }
 
 
-def _resolve_quant_config(
+def resolve_model_quant_config(
     quantization,
     *,
     device,
@@ -77,9 +78,15 @@ def _resolve_quant_config(
     prequant_cfg: Mapping | None = None,
     quantization_config=None,
     path=None,
-) -> tuple[QuantConfig, dict | None]:
-    """Resolve and validate ``quantization`` and optional pre-quantized metadata for ``WallOSS05``."""
-    quant, resolved_prequant = resolve_checkpoint_quant_config(
+) -> ResolvedQuantConfig:
+    """Resolve and validate ``quantization`` and optional checkpoint metadata for ``WallOSS05``.
+
+    Non-BF16 execution (``mxfp8``, ``hifp8``, or custom ``QuantConfig``) is strictly gated to
+    Ascend NPU (``device_type == "npu"``), except explicit host ``QuantConfig`` tests (or
+    ``hifp8`` with ``allow_cpu=True``). ``"cuda"`` and ``"rpu"`` are always rejected for non-BF16
+    quantization so NVIDIA paths stay 100% untouched.
+    """
+    resolved = resolve_base_quant_config(
         path,
         quantization,
         QUANT_PRESETS,
@@ -87,15 +94,19 @@ def _resolve_quant_config(
         quantization_config=quantization_config,
         prequant_cfg=prequant_cfg,
     )
+    quant = resolved.config
+    resolved_prequant = resolved.prequant_cfg
 
     methods = {quant.default, *quant.groups.values()}
-    uses_hf8 = "hifp8" in methods
-    has_quant = methods != {"bf16"} or bool(quant.options)
+    uses_hf8 = "hifp8" in methods or (
+        resolved_prequant is not None and resolved_prequant.get("quant_method") == "hifp8"
+    )
+    has_quant = methods != {"bf16"} or bool(quant.options) or resolved_prequant is not None
     if not has_quant:
-        return quant, resolved_prequant
+        return resolved
+    validate_quant_platform(quant, device, prequant_cfg=resolved_prequant, numerics=numerics)
     if numerics != "optimized":
         raise ValueError("WALL-OSS-0.5 quantization requires numerics='optimized'")
-    validate_quant_platform(quant, device, prequant_cfg=resolved_prequant, numerics=numerics)
     device_type = str(device).split(":", 1)[0].lower()
     if uses_hf8:
         if (quant.default != "bf16"
@@ -130,27 +141,43 @@ def _resolve_quant_config(
             make_method(name, quant)
         except KeyError as error:
             raise ValueError(f"unsupported WALL-OSS-0.5 quantization method {name!r}") from error
-    return quant, resolved_prequant
+    effective = quant if resolved.quantization is resolved.config else resolved.quantization
+    return ResolvedQuantConfig(config=quant, quantization=effective, prequant_cfg=resolved_prequant)
 
 
-def resolve_quant_config(quantization, *, device, numerics: str = "optimized",
-                         prequant_cfg: Mapping | None = None, quantization_config=None,
-                         path=None) -> QuantConfig:
-    """Resolve and validate ``quantization`` for ``WallOSS05``.
-
-    Non-BF16 execution (``mxfp8``, ``hifp8``, or custom ``QuantConfig``) is strictly gated to
-    Ascend NPU (``device_type == "npu"``), except explicit host ``QuantConfig`` tests (or
-    ``hifp8`` with ``allow_cpu=True``). ``"cuda"`` and ``"rpu"`` are always rejected for non-BF16
-    quantization so NVIDIA paths stay 100% untouched.
-    """
-    return _resolve_quant_config(
+def _resolve_quant_config(
+    quantization,
+    *,
+    device,
+    numerics: str = "optimized",
+    prequant_cfg: Mapping | None = None,
+    quantization_config=None,
+    path=None,
+) -> tuple[QuantConfig, dict | None]:
+    """Resolve and validate ``quantization`` and optional pre-quantized metadata for ``WallOSS05``."""
+    resolved = resolve_model_quant_config(
         quantization,
         device=device,
         numerics=numerics,
         prequant_cfg=prequant_cfg,
         quantization_config=quantization_config,
         path=path,
-    )[0]
+    )
+    return resolved.config, resolved.prequant_cfg
+
+
+def resolve_quant_config(quantization, *, device, numerics: str = "optimized",
+                         prequant_cfg: Mapping | None = None, quantization_config=None,
+                         path=None) -> QuantConfig:
+    """Resolve and validate ``quantization`` for ``WallOSS05``, returning the validated ``QuantConfig``."""
+    return resolve_model_quant_config(
+        quantization,
+        device=device,
+        numerics=numerics,
+        prequant_cfg=prequant_cfg,
+        quantization_config=quantization_config,
+        path=path,
+    ).config
 
 
 class _StageQuant:

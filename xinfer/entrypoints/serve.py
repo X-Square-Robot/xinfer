@@ -233,7 +233,6 @@ def main(argv=None) -> None:
     from xinfer.frontend.server import run_frontend
     from xinfer.frontend.shm import ShmReader
     from xinfer.models.interface import PreparedRequest
-    from xinfer.models.layers.quantization.config import load_quantization_config, validate_quant_platform
     from xinfer.models.registry import get_model_class
     from xinfer.platforms import resolve_platform
 
@@ -247,16 +246,6 @@ def main(argv=None) -> None:
     # The views are decoded and resized in the frontends unless the model options say "gpu" (bitwise as the
     # reference services).
     model_options = apply_image_preprocess_device(json.loads(args.model_options), platform, default="cpu")
-    prequant_cfg = load_quantization_config(args.checkpoint, model_options.get("quantization_config"))
-    if "quantization_config" in model_options and "quantization" not in model_options:
-        if prequant_cfg is not None and isinstance(prequant_cfg.get("quant_method"), str):
-            model_options["quantization"] = prequant_cfg["quant_method"]
-    validate_quant_platform(
-        model_options.get("quantization"),
-        platform,
-        prequant_cfg=prequant_cfg,
-        numerics=model_options.get("numerics", "optimized"),
-    )
     ops.registry.load_plugins()
     table = ops.registry.build_table(platform, backends=_op_backends(args.op_backends),
                                      reference_only=args.reference_ops)
