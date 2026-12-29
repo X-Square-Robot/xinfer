@@ -185,14 +185,43 @@ def test_prefill_quant_kv_and_cube_attention_parity():
     rel = float((o_cube.cpu().float() - o_ref.float()).norm() / o_ref.float().norm())
     assert rel < 0.08
 
-    # Action split-KV path with emit_hf8=True
-    cache_hf8, kv_scales, scales_5 = ep.quant_prompt_kv(prompt_kv, rows)
+    # Action split-KV path with emit_hf8=True: populate action K/V rows and verify numerical parity.
+    cache_hf8, kv_scales, _ = ep.quant_prompt_kv(prompt_kv, rows)
+    k_s_act, v_s_act = kv_scales[0, 0:1], kv_scales[0, 1:2]
+    k_act = torch.randn(2, rows, 256, dtype=torch.bfloat16, device="npu") * 0.5
+    v_act = torch.randn(2, rows, 256, dtype=torch.bfloat16, device="npu") * 0.5
+    cache_hf8[0, 0, 0, :, p : p + rows] = table.hifloat8_quantize(k_act, scale=k_s_act, per_tensor=True)[0]
+    cache_hf8[0, 1, 0, :, p : p + rows] = table.hifloat8_quantize(v_act, scale=v_s_act, per_tensor=True)[0]
+
     q_act = torch.randn(8, rows, 256, dtype=torch.bfloat16, device="npu") * 0.5
     qa_q, qa_s = table.hifloat8_quantize(q_act, per_tensor=True)
     gate_act = torch.randn(rows, 2048, dtype=torch.bfloat16, device="npu") * 0.5
-    out_s = torch.tensor([0.2], dtype=torch.float32, device="npu")
+
+    k_full_cpu = torch.cat((prompt_kv[0, 0, 0], k_act), dim=1).transpose(0, 1).unsqueeze(0).cpu()
+    v_full_cpu = torch.cat((prompt_kv[0, 1, 0], v_act), dim=1).transpose(0, 1).unsqueeze(0).cpu()
+    o_act_ref = ref.gated_kvcache_attention(
+        q_act.transpose(0, 1).unsqueeze(0).cpu(),
+        k_full_cpu,
+        v_full_cpu,
+        torch.tensor([p], dtype=torch.int32),
+        p,
+        gate_act.unsqueeze(0).cpu(),
+        scale=256 ** -0.5,
+        q_scale=qa_s.cpu(),
+        k_scale=k_s_act.cpu(),
+        v_scale=v_s_act.cpu(),
+    ).reshape(rows, 2048)
+
+    out_s = torch.tensor(
+        [max(float(o_act_ref.float().abs().amax().item()) / ref.HIFLOAT8_DYN_MAX, 1e-6)],
+        dtype=torch.float32,
+        device="npu",
+    )
     oq, os_out = ep.cube_action_splitkv(
-        qa_q, None, cache_hf8[0, 0], cache_hf8[0, 1], kv_scales[0, 0:1], kv_scales[0, 1:2], gate_act,
+        qa_q, None, cache_hf8[0, 0], cache_hf8[0, 1], k_s_act, v_s_act, gate_act,
         seq_len=p + rows, scale=256 ** -0.5, q_scale=qa_s, emit_hf8=True, out_scale=out_s,
     )
     assert oq.shape == (rows, 2048) and oq.dtype == torch.uint8 and os_out.shape == (1,)
+    o_act = ref.dequantize(oq.cpu(), os_out.cpu())
+    rel_act = float((o_act.float() - o_act_ref.float()).norm() / o_act_ref.float().norm())
+    assert rel_act < 0.08, f"action split-KV emit_hf8 relative L2 error too high: {rel_act:.4f}"
