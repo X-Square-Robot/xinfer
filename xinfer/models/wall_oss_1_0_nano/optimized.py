@@ -136,37 +136,14 @@ class OptimizedAction(nn.Module):
     @torch.no_grad()
     def prepare(self) -> None:
         """After loading, on the weights' device: build FP32 modulation tables and release projection weights."""
-        from xinfer.models.layers.quantization.base import Unquantized
-
         head = self.flow_head
-
-        def _linear_fp32_weight(lin) -> torch.Tensor:
-            if hasattr(lin, "weight") and lin.weight is not None:
-                return lin.weight.float()
-            from xinfer.ops.reference import hifloat8 as hifloat8_ref
-
-            return hifloat8_ref.dequantize(lin.weight_q, lin.weight_scales).float()
-
-        for cond_lin in (head.time_mlp_in, head.time_mlp_out):
-            if not hasattr(cond_lin, "weight") and hasattr(cond_lin, "weight_q"):
-                cond_lin.register_parameter(
-                    "weight",
-                    torch.nn.Parameter(_linear_fp32_weight(cond_lin), requires_grad=False),
-                )
-                cond_lin.quant = Unquantized()
-        w1_dev = head.w1.weight.device if hasattr(head.w1, "weight") else head.w1.weight_q.device
-        times = self.times(w1_dev)
+        times = self.times(head.w1.weight.device)
         conditions = head.condition(torch.cat((times[:-1], times.new_ones(1))))  # [steps + 1, cond] FP32
         mods = torch.stack([F.linear(conditions, p.weight, p.bias) for p in self.projections], dim=1)
         mods = mods.unsqueeze(2).contiguous()
         self.modulations = tuple(step.unbind(0) for step in mods.unbind(0))
         self.host_steps = (times[1:] - times[:-1]).tolist()
-        self.embed_weight = _linear_fp32_weight(head.w1)[None].contiguous()
-        if not hasattr(head.action_proj_back, "weight") and hasattr(head.action_proj_back, "weight_q"):
-            head.action_proj_back.register_parameter(
-                "weight",
-                torch.nn.Parameter(_linear_fp32_weight(head.action_proj_back), requires_grad=False),
-            )
+        self.embed_weight = head.w1.weight.float()[None].contiguous()
         del self.projections
 
     def forward(self, x, prompt_kv, cos, sin, out):
