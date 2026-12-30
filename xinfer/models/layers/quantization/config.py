@@ -15,7 +15,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from xinfer.models.layers.quantization.base import METHODS, _MODULES, QuantConfig, QuantMethod, quant_config
+from xinfer.models.layers.quantization.base import (
+    METHODS,
+    _MODULES,
+    QuantConfig,
+    QuantMethod,
+    merge_method_options,
+    quant_config,
+)
 
 QUANT_CONFIG_FILE = "quantization_config.json"
 
@@ -133,7 +140,8 @@ def validate_quant_platform(
 
     Only modules for methods actually referenced are imported, so unreferenced methods remain
     unloaded. Unknown model-specific preset strings (such as ``"fp16"`` or ``"auto"``) are left
-    to the model's own preset resolver.
+    to the model's own preset resolver. Options from alias and canonical entries merge with
+    canonical-name precedence via ``merge_method_options``.
     """
     methods: list[str] = []
     if prequant_cfg is not None and isinstance(prequant_cfg.get("quant_method"), str):
@@ -163,14 +171,7 @@ def validate_quant_platform(
         if method_cls is None or method_cls in checked:
             continue
         checked.add(method_cls)
-        merged_opts: dict[str, Any] = {}
-        for key in dict.fromkeys((*method_cls.aliases, name, method_cls.name)):
-            if key not in raw_opts or raw_opts[key] is None:
-                continue
-            candidate = raw_opts[key]
-            if not isinstance(candidate, Mapping):
-                raise ValueError(f"unsupported {method_cls.name} quantization options {candidate!r}")
-            merged_opts.update(candidate)
+        merged_opts = merge_method_options(raw_opts, method_cls.name, method_cls.aliases, name=name)
         method_cls.check_platform(platform_or_device, options=merged_opts, numerics=numerics)
 
 

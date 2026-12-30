@@ -7,7 +7,13 @@ from typing import Any
 
 import torch
 
-from xinfer.models.layers.quantization.base import METHODS, QuantConfig, QuantMethod, quant_config
+from xinfer.models.layers.quantization.base import (
+    METHODS,
+    QuantConfig,
+    QuantMethod,
+    merge_method_options,
+    quant_config,
+)
 from xinfer.ops import active_ops
 from xinfer.ops.layout.mxfp8 import gate_up_interleave, rope_pair_permutation
 
@@ -31,20 +37,16 @@ def normalize_loaded_config(cfg: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def normalize_hifp8_config(quant: QuantConfig) -> QuantConfig:
-    """Canonicalize legacy ``"hifloat8"`` method/option keys in ``QuantConfig`` to ``"hifp8"``."""
+    """Canonicalize legacy ``"hifloat8"`` method/option keys in ``QuantConfig`` to ``"hifp8"``.
+
+    Alias and canonical option mappings merge through ``merge_method_options``: ``"hifloat8"``
+    supplies defaults and ``"hifp8"`` overrides per option key, independent of insertion order.
+    """
     default = "hifp8" if quant.default in HIFP8_ALIASES else quant.default
     groups = {k: ("hifp8" if v in HIFP8_ALIASES else v) for k, v in quant.groups.items()}
-    options: dict[str, Mapping[str, Any]] = {}
-    merged_hf8: dict[str, Any] = {}
-    for k, v in quant.options.items():
-        if k in HIFP8_ALIASES:
-            if not isinstance(v, Mapping):
-                raise ValueError(f"unsupported hifp8 quantization options {v!r}")
-            merged_hf8.update(v)
-        else:
-            options[k] = v
-    if merged_hf8 or any(k in HIFP8_ALIASES for k in quant.options):
-        options["hifp8"] = merged_hf8
+    options: dict[str, Mapping[str, Any]] = {k: v for k, v in quant.options.items() if k not in HIFP8_ALIASES}
+    if any(k in HIFP8_ALIASES for k in quant.options):
+        options["hifp8"] = merge_method_options(quant.options, HiFP8.name, HiFP8.aliases)
     return QuantConfig(groups=groups, default=default, options=options)
 
 

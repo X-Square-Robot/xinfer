@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import importlib
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -286,6 +286,48 @@ _MODULES = {
 }
 
 
+def merge_method_options(
+    raw_opts: Mapping[str, Any] | None,
+    canonical: str,
+    aliases: Iterable[str] = (),
+    *,
+    name: str | None = None,
+    validate: Callable[[Any], Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Merge method option mappings from ``raw_opts`` with canonical-name precedence, per option key.
+
+    Keys are applied in a fixed priority order independent of ``raw_opts`` insertion order: ``aliases``
+    (in tuple order), then ``name`` (defaulting to ``canonical``), and canonical ``canonical`` last.
+    Later keys override earlier ones per option key while disjoint keys from aliases act as defaults.
+    Missing and ``None`` entries are skipped. Neither ``raw_opts`` nor its nested mappings are mutated.
+
+    Args:
+        raw_opts: mapping from method or alias name to that method's option mapping.
+        canonical: canonical method name (``QuantMethod.name``); its options take highest precedence.
+        aliases: alias names for the same method, from lowest to higher precedence.
+        name: optional requested method name applied after ``aliases`` and before ``canonical``.
+        validate: optional per-entry validator (e.g. ``QuantMethod.validate_options``). When omitted,
+            each present non-None entry must be a ``Mapping`` or ``ValueError`` is raised.
+
+    Returns:
+        A new merged option dict.
+    """
+    merged: dict[str, Any] = {}
+    ordered_keys = dict.fromkeys((*aliases, canonical if name is None else name, canonical))
+    for key in ordered_keys:
+        if not raw_opts or key not in raw_opts:
+            continue
+        candidate = raw_opts[key]
+        if candidate is None:
+            continue
+        if validate is not None:
+            candidate = validate(candidate)
+        elif not isinstance(candidate, Mapping):
+            raise ValueError(f"unsupported {canonical} quantization options {candidate!r}")
+        merged.update(candidate)
+    return merged
+
+
 def make_method(name: str, config: QuantConfig | None = None) -> QuantMethod:
     """Construct quantization method ``name`` with its options from ``config``.
 
@@ -293,7 +335,8 @@ def make_method(name: str, config: QuantConfig | None = None) -> QuantMethod:
 
     Args:
         name: method name, a key of ``METHODS``.
-        config: supplies ``options[name]`` as constructor keyword arguments; None for no options.
+        config: supplies ``options[name]`` (merged with ``QuantMethod.aliases`` entries via
+            ``merge_method_options``) as constructor keyword arguments; None for no options.
 
     Returns:
         A new ``QuantMethod`` instance.
@@ -307,11 +350,13 @@ def make_method(name: str, config: QuantConfig | None = None) -> QuantMethod:
         raise KeyError(f"unknown quantization method {name!r}; known: {sorted(METHODS.keys() | _MODULES.keys())}")
     method_cls = METHODS[name]
     raw_opts = config.options if config else {}
-    options: dict[str, Any] = {}
-    for key in dict.fromkeys((*getattr(method_cls, "aliases", ()), name, getattr(method_cls, "name", name))):
-        if key not in raw_opts or raw_opts[key] is None:
-            continue
-        options.update(method_cls.validate_options(raw_opts[key]))
+    options = merge_method_options(
+        raw_opts,
+        method_cls.name,
+        getattr(method_cls, "aliases", ()),
+        name=name,
+        validate=method_cls.validate_options,
+    )
     return method_cls(**options)
 
 
