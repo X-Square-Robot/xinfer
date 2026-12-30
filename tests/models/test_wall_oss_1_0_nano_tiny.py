@@ -6,7 +6,6 @@ returns its pinned rows unchanged, uncommanded dimensions move to the normalized
 padding gives, and the stages are deterministic. The optimized compositions stay close to the reference.
 """
 
-import json
 from pathlib import Path
 
 import numpy as np
@@ -16,9 +15,9 @@ from safetensors.torch import save_file
 
 from xinfer import ops
 from xinfer.models.interface import PreparedRequest, StageBatch
-from xinfer.ops.reference import hifloat8 as ref_hf8
 from xinfer.platforms import resolve_platform
 
+from hifp8_checkpoint import write_prequantized_hifp8_checkpoint
 from wall_oss_1_0_nano_checkpoint import D, H, write_checkpoint
 
 ROWS, P = 300, 20
@@ -448,51 +447,20 @@ def test_hifp8_export_shares_fused_projection_scales(tiny, tmp_path, monkeypatch
         assert torch.equal(q_scale, exported.get(f"{attn}.v_proj.weight.{suffix}"))
 
 
-def _write_nano_hifp8_ckpt(tiny, dst_dir: Path, *, quantize_attention: bool = True) -> Path:
-    from xinfer.loader import SafetensorsCheckpoint
-
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    for p in Path(tiny.checkpoint).iterdir():
-        if p.is_file() and p.name != "model.safetensors":
-            (dst_dir / p.name).write_bytes(p.read_bytes())
-    raw = SafetensorsCheckpoint(tiny.checkpoint)
-    tensors, quantized_keys = {}, []
-    for k in raw.keys():
-        t = raw.get(k)
-        skip = (
-            t.ndim != 2 or not k.endswith(".weight")
-            or "embed_tokens" in k or "pos_embed" in k
-            or "patch_embed" in k or "layernorm_action" in k or "norm_action" in k
-            or "action_processor." in k
-            or "linear_attn.in_proj_b" in k or "linear_attn.in_proj_a" in k
-        )
-        if not skip:
-            q, s = ref_hf8.quantize_weight(t.to(torch.bfloat16), mode="mse")
-            tensors[f"{k}.weight_q"] = q
-            tensors[f"{k}.weight_scale"] = s
-            tensors[f"{k}.act_scale"] = torch.tensor([0.1], dtype=torch.float32)
-            quantized_keys.append(k)
-        else:
-            tensors[k] = t
-    save_file(tensors, str(dst_dir / "model.safetensors"))
-    qcfg = {
-        "schema_version": 1,
-        "quant_method": "hifp8",
-        "strategy": "calibrated_per_tensor_static",
-        "quantize_attention": quantize_attention,
-        "groups": {"vision": "hifp8", "prefill": "hifp8", "action": "hifp8"},
-        "quantized_keys": quantized_keys,
-    }
-    (dst_dir / "quantization_config.json").write_text(json.dumps(qcfg), encoding="utf-8")
-    return dst_dir
-
-
 def test_hifp8_static_prequantized_both_numerics_and_exclusions(tmp_path, tiny):
     """Calibrated per-tensor static HiFP8 preserves BF16 in_a/in_b & action head in both numerics."""
     from xinfer.models.wall_oss_1_0_nano.model import WallOSS10Nano
     from xinfer.observability.op_profile import ReferenceRecorder
 
-    ckpt_dir = _write_nano_hifp8_ckpt(tiny, tmp_path / "static_hifp8", quantize_attention=True)
+    ckpt_dir = write_prequantized_hifp8_checkpoint(
+        Path(tiny.checkpoint), tmp_path / "static_hifp8",
+        groups={"vision": "hifp8", "prefill": "hifp8", "action": "hifp8"},
+        quantize_attention=True,
+        exclude_substrings=(
+            "embed_tokens", "pos_embed", "patch_embed", "layernorm_action", "norm_action",
+            "action_processor.", "linear_attn.in_proj_b", "linear_attn.in_proj_a",
+        ),
+    )
     refs = ReferenceRecorder()
     table = ops.registry.build_table(resolve_platform("cpu")).wrapped(refs)
     for numerics in ("reference", "optimized"):

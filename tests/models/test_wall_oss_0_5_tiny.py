@@ -25,6 +25,8 @@ from xinfer.engine.executor import run_stage
 from xinfer.models.interface import DeviceImage, PreparedRequest
 from xinfer.platforms import resolve_platform
 
+from hifp8_checkpoint import write_prequantized_hifp8_checkpoint
+
 DOF = {
     "follow_left_ee_cartesian_pos_relative": 3, "follow_left_ee_rotation_6D_relative": 6,
     "follow_left_gripper": 1, "follow_right_ee_cartesian_pos_relative": 3,
@@ -691,48 +693,16 @@ def test_wall_oss_0_5_rejects_missing_mismatched_or_fallback_normalizers(tmp_pat
 
 
 def test_hifp8_quantization_config_and_prequantized_static_checkpoint(tiny, tmp_path):
-    from safetensors.torch import load_file
     from xinfer.models.layers.quantization import QuantConfig
     from xinfer.models.wall_oss_0_5.model import WallOSS05
-    from xinfer.ops.reference import hifloat8 as hf8_ref
 
-    for fname in ("config.json", "config.yml", "normalizer_action.pth"):
-        src = tiny.root / fname
-        if fname.endswith(".pth"):
-            (tmp_path / fname).write_bytes(src.read_bytes())
-        else:
-            (tmp_path / fname).write_text(src.read_text())
-
-    raw = load_file(str(tiny.root / "model.safetensors"))
-    preq = {}
-    for k, t in raw.items():
-        if (
-            k.endswith(".weight")
-            and t.ndim == 2
-            and k != "model.embed_tokens.weight"
-            and k != "visual.patch_embed.proj.weight"
-            and not k.startswith("action_preprocessor.")
-        ):
-            q, s = hf8_ref.quantize_weight(t.to(torch.bfloat16), mode="mse")
-            preq[f"{k}.weight_q"] = q
-            preq[f"{k}.weight_scale"] = s
-            preq[f"{k}.act_scale"] = torch.tensor([0.1], dtype=torch.float32)
-        else:
-            preq[k] = t
-    save_file(preq, str(tmp_path / "model.safetensors"))
-    qcfg_json = {
-        "schema_version": 1,
-        "quant_method": "hifp8",
-        "strategy": "calibrated_per_tensor_static",
-        "quantize_attention": False,
-        "groups": {
-            "vision.blocks": "hifp8",
-            "vision.merger": "hifp8",
-            "prefill": "hifp8",
-            "action": "hifp8",
-        },
-    }
-    (tmp_path / "quantization_config.json").write_text(json.dumps(qcfg_json))
+    write_prequantized_hifp8_checkpoint(
+        tiny.root, tmp_path,
+        groups={"vision.blocks": "hifp8", "vision.merger": "hifp8", "prefill": "hifp8", "action": "hifp8"},
+        quantize_attention=False,
+        exclude_substrings=("model.embed_tokens.weight", "visual.patch_embed.proj.weight", "action_preprocessor."),
+        include_quantized_keys=False,
+    )
 
     platform = resolve_platform("cpu")
     table = ops.registry.build_table(platform)

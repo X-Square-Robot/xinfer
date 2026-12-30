@@ -394,4 +394,74 @@ def test_quantize_tensor_npu_branch_skips_bf16_cast_on_fp32_swiglu(monkeypatch):
     assert "m.mlp.down" in ovs and st_dn.stacked().dtype == torch.float32
 
 
+def test_calibrate_and_export_runs_all_three_stages_via_run_stage(monkeypatch, tmp_path):
+    """calibrate_and_export routes vision/prefill/action through run_stage with inference_mode hooks active."""
+    from safetensors.torch import save_file
+
+    from xinfer import ops
+    from xinfer.engine import executor as engine_executor
+    from xinfer.loader import SafetensorsCheckpoint
+    from xinfer.models.interface import PreparedRequest
+    from xinfer.models.wall_oss_1_0_nano.config import WallOSS10NanoConfig
+    from xinfer.models.wall_oss_1_0_nano.model import WallOSS10Nano, weight_mapping
+    from xinfer.platforms import resolve_platform
+
+    repo_root = Path(__file__).resolve().parents[2]
+    monkeypatch.syspath_prepend(str(repo_root / "tests" / "models"))
+    from test_wall_oss_1_0_nano_tiny import _inputs
+    from wall_oss_1_0_nano_checkpoint import write_checkpoint
+
+    src = tmp_path / "bf16"
+    src.mkdir()
+    write_checkpoint(src)
+    torch.manual_seed(0)
+    table = ops.registry.build_table(resolve_platform("cpu"))
+    with ops.use_ops(table):
+        shell = WallOSS10Nano(WallOSS10NanoConfig.load(src), embedding_rows=300, numerics="reference")
+    named = dict(shell.named_parameters())
+    tensors = {}
+    for target, source in weight_mapping(shell).items():
+        shape = named[target].shape
+        for name in source.keys:
+            tensors.setdefault(name, torch.randn(shape) * 0.02)
+    save_file(tensors, str(src / "model.safetensors"))
+    with ops.use_ops(table):
+        ref_model = WallOSS10Nano.from_checkpoint(src, device="cpu", numerics="reference")
+    reqs = [_inputs(ref_model, seed=3), _inputs(ref_model, seed=5)]
+    monkeypatch.setattr(WallOSS10Nano, "input_processor", lambda self: lambda req: PreparedRequest(req))
+
+    real_run_stage = engine_executor.run_stage
+    stages_seen = []
+
+    def spy_run_stage(model, stage, inputs, device, batch_size=1):
+        stages_seen.append((stage, "image_embeds" in inputs, "prompt_kv" in inputs, batch_size))
+        return real_run_stage(model, stage, inputs, device, batch_size)
+
+    orig_update = LayerStats.update
+    update_inference_modes = []
+
+    def spy_update(self, x):
+        update_inference_modes.append(torch.is_inference_mode_enabled())
+        return orig_update(self, x)
+
+    monkeypatch.setattr(quantize_hifp8, "run_stage", spy_run_stage)
+    monkeypatch.setattr(LayerStats, "update", spy_update)
+
+    out_dir = tmp_path / "out"
+    summary = quantize_hifp8.calibrate_and_export(
+        model_name="wall-oss-1.0-nano", checkpoint=src, output_dir=out_dir,
+        requests=reqs, device_str="cpu", quantize_attention=True,
+    )
+    assert stages_seen == [
+        ("vision", False, False, 1), ("prefill", True, False, 1), ("action", True, True, 1),
+        ("vision", False, False, 1), ("prefill", True, False, 1), ("action", True, True, 1),
+    ]
+    assert update_inference_modes and all(update_inference_modes)
+
+    exported = SafetensorsCheckpoint(out_dir)
+    qkeys = summary["quantization_config"]["quantized_keys"]
+    act_scales = [float(exported.get(f"{k}.act_scale").item()) for k in qkeys]
+    assert all(v > 0.0 for v in act_scales) and any(abs(v - 1.0) > 1e-6 for v in act_scales)
+
+
 

@@ -29,6 +29,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from xinfer import ops  # noqa: E402
+from xinfer.engine.executor import run_stage  # noqa: E402
 from xinfer.frontend.protocol import read_requests  # noqa: E402
 from xinfer.loader import SafetensorsCheckpoint  # noqa: E402
 from xinfer.models.layers.basic import Linear  # noqa: E402
@@ -490,8 +491,6 @@ def calibrate_and_export(
     device_str: str, quantize_attention: bool, max_tokens: int = 2048,
 ) -> dict[str, Any]:
     """Run reference activation calibration, joint fused-group scaling, closed-loop SwiGLU balancing, and export."""
-    from xinfer.models.interface import StageBatch
-
     plat = resolve_platform(device_str)
     device = torch.device(plat.device)
     table = ops.registry.build_table(plat, reference_only=True)
@@ -513,21 +512,14 @@ def calibrate_and_export(
         mod.quant.apply = _wrapped
         patched.append((mod.quant, orig_apply))
     try:
+        # run_stage runs each stage callable under torch.inference_mode(), which is compatible with the
+        # LayerStats hooks: stats are detached/copied to CPU there and consumed via cat / no_grad math below.
         with torch.no_grad():
             for req in requests:
-                dev_in = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in input_proc(req).tensors.items()}
-                for stage, fn, cur_in in (("vision", model.encode_images, dev_in),):
-                    spec = model.stage_outputs(stage, StageBatch(stage, 1, cur_in, {}))
-                    vis_out = {k: torch.empty(s.shape, dtype=s.dtype, device=device) for k, s in spec.items()}
-                    fn(StageBatch(stage, 1, cur_in, vis_out))
-                pre_in = {**dev_in, **vis_out}
-                pre_out = {k: torch.empty(s.shape, dtype=s.dtype, device=device)
-                           for k, s in model.stage_outputs("prefill", StageBatch("prefill", 1, pre_in, {})).items()}
-                model.prefill(StageBatch("prefill", 1, pre_in, pre_out))
-                act_in = {**dev_in, **pre_out}
-                act_out = {k: torch.empty(s.shape, dtype=s.dtype, device=device)
-                           for k, s in model.stage_outputs("action", StageBatch("action", 1, act_in, {})).items()}
-                model.denoise(StageBatch("action", 1, act_in, act_out))
+                cur_in = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in input_proc(req).tensors.items()}
+                for stage in ("vision", "prefill", "action"):
+                    stage_out = run_stage(model, stage, cur_in, plat.device)
+                    cur_in = {**cur_in, **stage_out}
     finally:
         for qm, orig in patched:
             qm.apply = orig
