@@ -8,6 +8,7 @@ import torch
 from xinfer import ops
 from xinfer.ops.backends.ascend import _aot
 from xinfer.ops.backends.ascend.hifp8 import matmul as hf8_mm
+from xinfer.ops.backends.ascend.hifp8 import ops as hf8_ops
 from xinfer.ops.reference import hifloat8 as ref
 from xinfer.platforms import resolve_platform
 
@@ -163,21 +164,21 @@ def test_prefill_quant_kv_and_cube_attention_parity():
     """Verify single-launch quant_prefill_kv + Cube Prefill Causal and Action Split-KV Attention."""
     table = _npu_table()
     ep = table.hifloat8_qkv_rope_epilogue
-    assert ep.can_run_prefill_cube(8, 2, 256, 64)
+    assert hf8_ops._can_run_prefill_cube(8, 2, 256, 64)
 
     torch.manual_seed(3)
     p, rows = 128, 16
     prompt_kv = torch.randn(1, 2, 1, 2, p, 256, dtype=torch.bfloat16, device="npu") * 0.5
-    assert ep.can_run_action_cube(prompt_kv, rows, 8, 2, 256, 64)
+    assert hf8_ops._can_run_action_cube(prompt_kv, rows, 8, 2, 256, 64)
 
-    k_q, k_s, v_q, v_s = ep.quant_prefill_kv(prompt_kv[0])
+    k_q, k_s, v_q, v_s = hf8_ops.hifloat8_quant_prefill_kv(prompt_kv[0])
     assert k_q.shape == (2, p, 256) and v_q.shape == (2, p, 256)
     assert k_s.shape == (1,) and v_s.shape == (1,)
 
     q_bf16 = torch.randn(8, p, 256, dtype=torch.bfloat16, device="npu") * 0.5
     q_q, q_s = table.hifloat8_quantize(q_bf16, per_tensor=True)
     gate = torch.randn(p, 2048, dtype=torch.bfloat16, device="npu") * 0.5
-    o_cube = ep.cube_prefill_causal(q_q, None, k_q, k_s, v_q, v_s, gate, q_scale=q_s, scale=256 ** -0.5)
+    o_cube = hf8_ops.hifloat8_cube_prefill_causal(q_q, None, k_q, k_s, v_q, v_s, gate, q_scale=q_s, scale=256 ** -0.5)
     o_ref = ref.gated_causal_attention(
         q_bf16.transpose(0, 1).cpu(), prompt_kv[0, 0, 0].transpose(0, 1).cpu(),
         prompt_kv[0, 1, 0].transpose(0, 1).cpu(), gate.cpu(), scale=256 ** -0.5,
@@ -186,7 +187,7 @@ def test_prefill_quant_kv_and_cube_attention_parity():
     assert rel < 0.08
 
     # Action split-KV path with emit_hf8=True: populate action K/V rows and verify numerical parity.
-    cache_hf8, kv_scales, _ = ep.quant_prompt_kv(prompt_kv, rows)
+    cache_hf8, kv_scales, _ = hf8_ops.hifloat8_quant_prompt_kv(prompt_kv, rows)
     k_s_act, v_s_act = kv_scales[0, 0:1], kv_scales[0, 1:2]
     k_act = torch.randn(2, rows, 256, dtype=torch.bfloat16, device="npu") * 0.5
     v_act = torch.randn(2, rows, 256, dtype=torch.bfloat16, device="npu") * 0.5
@@ -217,7 +218,7 @@ def test_prefill_quant_kv_and_cube_attention_parity():
         dtype=torch.float32,
         device="npu",
     )
-    oq, os_out = ep.cube_action_splitkv(
+    oq, os_out = hf8_ops.hifloat8_cube_action_splitkv(
         qa_q, None, cache_hf8[0, 0], cache_hf8[0, 1], k_s_act, v_s_act, gate_act,
         seq_len=p + rows, scale=256 ** -0.5, q_scale=qa_s, emit_hf8=True, out_scale=out_s,
     )
@@ -229,12 +230,12 @@ def test_prefill_quant_kv_and_cube_attention_parity():
     # Verify split-KV reduction beyond 16 chunks (n_chunks = 25, seq_len = 1552 <= 4096) and shared QKV bias+RoPE.
     p_long = 1536
     prompt_long = torch.randn(1, 2, 1, 2, p_long, 256, dtype=torch.bfloat16, device="npu") * 0.5
-    assert ep.can_run_action_cube(prompt_long, rows, 8, 2, 256, 64)
-    cache_long, kv_s_long, _ = ep.quant_prompt_kv(prompt_long, rows)
+    assert hf8_ops._can_run_action_cube(prompt_long, rows, 8, 2, 256, 64)
+    cache_long, kv_s_long, _ = hf8_ops.hifloat8_quant_prompt_kv(prompt_long, rows)
     ks_l, vs_l = kv_s_long[0, 0:1], kv_s_long[0, 1:2]
     cache_long[0, 0, 0, :, p_long : p_long + rows] = table.hifloat8_quantize(k_act, scale=ks_l, per_tensor=True)[0]
     cache_long[0, 1, 0, :, p_long : p_long + rows] = table.hifloat8_quantize(v_act, scale=vs_l, per_tensor=True)[0]
-    o_long_npu = ep.cube_action_splitkv(
+    o_long_npu = hf8_ops.hifloat8_cube_action_splitkv(
         qa_q, None, cache_long[0, 0], cache_long[0, 1], ks_l, vs_l, gate_act,
         seq_len=p_long + rows, scale=256 ** -0.5, q_scale=qa_s, emit_hf8=False,
     )
@@ -270,7 +271,7 @@ def test_prefill_quant_kv_and_cube_attention_parity():
             fm_u[:, 64:128, 0] = 0
         fm_u[:, -3:, 1] = 2
 
-        oq_u, os_u = ep.cube_action_splitkv(
+        oq_u, os_u = hf8_ops.hifloat8_cube_action_splitkv(
             q_uq, q_rs_u, k_uq, v_uq, k_us, v_us, gate_u,
             seq_len=seq_b, flash_mask=fm_u, scale=256 ** -0.5, emit_hf8=True, out_scale=None,
         )

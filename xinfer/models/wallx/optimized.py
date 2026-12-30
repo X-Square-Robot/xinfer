@@ -51,13 +51,15 @@ PREFILL_STAGE_OPS_NVFP4 = ("gemm_epilogue", "zero_centered_rms_norm", "add_zero_
                            "nvfp4_add_zero_centered_rms_norm_quantize", "nvfp4_gemm_epilogue",
                            "nvfp4_gemm_glu_quantize")
 VISION_STAGE_OPS_HIFLOAT8 = ("gemm_epilogue", "layer_norm_cast", "pos_embed_interp", "rot_pos", "segment_attention",
-                             "hifloat8_quantize", "hifloat8_layer_norm_quantize", "hifloat8_qkv_rope_epilogue",
+                             "hifloat8_quantize", "hifloat8_layer_norm_quantize", "hifloat8_qkv_rope_split",
                              "hifloat8_gemm_epilogue")
 PREFILL_STAGE_OPS_HIFLOAT8 = ("zero_centered_rms_norm", "add_zero_centered_rms_norm", "qkv_norm_split", "rope_full",
                               "gated_causal_attention", "gated_delta_net", "hifloat8_quantize",
                               "hifloat8_zero_centered_rms_norm_quantize",
                               "hifloat8_add_zero_centered_rms_norm_quantize", "hifloat8_gemm_epilogue",
-                              "hifloat8_gemm_glu_quantize", "hifloat8_qkv_rope_epilogue")
+                              "hifloat8_gemm_glu_quantize", "hifloat8_qkv_norm_rope_kvcache",
+                              "hifloat8_qkv_norm_rope_prefill_hf8", "hifloat8_quant_prefill_kv",
+                              "hifloat8_cube_prefill_causal")
 QUANT_METHODS = ("mxfp8", "nvfp4", "nvfp4_mse", "hifp8")  # the GEMM formats of a stage; None: BF16
 
 
@@ -224,12 +226,10 @@ class OptimizedVision(_FormatStage):
 
     def _qkv_split(self, normed, block, cos, sin, n: int, heads: int, d: int):
         w, b = self._weight(block, "qkv_weight"), block.qkv_bias
-        if self.fmt in (None, "mxfp8"):
+        if self.fmt in (None, "mxfp8", "hifloat8"):
             return self._op("qkv_rope_split")(normed, w, b, cos, sin, heads, d)
-        split = getattr(self._op("qkv_rope_epilogue"), "split", None)
-        if callable(split):
-            return split(normed, w, b, cos, sin, heads, d)
-        return self._op("qkv_rope_epilogue")(normed, w, b, cos, sin, heads, d).view(n, 3, heads, d).unbind(1)
+        qkv = self._op("qkv_rope_epilogue")(normed, w, b, cos, sin, heads, d)
+        return qkv.view(n, 3, heads, d).unbind(1)
 
     def hifp8_targets(self, prefix: str = "vision") -> set[str]:
         if self.fmt != "hifloat8":
@@ -318,12 +318,13 @@ class OptimizedPrefill(_FormatStage):
         eps, full = c.rms_norm_eps, c.full_attention_layers
         p = h.shape[1]
         rows = keep.to(DTYPE)[:, None] if self.fmt == "nvfp4" else keep  # zeroes the DeltaNet input's padding rows
-        ep = ops.hifloat8_qkv_rope_epilogue
         use_cube_prefill = (
             self.fmt == "hifloat8"
             and self.quantize_attention
-            and hasattr(ep, "can_run_prefill_cube")
-            and ep.can_run_prefill_cube(heads, kv_heads, d, c.rotary_dim)
+            and heads == 8 and kv_heads == 2 and d == 256 and c.rotary_dim == 64
+            and _selected_op_backend(ops, "hifloat8_gated_causal_attention") == "ascend"
+            and _selected_op_backend(ops, "hifloat8_qkv_norm_rope_prefill_hf8") == "ascend"
+            and _selected_op_backend(ops, "hifloat8_cube_prefill_causal") == "ascend"
         )
         gdn_quant_out = getattr(ops.hifloat8_gemm_epilogue, "gdn_quant_out", None) if self.fmt == "hifloat8" else None
         h, x = self._norm(h, self.layers[0].input_norm, c.layer_types[0], layer_obj=self.layers[0], rows=rows)
@@ -333,7 +334,7 @@ class OptimizedPrefill(_FormatStage):
                 if use_cube_prefill:
                     k_bnsd = prompt_kv[slot, 0, 0]
                     v_bnsd = prompt_kv[slot, 1, 0]
-                    fused = ep.prefill_norm_rope_hf8(
+                    fused = ops.hifloat8_qkv_norm_rope_prefill_hf8(
                         x, self._weight(layer, "qkv"), layer.q_norm, layer.k_norm, cos[0], sin[0],
                         k_bnsd, v_bnsd, heads, kv_heads, d, c.rotary_dim, eps,
                     )
@@ -341,13 +342,13 @@ class OptimizedPrefill(_FormatStage):
                         if i == full[-1]:
                             return
                         q_bnsd_hf8, q_row_scales, gate_out = fused
-                        kv_q = ep.quant_prefill_kv(prompt_kv[slot]) if hasattr(ep, "quant_prefill_kv") else None
+                        kv_q = ops.hifloat8_quant_prefill_kv(prompt_kv[slot])
                         if kv_q is not None:
                             k_q, k_s, v_q, v_s = kv_q
                         else:
                             k_q, k_s = ops.hifloat8_quantize(k_bnsd, per_tensor=True)
                             v_q, v_s = ops.hifloat8_quantize(v_bnsd, per_tensor=True)
-                        o = ep.cube_prefill_causal(
+                        o = ops.hifloat8_cube_prefill_causal(
                             q_bnsd_hf8, q_row_scales, k_q, k_s, v_q, v_s, gate_out, scale=d ** -0.5,
                         )
                         mixed = self._gemm(o.reshape(p, -1), layer, "o")
@@ -357,10 +358,10 @@ class OptimizedPrefill(_FormatStage):
                             layer_idx=i, layer_obj=self.layers[i + 1], rows=rows,
                         )
                         continue
-                if self.fmt == "hifloat8" and hasattr(ep, "kvcache_norm_rope"):
+                if self.fmt == "hifloat8":
                     k_bnsd = prompt_kv[slot, 0, 0]
                     v_bnsd = prompt_kv[slot, 1, 0]
-                    q_bnsd, gate_out = ep.kvcache_norm_rope(
+                    q_bnsd, gate_out = ops.hifloat8_qkv_norm_rope_kvcache(
                         x, self._weight(layer, "qkv"), layer.q_norm, layer.k_norm, cos[0], sin[0],
                         k_bnsd, v_bnsd, 0, heads, kv_heads, d, c.rotary_dim, eps,
                         emit_q_gate=(i != full[-1]), q_gate_interleaved=True,
@@ -385,12 +386,7 @@ class OptimizedPrefill(_FormatStage):
                     prompt_kv[slot, 1].copy_(v.transpose(1, 2))
                     if i == full[-1]:
                         return
-                    attn_op = (
-                        ops.hifloat8_gated_causal_attention
-                        if (self.fmt == "hifloat8" and self.quantize_attention)
-                        else ops.gated_causal_attention
-                    )
-                    o = attn_op(q[0], k[0], v[0], gate.reshape(p, -1), scale=d ** -0.5)
+                    o = ops.gated_causal_attention(q[0], k[0], v[0], gate.reshape(p, -1), scale=d ** -0.5)
                     mixed = self._gemm(o.reshape(p, -1), layer, "o")
             else:
                 qkv, zba = self._delta_input(x, layer, rows, tuple_zba=(gdn_quant_out is not None))
@@ -527,6 +523,14 @@ class OptimizedPrefill(_FormatStage):
                 layer.split_rows("qkv_zba", qkv=self.conv_dim, zba=layer.qkv_zba.shape[0] - self.conv_dim)
                 mixer = ("qkv", "out")
             layer.quantize(self.quant, self.ops, *mixer, "gate_up", "down", **kw)
+
+
+def _selected_op_backend(ops, name: str) -> str | None:
+    """Selected backend of operator ``name`` on ``ops``, or None when ``name`` is not in the table."""
+    try:
+        return ops.selection(name).backend
+    except KeyError:
+        return None
 
 
 def column_ranges(mask: torch.Tensor) -> torch.Tensor:

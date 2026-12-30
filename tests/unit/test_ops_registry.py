@@ -377,3 +377,38 @@ def test_split_fallback_coexists_with_reference_free_and_rpu_platforms():
     assert {row["op"] for row in cuda_table.report()} == {"packed", "split"}
     assert cuda_table.selection("split").name == "cuda:kernels"
     assert cuda_table.split(2) == (3, 3)
+
+
+def test_wrapped_wraps_only_table_entries_under_their_own_names():
+    from dataclasses import replace
+
+    reg = _registry()
+    reg.add("double", lambda x: x * 10, backend="fast", contract=TOL, platforms=("cpu",), priority=5)
+    table = reg.build_table(_platform("cpu", None, "cpu"))
+    impl = table.selection("double")
+
+    def qkv_like(x):
+        return x * 10
+
+    def side_callable(x):
+        return -x
+
+    qkv_like.side_callable = side_callable
+    qkv_like.can_run_extra = lambda: True
+    custom = ops.OpTable("cpu", {**table._selections, "double": replace(impl, function=qkv_like)})
+
+    seen = []
+
+    def wrap(i):
+        def call(*a, **kw):
+            seen.append(i.op)
+            return i.function(*a, **kw)
+        return call
+
+    wrapped = custom.wrapped(wrap)
+    assert not hasattr(wrapped.double, "side_callable")
+    assert not hasattr(wrapped.double, "can_run_extra")
+    assert seen == []
+    assert wrapped.double(3) == 30
+    assert seen == ["double"]
+    assert wrapped.report() == custom.report()

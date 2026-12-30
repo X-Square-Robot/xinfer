@@ -41,12 +41,22 @@ OPTIMIZED_STAGE_OPS = {
                "flow_velocity_euler"),
 }
 ACTION_STAGE_OPS_HIFP8 = (
-    "hifloat8_quantize", "hifloat8_gemm_epilogue", "hifloat8_gemm_glu_quantize", "hifloat8_qkv_rope_epilogue",
-    "zero_centered_rms_norm", "rope_full", "gated_kvcache_attention", "modulated_rms_norm",
+    "hifloat8_quantize", "hifloat8_gemm_epilogue", "hifloat8_gemm_glu_quantize",
+    "hifloat8_qkv_norm_rope_kvcache", "hifloat8_quant_prompt_kv",
+    "hifloat8_qkv_norm_rope_kvcache_hf8", "hifloat8_cube_action_splitkv",
+    "gated_kvcache_attention", "modulated_rms_norm",
     "gated_residual_modulated_rms_norm", "identity_layer_norms_", "hifloat8_modulated_rms_norm_quantize",
     "hifloat8_gated_residual_modulated_rms_norm_quantize", "hifloat8_identity_layer_norms_quantize",
     "flow_input_embed", "flow_velocity_euler",
 )
+
+
+def _selected_backend(ops, name: str) -> str | None:
+    """Selected backend of operator ``name`` on ``ops``, or None when ``name`` is not in the table."""
+    try:
+        return ops.selection(name).backend
+    except KeyError:
+        return None
 
 
 class OptimizedAction(nn.Module):
@@ -161,17 +171,22 @@ class OptimizedAction(nn.Module):
             prefix = x["rtc_actions"].to(torch.float32)
             z = torch.where((torch.arange(rows, device=noise.device) < pinned)[None, :, None], prefix, noise)
         full = m.full_attention_layers
-        ep = ops.hifloat8_qkv_rope_epilogue
         use_hf8_kvcache = (
             self.quant == "hifp8"
             and self.quantize_attention
-            and hasattr(ep, "can_run_action_cube")
-            and ep.can_run_action_cube(prompt_kv, rows, heads, kv_heads, d, m.rotary_dim)
+            and heads == 8 and kv_heads == 2 and d == 256 and m.rotary_dim == 64
+            and 0 < rows and p + rows <= 4096
+            and _selected_backend(ops, "hifloat8_gated_kvcache_attention") == "ascend"
+            and all(
+                _selected_backend(ops, name) == "ascend"
+                for name in ("hifloat8_quant_prompt_kv", "hifloat8_qkv_norm_rope_kvcache_hf8",
+                            "hifloat8_cube_action_splitkv")
+            )
         )
         cache_hf8 = kv_scales_list = None
         cache = start = None
         if use_hf8_kvcache:
-            qkv_res = ep.quant_prompt_kv(prompt_kv, rows)
+            qkv_res = ops.hifloat8_quant_prompt_kv(prompt_kv, rows)
             if qkv_res is None:
                 use_hf8_kvcache = False
             else:
@@ -186,40 +201,6 @@ class OptimizedAction(nn.Module):
             cache[..., :p, :].copy_(prompt_kv)
             start = torch.full((1,), p, dtype=torch.int32, device=noise.device)
 
-        def run_bf16_cache_attn(slot, layer, nq, qkv_w, o_kw):
-            """Run one full-attention layer on the BF16 KV cache path and return static HiFP8 ``o``."""
-            keys, vals = cache[slot, 0], cache[slot, 1]  # [1, KV, P + H, D]
-            attn_op = ops.hifloat8_gated_kvcache_attention if self.quantize_attention else ops.gated_kvcache_attention
-            if hasattr(ep, "kvcache_norm_rope"):
-                q_bnsd, gate_out = ep.kvcache_norm_rope(
-                    nq, qkv_w, layer.q_norm, layer.k_norm, cos, sin,
-                    keys[0], vals[0], p, heads, kv_heads, d, m.rotary_dim, eps,
-                )
-                o = attn_op(
-                    q_bnsd.transpose(0, 1)[None], keys.transpose(1, 2), vals.transpose(1, 2),
-                    start, p, gate_out[None], flash_mask=flash_mask, scale=d ** -0.5,
-                )
-            else:
-                packed = ops.hifloat8_gemm_epilogue(nq, qkv_w)
-                qd, kvd = heads * d, kv_heads * d
-                q_raw, k_raw, v_raw, gate_rows = packed.split((qd, kvd, kvd, qd), dim=-1)
-                q_normed = ops.zero_centered_rms_norm(q_raw.reshape(-1, d).contiguous(), layer.q_norm, eps)
-                k_normed = ops.zero_centered_rms_norm(k_raw.reshape(-1, d).contiguous(), layer.k_norm, eps)
-                q_attn, k_attn = ops.rope_full(
-                    q_normed.view(1, rows, heads, d),
-                    k_normed.view(1, rows, kv_heads, d),
-                    cos[None],
-                    sin[None],
-                    m.rotary_dim,
-                )
-                keys[:, :, p : p + rows, :].copy_(k_attn.transpose(1, 2))
-                vals[:, :, p : p + rows, :].copy_(v_raw.view(1, rows, kv_heads, d).transpose(1, 2))
-                o = attn_op(
-                    q_attn, keys.transpose(1, 2), vals.transpose(1, 2), start, p, gate_rows[None],
-                    flash_mask=flash_mask, scale=d ** -0.5,
-                )
-            return ops.hifloat8_quantize(o[0], **o_kw)
-
         flash_mask = column_ranges(x["action_mask"])
         pinned_mods = self.modulations[c.num_steps]
 
@@ -228,10 +209,6 @@ class OptimizedAction(nn.Module):
                 return {name: step_mods[j]}
             return {name: step_mods[j], f"pinned_{name}": pinned_mods[j], "pinned_rows": pinned}
 
-        gemm_epilogue = ops.gemm_epilogue
-        gemm_glu_epilogue = ops.gemm_glu_epilogue
-        identity_layer_norms_ = ops.identity_layer_norms_
-        gated_residual_modulated_rms_norm = ops.gated_residual_modulated_rms_norm
         for step in range(c.num_steps):
             mods = self.modulations[step]
             h = ops.flow_input_embed(z, self.embed_weight, extra=dof)
@@ -255,25 +232,39 @@ class OptimizedAction(nn.Module):
                         if use_hf8_kvcache:
                             k_s, v_s, kv_s_vec, s5 = kv_scales_list[slot]
                             keys_hf8, vals_hf8 = cache_hf8[slot, 0], cache_hf8[slot, 1]
-                            q_bnsd_hf8, q_row_scales, gate_out = ep.kvcache_norm_rope_hf8(
+                            q_bnsd_hf8, q_row_scales, gate_out = ops.hifloat8_qkv_norm_rope_kvcache_hf8(
                                 nq, qkv_w, layer.q_norm, layer.k_norm, cos, sin,
                                 keys_hf8[0], vals_hf8[0], kv_s_vec, p, heads, kv_heads, d, m.rotary_dim, eps,
                             )
-                            oq = ep.cube_action_splitkv(
+                            oq = ops.hifloat8_cube_action_splitkv(
                                 q_bnsd_hf8, q_row_scales, keys_hf8, vals_hf8, k_s, v_s, gate_out,
                                 seq_len=p + rows, flash_mask=flash_mask, scale=d ** -0.5, scales_5=s5,
                                 emit_hf8=True, out_scale=o_kw["scale"],
                             )
                         else:
-                            oq = run_bf16_cache_attn(slot, layer, nq, qkv_w, o_kw)
+                            keys, vals = cache[slot, 0], cache[slot, 1]  # [1, KV, P + H, D]
+                            q_bnsd, gate_out = ops.hifloat8_qkv_norm_rope_kvcache(
+                                nq, qkv_w, layer.q_norm, layer.k_norm, cos, sin,
+                                keys[0], vals[0], p, heads, kv_heads, d, m.rotary_dim, eps,
+                            )
+                            attn_op = (
+                                ops.hifloat8_gated_kvcache_attention if self.quantize_attention
+                                else ops.gated_kvcache_attention
+                            )
+                            o = attn_op(
+                                q_bnsd.transpose(0, 1)[None], keys.transpose(1, 2), vals.transpose(1, 2),
+                                start, p, gate_out[None], flash_mask=flash_mask, scale=d ** -0.5,
+                            )
+                            oq = ops.hifloat8_quantize(o[0], **o_kw)
                         mixed = ops.hifloat8_gemm_epilogue(oq, o_w)[None]
                     else:
                         keys, vals = cache[slot, 0], cache[slot, 1]  # [1, KV, P + H, D]
                         if branch is None:
                             normed, gate_in = ops.modulated_rms_norm(h, eps=eps, **mod(mods, 2 * i))
                         else:
-                            normed, gate_in, h = gated_residual_modulated_rms_norm(h, branch, gate, eps=eps,
-                                                                                   **mod(mods, 2 * i))
+                            normed, gate_in, h = ops.gated_residual_modulated_rms_norm(
+                                h, branch, gate, eps=eps, **mod(mods, 2 * i)
+                            )
                         packed = ops.qkv_norm_rope_kvcache(normed[0], layer.qkv, layer.q_norm, layer.k_norm, cos, sin,
                                                            keys[0], vals[0], p, heads, kv_heads, d, eps)
                         if isinstance(packed, tuple):
@@ -286,14 +277,14 @@ class OptimizedAction(nn.Module):
                                                             keys.transpose(1, 2), vals.transpose(1, 2), start, p,
                                                             packed[None, :, heads * d:], flash_mask=flash_mask,
                                                             scale=d ** -0.5)
-                        mixed = gemm_epilogue(o[0], layer.o_t.t())[None]
+                        mixed = ops.gemm_epilogue(o[0], layer.o_t.t())[None]
                     if self.quant == "hifp8":
                         nq, gate, h = ops.hifloat8_gated_residual_modulated_rms_norm_quantize(
                             h, mixed, gate_in, eps=eps, **mod(mods, 2 * i + 1), **self._scale_kw(layer, "gate_up")
                         )
                     else:
-                        normed, gate, h = gated_residual_modulated_rms_norm(h, mixed, gate_in, eps=eps,
-                                                                            **mod(mods, 2 * i + 1))
+                        normed, gate, h = ops.gated_residual_modulated_rms_norm(h, mixed, gate_in, eps=eps,
+                                                                               **mod(mods, 2 * i + 1))
                 elif branch is None:
                     normed, gate_in = ops.modulated_rms_norm(h, eps=eps, **mod(mods, 2 * i))
                     if self.quant == "hifp8":
@@ -301,8 +292,8 @@ class OptimizedAction(nn.Module):
                             h, normed, gate_in, eps=eps, **mod(mods, 2 * i + 1), **self._scale_kw(layer, "gate_up")
                         )
                     else:
-                        normed, gate, h = gated_residual_modulated_rms_norm(h, normed, gate_in, eps=eps,
-                                                                            **mod(mods, 2 * i + 1))
+                        normed, gate, h = ops.gated_residual_modulated_rms_norm(h, normed, gate_in, eps=eps,
+                                                                               **mod(mods, 2 * i + 1))
                 else:
                     if self.quant == "hifp8":
                         gate, nq = ops.hifloat8_identity_layer_norms_quantize(
@@ -312,9 +303,9 @@ class OptimizedAction(nn.Module):
                             **self._scale_kw(layer, "gate_up"),
                         )
                     else:
-                        gate = identity_layer_norms_(h, branch, gate, eps=eps,
-                                                     **{**mod(mods, 2 * i, "input_modulation"),
-                                                        **mod(mods, 2 * i + 1, "post_modulation")})
+                        gate = ops.identity_layer_norms_(h, branch, gate, eps=eps,
+                                                         **{**mod(mods, 2 * i, "input_modulation"),
+                                                            **mod(mods, 2 * i + 1, "post_modulation")})
                         normed = branch
                 if self.quant == "hifp8":
                     hidden = ops.hifloat8_gemm_glu_quantize(
@@ -322,9 +313,9 @@ class OptimizedAction(nn.Module):
                     )
                     branch = ops.hifloat8_gemm_epilogue(hidden, layer.quantized("down"))[None]
                 else:
-                    hidden = gemm_glu_epilogue(normed[0], layer.gate_up)
-                    branch = gemm_epilogue(hidden, layer.down_t.t())[None]
-            normed, _, h = gated_residual_modulated_rms_norm(h, branch, gate, eps=eps, **mod(mods, -1))
+                    hidden = ops.gemm_glu_epilogue(normed[0], layer.gate_up)
+                    branch = ops.gemm_epilogue(hidden, layer.down_t.t())[None]
+            normed, _, h = ops.gated_residual_modulated_rms_norm(h, branch, gate, eps=eps, **mod(mods, -1))
             z = ops.flow_velocity_euler(z, normed, self.flow_head.action_proj_back.weight, self.host_steps[step],
                                         dof_mask, padding, pinned, prefix)
         out.copy_(z)

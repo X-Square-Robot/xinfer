@@ -331,12 +331,12 @@ class OptimizedVision(nn.Module):
                     stage.extend((
                         "add_rms_norm", f"{op_pfx}_quantize", "hifloat8_rms_norm_quantize",
                         "hifloat8_add_rms_norm_quantize", "hifloat8_silu_mul_quantize",
-                        f"{op_pfx}_gemm_epilogue", f"{op_pfx}_qkv_rope_epilogue",
+                        f"{op_pfx}_gemm_epilogue", f"{op_pfx}_qkv_rope_split",
                     ))
                 else:
                     stage.extend(("add_rms_norm", f"{op_pfx}_silu_mul_quantize", f"{op_pfx}_quantize",
                                   f"{op_pfx}_rmsnorm_quantize", f"{op_pfx}_gemm_epilogue",
-                                  f"{op_pfx}_qkv_rope_epilogue"))
+                                  "mxfp8_qkv_rope_split"))
             for qm in (self._patch_quant, self._merger_quant):
                 if qm is not None:
                     stage.extend((f"{qm.op_prefix}_quantize", f"{qm.op_prefix}_gemm_epilogue"))
@@ -395,8 +395,6 @@ class OptimizedVision(nn.Module):
         bq = self._blocks_quant
         if bq is not None:
             attn_op = ops.varlen_attention
-            qkv_ep = getattr(ops, f"{bq.op_prefix}_qkv_rope_epilogue", None)
-            split_fn = getattr(qkv_ep, "split", None)
             normed = bq.rmsnorm_quantize(
                 x, self.blocks[0].norm1, eps, prefix="vision.blocks.0.attn.qkv",
                 group=self.blocks[0], scale_attr="qkv_weight",
@@ -404,8 +402,12 @@ class OptimizedVision(nn.Module):
             for i, block in enumerate(self.blocks):
                 cu_seqlens = layout["cu_full"] if i in c.fullatt_block_indexes else layout["cu_window"]
                 prefix = f"vision.blocks.{i}"
-                if callable(split_fn):
-                    q, k, v = split_fn(
+                if bq.fmt == "mxfp8":
+                    q, k, v = ops.mxfp8_qkv_rope_split(
+                        normed, bq.weight(block, "qkv_weight"), block.qkv_bias, cos, sin, heads, d
+                    )
+                elif bq.fmt == "hifp8":
+                    q, k, v = ops.hifloat8_qkv_rope_split(
                         normed, bq.weight(block, "qkv_weight"), block.qkv_bias, cos, sin, heads, d
                     )
                 else:

@@ -231,7 +231,9 @@ class OpTable:
         """A copy of this table whose operators call ``wrap(implementation)`` instead, for instrumentation.
 
         Selections, contracts and ``report()`` are unchanged; only ``Implementation.function`` differs. This table
-        is not modified.
+        is not modified. Each selected operator is wrapped once and keeps its own ``Implementation.op`` name; callables
+        attached as attributes on an operator's function are not operators of the table and are not promoted or
+        wrapped under the parent operator's name.
 
         Args:
             wrap: given each selected ``Implementation``, returns the callable that layers bind.
@@ -241,21 +243,11 @@ class OpTable:
         """
         selections = {}
         for name, implementation in self._selections.items():
-            def _attach(source_fn, target_fn, _impl=implementation):
-                for attr, sub in (getattr(source_fn, "__dict__", None) or {}).items():
-                    if not attr.startswith("_") and attr != "bind" and callable(sub):
-                        if attr.startswith("can_"):
-                            setattr(target_fn, attr, sub)
-                        else:
-                            setattr(target_fn, attr, wrap(replace(_impl, function=sub)))
-                return target_fn
-
-            function = _attach(implementation.function, wrap(implementation))
+            function = wrap(implementation)
             binder = getattr(implementation.function, "bind", None)
             if binder is not None:
-                def bind(*, layer_index, _i=implementation, _binder=binder, _attach_fn=_attach):
-                    bound = wrap(replace(_i, function=_binder(layer_index=layer_index)))
-                    return _attach_fn(_i.function, bound, _i)
+                def bind(*, layer_index, _i=implementation, _binder=binder):
+                    return wrap(replace(_i, function=_binder(layer_index=layer_index)))
                 function.bind = bind
             selections[name] = replace(implementation, function=function)
         return OpTable(self.platform_name, selections)

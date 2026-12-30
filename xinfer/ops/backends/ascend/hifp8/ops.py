@@ -817,6 +817,239 @@ def hifloat8_cube_action_splitkv(
     return out_thd
 
 
+def _prefill_hf8_ok(x, weight, q_norm, k_norm, cos, sin, k_bnsd, v_bnsd, num_heads, kv_heads, head_dim, rotary_dim,
+                    eps):
+    if not (isinstance(x, (tuple, list)) and isinstance(weight, (tuple, list))):
+        return False
+    if not _pair_ok(x[0], x[1], weight[0], weight[1]):
+        return False
+    m = x[0].numel() // x[0].shape[-1]
+    rot_half = int(rotary_dim) // 2
+    return (
+        torch.is_tensor(k_bnsd) and k_bnsd.shape == (kv_heads, m, head_dim) and k_bnsd.dtype == torch.bfloat16
+        and torch.is_tensor(v_bnsd) and v_bnsd.shape == (kv_heads, m, head_dim) and v_bnsd.dtype == torch.bfloat16
+        and k_bnsd.device == x[0].device and v_bnsd.device == x[0].device
+        and k_bnsd.is_contiguous() and v_bnsd.is_contiguous()
+        and weight[0].shape[0] == (2 * num_heads + 2 * kv_heads) * head_dim
+        and int(rotary_dim) == 2 * rot_half and rot_half > 0
+        and head_dim % 64 == 0 and 0 < head_dim <= 256 and 2 * rot_half <= head_dim
+        and cos.shape[-1] >= rot_half and sin.shape[-1] >= rot_half
+        and cos.numel() >= m * rot_half and sin.numel() >= m * rot_half
+    )
+
+
+@register("hifloat8_qkv_norm_rope_prefill_hf8", backend="ascend", priority=PRIORITY, platforms=_HF8_PLATFORMS,
+          requires=_HF8_REQUIRES, version=_HF8_VERSION, deterministic=False)
+@partial(reference.qkv_norm_rope_prefill_hf8, check=_prefill_hf8_ok)
+def qkv_norm_rope_prefill_hf8(
+    x, weight, q_norm, k_norm, cos, sin, k_bnsd, v_bnsd, num_heads, kv_heads, head_dim, rotary_dim, eps,
+):
+    """Fused prefill QKV GEMM + QK norm + RoPE emitting per-row HiFP8 Q and BF16 KV cache (QKV only)."""
+    if not _can_run_prefill_cube(num_heads, kv_heads, head_dim, rotary_dim):
+        return None
+    return _hifloat8_qkv_norm_rope_prefill_hf8(
+        x, weight, q_norm, k_norm, cos, sin, k_bnsd, v_bnsd, num_heads, kv_heads, head_dim, rotary_dim, eps,
+    )
+
+
+@register("hifloat8_quant_prefill_kv", backend="ascend", priority=PRIORITY, platforms=_HF8_PLATFORMS,
+          requires=_HF8_REQUIRES, version=_HF8_VERSION)
+@partial(reference.quant_prefill_kv, check=lambda prompt_kv_slot: (
+    torch.is_tensor(prompt_kv_slot) and prompt_kv_slot.device.type == "npu"
+    and prompt_kv_slot.dtype == torch.bfloat16 and prompt_kv_slot.ndim == 5
+))
+def quant_prefill_kv(prompt_kv_slot: torch.Tensor):
+    """Quantize one prefill KV slot into HiFP8 ``(k_q, k_s, v_q, v_s)`` in one AOT launch (or reference)."""
+    if not _has_aot_kernels(("hf8_quant_prompt_kv",)):
+        return None
+    return hifloat8_quant_prefill_kv(prompt_kv_slot)
+
+
+def _cube_prefill_ok(q_bnsd_hf8, q_row_scales, k_bnsd_hf8, k_scale, v_bnsd_hf8, v_scale, gate_thd, *,
+                     scale=None, q_scale=None, p_scale=None):
+    if not (
+        _has_aot_kernels(("hf8_cube_causal_prefill_d256",))
+        and torch.is_tensor(q_bnsd_hf8) and q_bnsd_hf8.ndim == 3
+        and q_bnsd_hf8.dtype == torch.uint8 and q_bnsd_hf8.device.type == "npu"
+        and q_bnsd_hf8.shape[0] == 8 and q_bnsd_hf8.shape[1] > 0 and q_bnsd_hf8.shape[2] == 256
+    ):
+        return False
+    s, dev = q_bnsd_hf8.shape[1], q_bnsd_hf8.device
+    return (
+        torch.is_tensor(k_bnsd_hf8) and k_bnsd_hf8.ndim == 3 and k_bnsd_hf8.dtype == torch.uint8
+        and k_bnsd_hf8.device == dev and k_bnsd_hf8.shape == (2, s, 256)
+        and torch.is_tensor(v_bnsd_hf8) and v_bnsd_hf8.ndim == 3 and v_bnsd_hf8.dtype == torch.uint8
+        and v_bnsd_hf8.device == dev and v_bnsd_hf8.shape == (2, s, 256)
+        and torch.is_tensor(gate_thd) and gate_thd.dtype == torch.bfloat16
+        and gate_thd.device == dev and gate_thd.numel() == s * 2048
+    )
+
+
+@register("hifloat8_cube_prefill_causal", backend="ascend", priority=PRIORITY, platforms=_HF8_PLATFORMS,
+          requires=_HF8_REQUIRES, version=_HF8_VERSION, deterministic=False)
+@partial(reference.cube_prefill_causal, check=_cube_prefill_ok)
+def cube_prefill_causal(
+    q_bnsd_hf8, q_row_scales, k_bnsd_hf8, k_scale, v_bnsd_hf8, v_scale, gate_thd,
+    *, scale=None, q_scale=None, p_scale=None,
+):
+    """Explicitly registered HiFP8 Cube causal prefill attention operator (profiled under its own name)."""
+    return hifloat8_cube_prefill_causal(
+        q_bnsd_hf8, q_row_scales, k_bnsd_hf8, k_scale, v_bnsd_hf8, v_scale, gate_thd,
+        scale=scale, q_scale=q_scale, p_scale=p_scale,
+    )
+
+
+_ACTION_CUBE_AOT = (
+    "hf8_quant_prompt_kv",
+    "hf8_qkv_norm_rope_kvcache_hf8",
+    "hf8_cube_gated_kvcache_action_scan64_d256",
+    "hf8_action_splitkv_reduce_gate_d256",
+)
+
+
+def _hf8_qkv_rope_split_ok(x, weight, bias, cos, sin, num_heads, head_dim):
+    return (
+        isinstance(x, (tuple, list)) and isinstance(weight, (tuple, list))
+        and len(x) >= 2 and len(weight) >= 2
+        and _pair_ok(x[0], x[1], weight[0], weight[1], bias)
+        and weight[0].shape[0] == 3 * int(num_heads) * int(head_dim)
+        and torch.is_tensor(cos) and torch.is_tensor(sin)
+        and cos.ndim == 2 and sin.shape == cos.shape
+        and cos.shape[0] == x[0].numel() // x[0].shape[-1]
+    )
+
+
+@register("hifloat8_qkv_rope_split", backend="ascend", priority=PRIORITY, platforms=_HF8_PLATFORMS,
+          requires=_HF8_REQUIRES, version=_HF8_VERSION, deterministic=False)
+@partial(reference.qkv_rope_split, check=_hf8_qkv_rope_split_ok)
+def hifloat8_qkv_rope_split(x, weight, bias, cos, sin, num_heads, head_dim):
+    """Fused HiFP8 QKV GEMM + RoPE returning ``(q, k, v)`` views (split of ``hifloat8_qkv_rope_epilogue``)."""
+    return _hifloat8_qkv_rope_split(x, weight, bias, cos, sin, num_heads, head_dim)
+
+
+def _qkv_norm_rope_kvcache_ok(x, weight, q_norm, k_norm, cos, sin, k_cache, v_cache, start, num_heads, num_kv_heads,
+                             head_dim, rotary_dim, eps, *, emit_q_gate=True, q_gate_interleaved=False):
+    return (
+        isinstance(x, (tuple, list)) and isinstance(weight, (tuple, list))
+        and _pair_ok(x[0], x[1], weight[0], weight[1])
+        and torch.is_tensor(k_cache) and k_cache.dtype == torch.bfloat16 and k_cache.device == x[0].device
+        and torch.is_tensor(v_cache) and v_cache.dtype == torch.bfloat16 and v_cache.device == x[0].device
+        and int(rotary_dim) >= 0 and int(rotary_dim) % 2 == 0
+    )
+
+
+@register("hifloat8_qkv_norm_rope_kvcache", backend="ascend", priority=PRIORITY, platforms=_HF8_PLATFORMS,
+          requires=_HF8_REQUIRES, version=_HF8_VERSION, deterministic=False)
+@partial(reference.qkv_norm_rope_kvcache, check=_qkv_norm_rope_kvcache_ok)
+def hifloat8_qkv_norm_rope_kvcache(
+    x, weight, q_norm, k_norm, cos, sin, k_cache, v_cache, start, num_heads, num_kv_heads, head_dim, rotary_dim, eps,
+    *, emit_q_gate: bool = True, q_gate_interleaved: bool = False,
+):
+    """Fused HiFP8 QKV GEMM + QK norm + partial RoPE + BF16 KV-cache write (QKV only, no attention)."""
+    return _hifloat8_qkv_norm_rope_kvcache(
+        x, weight, q_norm, k_norm, cos, sin, k_cache, v_cache, start, num_heads, num_kv_heads,
+        head_dim, rotary_dim, eps, emit_q_gate=emit_q_gate, q_gate_interleaved=q_gate_interleaved,
+    )
+
+
+def _quant_prompt_kv_ok(prompt_kv, extra_rows):
+    return (
+        torch.is_tensor(prompt_kv) and prompt_kv.device.type == "npu" and prompt_kv.dtype == torch.bfloat16
+        and prompt_kv.ndim == 6 and int(extra_rows) >= 0
+    )
+
+
+@register("hifloat8_quant_prompt_kv", backend="ascend", priority=PRIORITY, platforms=_HF8_PLATFORMS,
+          requires=_HF8_REQUIRES, version=_HF8_VERSION)
+@partial(reference.quant_prompt_kv, check=_quant_prompt_kv_ok)
+def quant_prompt_kv(prompt_kv: torch.Tensor, extra_rows: int):
+    """Pre-quantize prompt KV for the HiFP8 action Cube path, or ``None`` when AOT/shape is not ready."""
+    if not _has_aot_kernels(_ACTION_CUBE_AOT):
+        return None
+    return hifloat8_quant_prompt_kv(prompt_kv, extra_rows)
+
+
+def _kv_hf8_ok(x, weight, q_norm, k_norm, cos, sin, keys_hf8, vals_hf8, kv_scales, start, num_heads, kv_heads,
+               head_dim, rotary_dim, eps):
+    if not (isinstance(x, (tuple, list)) and isinstance(weight, (tuple, list))):
+        return False
+    if not _pair_ok(x[0], x[1], weight[0], weight[1]):
+        return False
+    if not (torch.is_tensor(keys_hf8) and torch.is_tensor(vals_hf8) and keys_hf8.shape == vals_hf8.shape):
+        return False
+    m = x[0].numel() // x[0].shape[-1]
+    rot_half = int(rotary_dim) // 2
+    return (
+        keys_hf8.dtype == torch.uint8 and vals_hf8.dtype == torch.uint8 and keys_hf8.ndim == 3
+        and keys_hf8.shape[0] == kv_heads and keys_hf8.shape[2] == head_dim
+        and keys_hf8.device == x[0].device and keys_hf8.is_contiguous() and vals_hf8.is_contiguous()
+        and torch.is_tensor(kv_scales) and kv_scales.numel() >= 2 and kv_scales.device == x[0].device
+        and weight[0].shape[0] == (2 * num_heads + 2 * kv_heads) * head_dim
+        and 0 <= int(start) and int(start) + m <= int(keys_hf8.shape[1])
+        and int(rotary_dim) == 2 * int(rotary_dim) // 2
+        and (rot_half == 32 or (rot_half > 0 and rot_half % 64 == 0))
+        and head_dim % 64 == 0 and 0 < head_dim <= 256 and 2 * rot_half <= head_dim
+        and cos.shape[-1] >= rot_half and sin.shape[-1] >= rot_half
+        and cos.numel() >= m * rot_half and sin.numel() >= m * rot_half
+    )
+
+
+@register("hifloat8_qkv_norm_rope_kvcache_hf8", backend="ascend", priority=PRIORITY, platforms=_HF8_PLATFORMS,
+          requires=_HF8_REQUIRES, version=_HF8_VERSION, deterministic=False)
+@partial(reference.qkv_norm_rope_kvcache_hf8, check=_kv_hf8_ok)
+def qkv_norm_rope_kvcache_hf8(
+    x, weight, q_norm, k_norm, cos, sin, keys_hf8, vals_hf8, kv_scales, start, num_heads, kv_heads, head_dim,
+    rotary_dim, eps,
+):
+    """Fused HiFP8 QKV + QK norm + RoPE appending quantized K/V into HiFP8 KV caches (QKV only)."""
+    return _hifloat8_qkv_norm_rope_kvcache_hf8(
+        x, weight, q_norm, k_norm, cos, sin, keys_hf8, vals_hf8, kv_scales, start, num_heads, kv_heads,
+        head_dim, rotary_dim, eps,
+    )
+
+
+def _cube_action_ok(q_bnsd_hf8, q_row_scales, k_cache_hf8, v_cache_hf8, k_scale, v_scale, gate_thd, *,
+                    seq_len, flash_mask=None, scale=None, q_scale=None, p_scale=None, scales_5=None,
+                    emit_hf8=False, out_scale=None):
+    if not (
+        _has_aot_kernels(("hf8_cube_gated_kvcache_action_scan64_d256", "hf8_action_splitkv_reduce_gate_d256"))
+        and torch.is_tensor(q_bnsd_hf8) and q_bnsd_hf8.dtype == torch.uint8
+        and q_bnsd_hf8.device.type == "npu" and q_bnsd_hf8.ndim in (3, 4)
+        and q_bnsd_hf8.shape[-3] == 8 and q_bnsd_hf8.shape[-2] > 0 and q_bnsd_hf8.shape[-1] == 256
+    ):
+        return False
+    b = 1 if q_bnsd_hf8.ndim == 3 else q_bnsd_hf8.shape[0]
+    sq, dev = q_bnsd_hf8.shape[-2], q_bnsd_hf8.device
+    l_val = int(seq_len)
+    if not (1 <= (l_val + 63) // 64 <= 64):
+        return False
+    return (
+        torch.is_tensor(k_cache_hf8) and k_cache_hf8.dtype == torch.uint8
+        and k_cache_hf8.device == dev and k_cache_hf8.ndim in (3, 4)
+        and (1 if k_cache_hf8.ndim == 3 else k_cache_hf8.shape[0]) == b
+        and k_cache_hf8.shape[-3] == 2 and k_cache_hf8.shape[-2] >= l_val and k_cache_hf8.shape[-1] == 256
+        and torch.is_tensor(v_cache_hf8) and v_cache_hf8.dtype == torch.uint8
+        and v_cache_hf8.device == dev and v_cache_hf8.shape == k_cache_hf8.shape
+        and torch.is_tensor(gate_thd) and gate_thd.dtype == torch.bfloat16
+        and gate_thd.device == dev and gate_thd.numel() == b * sq * 2048
+    )
+
+
+@register("hifloat8_cube_action_splitkv", backend="ascend", priority=PRIORITY, platforms=_HF8_PLATFORMS,
+          requires=_HF8_REQUIRES, version=_HF8_VERSION, deterministic=False)
+@partial(reference.cube_action_splitkv, check=_cube_action_ok)
+def cube_action_splitkv(
+    q_bnsd_hf8, q_row_scales, k_cache_hf8, v_cache_hf8, k_scale, v_scale, gate_thd,
+    *, seq_len, flash_mask=None, scale=None, q_scale=None, p_scale=None, scales_5=None, emit_hf8=False, out_scale=None,
+):
+    """Explicitly registered HiFP8 Cube split-KV attention operator (profiled under its own name)."""
+    return hifloat8_cube_action_splitkv(
+        q_bnsd_hf8, q_row_scales, k_cache_hf8, v_cache_hf8, k_scale, v_scale, gate_thd,
+        seq_len=seq_len, flash_mask=flash_mask, scale=scale, q_scale=q_scale, p_scale=p_scale, scales_5=scales_5,
+        emit_hf8=emit_hf8, out_scale=out_scale,
+    )
+
+
 @register("hifloat8_gemm_rope", backend="ascend", priority=PRIORITY, platforms=_HF8_PLATFORMS,
           requires=_HF8_REQUIRES, version=_HF8_VERSION, deterministic=False)
 @partial(reference.gemm_rope,
@@ -1038,14 +1271,6 @@ hifloat8_layer_norm_quantize.add_quant = (
 hifloat8_add_zero_centered_rms_norm_quantize.fused_keep_quant = _mm.gdn_norm_quant
 hifloat8_gemm_epilogue.gdn_quant_out = _mm.gdn_quant_out
 
-hifloat8_qkv_rope_epilogue.split = _hifloat8_qkv_rope_split
+# QKV epilogue, KV pre-quantization and attention are registered operators selected on OpTable, never attached
+# as side-channel attributes on hifloat8_qkv_rope_epilogue. ``hifp8.attn`` calls module-level Cube kernels directly.
 hifloat8_qkv_rope_epilogue.kvcache_bias_rope = _hifloat8_qkv_bias_rope_kvcache
-hifloat8_qkv_rope_epilogue.kvcache_norm_rope = _hifloat8_qkv_norm_rope_kvcache
-hifloat8_qkv_rope_epilogue.kvcache_norm_rope_hf8 = _hifloat8_qkv_norm_rope_kvcache_hf8
-hifloat8_qkv_rope_epilogue.prefill_norm_rope_hf8 = _hifloat8_qkv_norm_rope_prefill_hf8
-hifloat8_qkv_rope_epilogue.quant_prompt_kv = hifloat8_quant_prompt_kv
-hifloat8_qkv_rope_epilogue.quant_prefill_kv = hifloat8_quant_prefill_kv
-hifloat8_qkv_rope_epilogue.can_run_prefill_cube = _can_run_prefill_cube
-hifloat8_qkv_rope_epilogue.can_run_action_cube = _can_run_action_cube
-hifloat8_qkv_rope_epilogue.cube_prefill_causal = hifloat8_cube_prefill_causal
-hifloat8_qkv_rope_epilogue.cube_action_splitkv = hifloat8_cube_action_splitkv

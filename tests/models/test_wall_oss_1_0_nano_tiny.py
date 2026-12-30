@@ -477,7 +477,7 @@ def test_hifp8_static_prequantized_both_numerics_and_exclusions(tmp_path, tiny):
                 assert m.get_submodule("prefill_layers.0.mixer.in_b").quant.name == "bf16"
                 assert m.get_submodule("flow_head.w1").quant.name == "bf16"
             else:
-                assert "hifloat8_qkv_rope_epilogue" in m.capabilities().stage_ops["action"]
+                assert "hifloat8_qkv_norm_rope_kvcache" in m.capabilities().stage_ops["action"]
             refs.seen.clear()
             out = _sample(m, _inputs(m))
         assert refs.seen <= set().union(*m.capabilities().stage_ops.values())

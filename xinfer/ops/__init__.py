@@ -49,7 +49,11 @@ FUSED_OPS = frozenset({"gemm_epilogue", "gemm_split", "gemm_glu_epilogue", "qkv_
                       "hifloat8_modulated_rms_norm_quantize",
                       "hifloat8_gated_residual_modulated_rms_norm_quantize",
                       "hifloat8_identity_layer_norms_quantize", "hifloat8_gemm_epilogue",
-                      "hifloat8_gemm_glu_quantize", "hifloat8_qkv_rope_epilogue", "hifloat8_gemm_rope",
+                      "hifloat8_gemm_glu_quantize", "hifloat8_qkv_rope_epilogue", "hifloat8_qkv_rope_split",
+                      "hifloat8_gemm_rope",
+                      "hifloat8_qkv_norm_rope_kvcache", "hifloat8_qkv_norm_rope_kvcache_hf8",
+                      "hifloat8_cube_action_splitkv", "hifloat8_qkv_norm_rope_prefill_hf8",
+                      "hifloat8_cube_prefill_causal",
                       "hifloat8_gemm_silu_mul", "hifloat8_gemm_residual",
                       "hifloat8_gated_causal_attention", "hifloat8_gated_kvcache_attention"})
 
@@ -435,6 +439,51 @@ _hifloat8_kernel_specs = (
         hifloat8.qkv_rope_epilogue,
     ),
     OpSpec(
+        "hifloat8_qkv_rope_split",
+        "hifloat8_qkv_rope_split(x(q, s), weight(q[3HD, K], s), bias, cos[M, R/2], sin, num_heads, head_dim)"
+        " -> (q[M, H, D], k[M, H, D], v[M, H, D])",
+        hifloat8.qkv_rope_split,
+        fallback=("hifloat8_qkv_rope_epilogue", hifloat8.qkv_rope_split_from),
+    ),
+    OpSpec(
+        "hifloat8_qkv_norm_rope_kvcache",
+        "hifloat8_qkv_norm_rope_kvcache(x(q, s), weight(q, s), q_norm[D], k_norm[D], cos[M, R/2], sin,"
+        " k_cache[KV, rows, D], v_cache, start, num_heads, num_kv_heads, head_dim, rotary_dim, eps,"
+        " *, emit_q_gate=True, q_gate_interleaved=False) -> (q[1, H, M, D], gate[M, HD])  # K/V written in place",
+        hifloat8.qkv_norm_rope_kvcache,
+    ),
+    OpSpec(
+        "hifloat8_qkv_norm_rope_prefill_hf8",
+        "hifloat8_qkv_norm_rope_prefill_hf8(x(q, s), weight(q, s), q_norm[D], k_norm[D], cos[M, R/2], sin,"
+        " k_bnsd[KV, M, D], v_bnsd, num_heads, kv_heads, head_dim, rotary_dim, eps) ->"
+        " (q_bnsd_hf8[H, M, D]u8, q_row_scales[M], gate[M, HD]) | None",
+        hifloat8.qkv_norm_rope_prefill_hf8,
+    ),
+    OpSpec(
+        "hifloat8_quant_prefill_kv",
+        "hifloat8_quant_prefill_kv(prompt_kv_slot[2, 1, KV, P, D]) -> (k_q, k_s, v_q, v_s)",
+        hifloat8.quant_prefill_kv,
+    ),
+    OpSpec(
+        "hifloat8_cube_prefill_causal",
+        "hifloat8_cube_prefill_causal(q_bnsd_hf8, q_row_scales, k_bnsd_hf8, k_scale, v_bnsd_hf8, v_scale,"
+        " gate_thd, *, scale=None, q_scale=None, p_scale=None) -> BF16 [M, HD]",
+        hifloat8.cube_prefill_causal,
+    ),
+    OpSpec(
+        "hifloat8_quant_prompt_kv",
+        "hifloat8_quant_prompt_kv(prompt_kv[S, 2, 1, KV, P, D], extra_rows) ->"
+        " (cache_hf8[S, 2, 1, KV, P+R, D], kv_scales[S, 2], scales_5[S, 5]) | None",
+        hifloat8.quant_prompt_kv,
+    ),
+    OpSpec(
+        "hifloat8_qkv_norm_rope_kvcache_hf8",
+        "hifloat8_qkv_norm_rope_kvcache_hf8(x(q, s), weight(q, s), q_norm[D], k_norm[D], cos[M, R/2], sin,"
+        " keys_hf8[KV, rows, D]u8, vals_hf8, kv_scales, start, num_heads, kv_heads, head_dim, rotary_dim, eps)"
+        " -> (q_bnsd_hf8[H, M, D]u8, q_row_scales[M], gate[M, HD])  # K/V appended quantized",
+        hifloat8.qkv_norm_rope_kvcache_hf8,
+    ),
+    OpSpec(
         "hifloat8_gated_causal_attention",
         "hifloat8_gated_causal_attention(q[T, H, D], k, v, gate[T, HD], *, scale=None,"
         " q_scale=None, k_scale=None, v_scale=None, p_scale=None) -> [T, HD]",
@@ -445,6 +494,13 @@ _hifloat8_kernel_specs = (
         "hifloat8_gated_kvcache_attention(q[B, M, H, D], k_cache, v_cache, prefix_len, new_pos, gate,"
         " *, flash_mask=None, scale=None, q_scale=None, k_scale=None, v_scale=None, p_scale=None) -> [B, M, HD]",
         hifloat8.gated_kvcache_attention,
+    ),
+    OpSpec(
+        "hifloat8_cube_action_splitkv",
+        "hifloat8_cube_action_splitkv(q_bnsd_hf8, q_row_scales, k_cache_hf8, v_cache_hf8, k_scale, v_scale,"
+        " gate_thd, *, seq_len, flash_mask=None, scale=None, q_scale=None, p_scale=None, scales_5=None,"
+        " emit_hf8=False, out_scale=None) -> BF16 [B*M, HD] or (uint8, scale)",
+        hifloat8.cube_action_splitkv,
     ),
 )
 for _spec in _hifloat8_kernel_specs:

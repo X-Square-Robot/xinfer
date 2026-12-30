@@ -21,6 +21,7 @@ import torch
 
 from xinfer.ops.layout.mxfp8 import rope_table_cos_sin
 from xinfer.ops.reference.attn import gate_output
+from xinfer.ops.reference.rope import rope_full
 from xinfer.ops.reference.gemm import ACTIVATIONS, qkv_rope_epilogue as bf16_qkv_rope_epilogue
 from xinfer.ops.reference.norm import (
     add_rms_norm,
@@ -378,6 +379,161 @@ def qkv_rope_epilogue(
                                   head_dim).to(torch.bfloat16)
 
 
+def qkv_rope_split(
+    x,
+    weight,
+    bias: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    num_heads: int,
+    head_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``qkv_rope_epilogue`` as three ``[M, H, D]`` tensors, with no prescribed storage strides."""
+    return qkv_rope_split_from(qkv_rope_epilogue, x, weight, bias, cos, sin, num_heads, head_dim)
+
+
+def qkv_rope_split_from(
+    project,
+    x,
+    weight,
+    bias: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    num_heads: int,
+    head_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Bind a packed rotary projection and return its three attention views."""
+    rows = x[0].shape[0]
+    out = project(x, weight, bias, cos, sin, num_heads, head_dim)
+    return out.view(rows, 3, num_heads, head_dim).unbind(1)
+
+
+def qkv_norm_rope_kvcache(
+    x,
+    weight,
+    q_norm: torch.Tensor,
+    k_norm: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    start: int,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    rotary_dim: int,
+    eps: float,
+    *,
+    emit_q_gate: bool = True,
+    q_gate_interleaved: bool = False,
+):
+    """HiFP8 QKV GEMM + zero-centered Q/K RMSNorm + partial RoPE + BF16 KV-cache write (no attention).
+
+    ``x`` and ``weight`` are HiFP8 ``(uint8, scale)`` pairs. Writes ``[start, start + M)`` of ``k_cache``
+    and ``v_cache`` (``[KV, rows, D]`` BF16) and returns ``(q[1, H, M, D], gate[M, G])`` (or ``(None, None)``
+    when ``emit_q_gate`` is False).
+    """
+    packed = gemm(x[0], x[1], weight[0], weight[1], None)
+    m = packed.shape[0]
+    rot_half = int(rotary_dim) // 2
+    start_int = int(start)
+    q_dim, kv_dim = num_heads * head_dim, num_kv_heads * head_dim
+    if q_gate_interleaved:
+        qg_raw, k_raw, v_raw = packed.split((2 * q_dim, kv_dim, kv_dim), dim=-1)
+        qg = qg_raw.view(m, num_heads, 2, head_dim)
+        q_raw, gate_rows = qg[:, :, 0, :].reshape(m, q_dim), qg[:, :, 1, :].reshape(m, q_dim).contiguous()
+    else:
+        q_raw, k_raw, v_raw, gate_rows = packed.split((q_dim, kv_dim, kv_dim, q_dim), dim=-1)
+    q_normed = zero_centered_rms_norm(q_raw.reshape(-1, head_dim).contiguous(), q_norm, eps)
+    k_normed = zero_centered_rms_norm(k_raw.reshape(-1, head_dim).contiguous(), k_norm, eps)
+    if rot_half <= 0:
+        q_rot, k_rot = q_normed.view(1, m, num_heads, head_dim), k_normed.view(1, m, num_kv_heads, head_dim)
+    else:
+        c_rows = cos.reshape(-1, cos.shape[-1])[:m, :rot_half].float().reshape(1, m, -1).contiguous()
+        s_rows = sin.reshape(-1, sin.shape[-1])[:m, :rot_half].float().reshape(1, m, -1).contiguous()
+        q_rot, k_rot = rope_full(
+            q_normed.view(1, m, num_heads, head_dim),
+            k_normed.view(1, m, num_kv_heads, head_dim),
+            c_rows,
+            s_rows,
+            int(rotary_dim),
+        )
+    k_cache[:, start_int : start_int + m].copy_(k_rot[0].transpose(0, 1))
+    v_cache[:, start_int : start_int + m].copy_(v_raw.view(m, num_kv_heads, head_dim).transpose(0, 1))
+    return (q_rot[0].transpose(0, 1).contiguous(), gate_rows) if emit_q_gate else (None, None)
+
+
+def quant_prompt_kv(prompt_kv: torch.Tensor, extra_rows: int):
+    """Reference prompt-KV HiFloat8 pre-quantization into ``(cache_hf8, kv_scales, scales_5)``."""
+    if prompt_kv.ndim != 6 or prompt_kv.shape[1] != 2 or int(extra_rows) < 0:
+        return None
+    n_slots, _, _, kv_h, p, d = prompt_kv.shape
+    cap = p + int(extra_rows)
+    cache_hf8 = torch.zeros((n_slots, 2, 1, kv_h, cap, d), dtype=torch.uint8, device=prompt_kv.device)
+    kv_scales_all = torch.empty((n_slots, 2), dtype=torch.float32, device=prompt_kv.device)
+    scales_5_all = torch.empty((n_slots, 5), dtype=torch.float32, device=prompt_kv.device)
+    p_s = float(1.0 / HIFLOAT8_DYN_MAX)
+    for idx in range(n_slots):
+        k_q, k_s = quantize(prompt_kv[idx, 0].reshape(-1, d), per_tensor=True)
+        v_q, v_s = quantize(prompt_kv[idx, 1].reshape(-1, d), per_tensor=True)
+        cache_hf8[idx, 0, 0, :, :p].copy_(k_q.view(kv_h, p, d))
+        cache_hf8[idx, 1, 0, :, :p].copy_(v_q.view(kv_h, p, d))
+        ks = float(k_s.reshape(-1)[0])
+        vs = float(v_s.reshape(-1)[0])
+        kv_scales_all[idx, 0] = ks
+        kv_scales_all[idx, 1] = vs
+        scales_5_all[idx] = torch.tensor(
+            [ks, ks, vs, p_s, 1.0 / max(ks, 1e-30)], device=prompt_kv.device, dtype=torch.float32
+        )
+    return cache_hf8, kv_scales_all, scales_5_all
+
+
+def qkv_norm_rope_kvcache_hf8(
+    x,
+    weight,
+    q_norm: torch.Tensor,
+    k_norm: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    keys_hf8: torch.Tensor,
+    vals_hf8: torch.Tensor,
+    kv_scales: torch.Tensor,
+    start: int,
+    num_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    rotary_dim: int,
+    eps: float,
+):
+    """Reference HiFP8 Q/K/V epilogue appending quantized K/V into HiFP8 caches and emitting per-row Q."""
+    m = x[0].numel() // x[0].shape[-1]
+    rot_half = int(rotary_dim) // 2
+    start_int = int(start)
+    q_dim, kv_dim = num_heads * head_dim, kv_heads * head_dim
+    packed = gemm(x[0], x[1], weight[0], weight[1], None)
+    q_raw, k_raw, v_raw, gate_rows = packed.split((q_dim, kv_dim, kv_dim, q_dim), dim=-1)
+    q_normed = zero_centered_rms_norm(q_raw.reshape(-1, head_dim).contiguous(), q_norm, eps)
+    k_normed = zero_centered_rms_norm(k_raw.reshape(-1, head_dim).contiguous(), k_norm, eps)
+    c_rows = cos.reshape(-1, cos.shape[-1])[:m, :rot_half].float().reshape(1, m, -1).contiguous()
+    s_rows = sin.reshape(-1, sin.shape[-1])[:m, :rot_half].float().reshape(1, m, -1).contiguous()
+    q_rot, k_rot = rope_full(
+        q_normed.view(1, m, num_heads, head_dim),
+        k_normed.view(1, m, kv_heads, head_dim),
+        c_rows,
+        s_rows,
+        int(rotary_dim),
+    )
+    k_plane = k_rot[0].transpose(0, 1).contiguous()
+    v_plane = v_raw.view(m, kv_heads, head_dim).transpose(0, 1).contiguous()
+    k_q, _ = quantize(k_plane.reshape(-1, head_dim), scale=kv_scales[0], per_tensor=True)
+    v_q, _ = quantize(v_plane.reshape(-1, head_dim), scale=kv_scales[-1], per_tensor=True)
+    keys_hf8[:, start_int : start_int + m].copy_(k_q.view(kv_heads, m, head_dim))
+    vals_hf8[:, start_int : start_int + m].copy_(v_q.view(kv_heads, m, head_dim))
+    q_q, q_row_s = quantize(q_rot[0].reshape(m, num_heads * head_dim), per_tensor=False)
+    q_bnsd_hf8 = q_q.view(m, num_heads, head_dim).transpose(0, 1).contiguous()
+    return q_bnsd_hf8, q_row_s.float().reshape(m), gate_rows
+
+
 def gemm_rope(
     a_q: torch.Tensor,
     a_scales: torch.Tensor,
@@ -566,6 +722,145 @@ def gated_kvcache_attention(
         q_scale=q_scale, k_scale=k_scale, v_scale=v_scale, p_scale=p_scale,
     )
     return gate_output(o, gate)
+
+
+def quant_prefill_kv(prompt_kv_slot: torch.Tensor):
+    """Reference single-slot prompt-KV quantization -> ``(k_q, k_s, v_q, v_s)``."""
+    kv_h, p, d = prompt_kv_slot.shape[-3:]
+    k_q, k_s = quantize(prompt_kv_slot[0].reshape(-1, d), per_tensor=True)
+    v_q, v_s = quantize(prompt_kv_slot[1].reshape(-1, d), per_tensor=True)
+    return k_q.view(kv_h, p, d), k_s.reshape(1), v_q.view(kv_h, p, d), v_s.reshape(1)
+
+
+def qkv_norm_rope_prefill_hf8(
+    x,
+    weight,
+    q_norm: torch.Tensor,
+    k_norm: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    k_bnsd: torch.Tensor,
+    v_bnsd: torch.Tensor,
+    num_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    rotary_dim: int,
+    eps: float,
+):
+    """Reference fused HiFP8 prefill QKV epilogue emitting per-row HiFP8 Q and writing BF16 KV cache."""
+    q_bnsd, gate_out = qkv_norm_rope_kvcache(
+        x, weight, q_norm, k_norm, cos, sin, k_bnsd, v_bnsd, 0, num_heads, kv_heads,
+        head_dim, rotary_dim, eps, emit_q_gate=True, q_gate_interleaved=True,
+    )
+    m = q_bnsd.shape[1]
+    q_q, q_row_s = quantize(q_bnsd.transpose(0, 1).reshape(m, num_heads * head_dim), per_tensor=False)
+    q_bnsd_hf8 = q_q.view(m, num_heads, head_dim).transpose(0, 1).contiguous()
+    return q_bnsd_hf8, q_row_s.float().reshape(m), gate_out
+
+
+def cube_prefill_causal(
+    q_bnsd_hf8: torch.Tensor,
+    q_row_scales: torch.Tensor | None,
+    k_bnsd_hf8: torch.Tensor,
+    k_scale: torch.Tensor,
+    v_bnsd_hf8: torch.Tensor,
+    v_scale: torch.Tensor,
+    gate_thd: torch.Tensor,
+    *,
+    scale: float | None = None,
+    q_scale: torch.Tensor | float | None = None,
+    p_scale: torch.Tensor | float | None = None,
+) -> torch.Tensor:
+    """Reference HiFP8 Cube causal prefill attention contract (independently profiled operator)."""
+    h, s, d = q_bnsd_hf8.shape
+    kv = k_bnsd_hf8.shape[0]
+    dev = q_bnsd_hf8.device
+    if q_row_scales is not None:
+        q_s = q_row_scales.float().reshape(s, 1)
+    else:
+        q_s = torch.as_tensor(1.0 if q_scale is None else q_scale, dtype=torch.float32, device=dev).reshape(1)
+    k_s = torch.as_tensor(1.0 if k_scale is None else k_scale, dtype=torch.float32, device=dev).reshape(1)
+    v_s = torch.as_tensor(1.0 if v_scale is None else v_scale, dtype=torch.float32, device=dev).reshape(1)
+    qf = dequantize(q_bnsd_hf8.permute(1, 0, 2).reshape(s, -1), q_s).view(s, h, d)
+    kf = dequantize(k_bnsd_hf8.permute(1, 0, 2).reshape(s, -1), k_s).view(s, kv, d)
+    vf = dequantize(v_bnsd_hf8.permute(1, 0, 2).reshape(s, -1), v_s).view(s, kv, d)
+    groups = h // kv
+    kf = kf.repeat_interleave(groups, dim=1)
+    vf = vf.repeat_interleave(groups, dim=1)
+    keep = torch.ones(s, s, dtype=torch.bool, device=q_bnsd_hf8.device).tril()
+    scores = (qf.transpose(0, 1).float() @ kf.permute(1, 2, 0).float()) * (
+        d ** -0.5 if scale is None else float(scale)
+    )
+    scores = scores.masked_fill(~keep, float("-inf"))
+    probs = scores.softmax(-1)
+    out = (probs @ vf.transpose(0, 1).float()).transpose(0, 1).reshape(s, h * d).to(gate_thd.dtype)
+    return gate_output(out, gate_thd.reshape(s, -1))
+
+
+def cube_action_splitkv(
+    q_bnsd_hf8: torch.Tensor,
+    q_row_scales: torch.Tensor | None,
+    k_cache_hf8: torch.Tensor,
+    v_cache_hf8: torch.Tensor,
+    k_scale: torch.Tensor,
+    v_scale: torch.Tensor,
+    gate_thd: torch.Tensor,
+    *,
+    seq_len: int,
+    flash_mask: torch.Tensor | None = None,
+    scale: float | None = None,
+    q_scale: torch.Tensor | float | None = None,
+    p_scale: torch.Tensor | float | None = None,
+    scales_5: torch.Tensor | None = None,
+    emit_hf8: bool = False,
+    out_scale: torch.Tensor | float | None = None,
+):
+    """Reference HiFP8 Cube action split-KV attention contract (independently profiled operator)."""
+    q4 = q_bnsd_hf8.unsqueeze(0) if q_bnsd_hf8.ndim == 3 else q_bnsd_hf8
+    k4 = k_cache_hf8.unsqueeze(0) if k_cache_hf8.ndim == 3 else k_cache_hf8
+    v4 = v_cache_hf8.unsqueeze(0) if v_cache_hf8.ndim == 3 else v_cache_hf8
+    b, h, m, d = q4.shape
+    kv_h = k4.shape[1]
+    l_val = int(seq_len)
+    q_flat = q4.permute(0, 2, 1, 3).reshape(b * m, -1)
+    if q_row_scales is not None:
+        q_s = q_row_scales.float().reshape(b * m, 1)
+    elif q_scale is not None:
+        q_s = (
+            q_scale
+            if torch.is_tensor(q_scale)
+            else torch.tensor([float(q_scale)], dtype=torch.float32, device=q4.device)
+        )
+    elif scales_5 is not None:
+        q_s = scales_5.reshape(-1)[0:1]
+    else:
+        q_s = torch.ones((1,), dtype=torch.float32, device=q4.device)
+    k_s = k_scale if torch.is_tensor(k_scale) else torch.tensor([float(k_scale)], dtype=torch.float32, device=q4.device)
+    v_s = v_scale if torch.is_tensor(v_scale) else torch.tensor([float(v_scale)], dtype=torch.float32, device=q4.device)
+    qf = dequantize(q_flat, q_s).view(b, m, h, d).transpose(1, 2)
+    kf = dequantize(k4[:, :, :l_val].reshape(b, -1), k_s).view(b, kv_h, l_val, d)
+    vf = dequantize(v4[:, :, :l_val].reshape(b, -1), v_s).view(b, kv_h, l_val, d)
+    groups = h // kv_h
+    kf = kf.repeat_interleave(groups, dim=1)
+    vf = vf.repeat_interleave(groups, dim=1)
+    scores = (qf.float() @ kf.transpose(-1, -2).float()) * (d ** -0.5 if scale is None else float(scale))
+    if flash_mask is not None:
+        fm = flash_mask.reshape(b, l_val, 2)
+        r_idx = torch.arange(m, device=q4.device)[None, :, None]
+        keep = (r_idx < fm[:, None, :, 0]) & (r_idx >= fm[:, None, :, 1])
+        scores = scores.masked_fill(~keep.unsqueeze(1), float("-inf"))
+    empty = (scores == float("-inf")).all(dim=-1, keepdim=True)
+    probs = scores.masked_fill(empty, 0.0).softmax(dim=-1)
+    ctx = (probs @ vf.float()).masked_fill(empty, 0.0)
+    out = ctx.permute(0, 2, 1, 3).reshape(b * m, -1).to(gate_thd.dtype)
+    out = gate_output(out, gate_thd.reshape(b * m, -1))
+    if emit_hf8:
+        if out_scale is None:
+            oq, os_out = quantize(out, per_tensor=False)
+            return oq, os_out.float().reshape(b * m)
+        oq, os_out = quantize(out, scale=out_scale, per_tensor=True)
+        return oq, os_out.reshape(1)
+    return out
 
 
 def modulated_rms_norm_quantize(

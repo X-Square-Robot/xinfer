@@ -34,7 +34,6 @@ def mxfp8_qkv_rope_epilogue(x, weight, bias, cos, sin, num_heads, head_dim):
     return _mxfp8.qkv_rope_epilogue(x, weight, bias, cos, sin, num_heads, head_dim)
 
 
-mxfp8_qkv_rope_epilogue.split = _qkv_rope.qkv_rope_split
 mxfp8_qkv_rope_epilogue.kvcache_bias_rope = _qkv_rope.kvcache_bias_rope
 
 
