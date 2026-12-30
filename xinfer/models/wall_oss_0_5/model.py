@@ -312,18 +312,11 @@ class WallOSS05(VLAModel, nn.Module):
         if prequant_cfg is not None and prequant_cfg.get("quant_method") == "hifp8":
             from xinfer.loader.hifp8 import prepare_prequantized_targets
 
-            if numerics == "optimized":
-                quantized_targets = (
-                    model.vision.hifp8_targets()
-                    | model.prefill_stack.hifp8_targets()
-                    | model.action.hifp8_targets()
-                )
-            else:
-                quantized_targets = {
-                    f"{mod_name}.weight"
-                    for mod_name, mod in model.named_modules()
-                    if isinstance(mod, Linear) and getattr(mod.quant, "name", None) == "hifp8"
-                }
+            quantized_targets = (
+                model.vision.hifp8_targets()
+                | model.prefill_stack.hifp8_targets()
+                | model.action.hifp8_targets()
+            )
             mapping = prepare_prequantized_targets(
                 model, mapping, checkpoint, prequant_cfg, quantized_targets=quantized_targets
             )
