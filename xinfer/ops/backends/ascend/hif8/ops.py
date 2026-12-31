@@ -797,15 +797,16 @@ def hifloat8_cube_action_splitkv(
     if emit_hf8:
         out_hf8 = torch.empty((b * sq, 2048), dtype=torch.uint8, device=dev)
         out_scales = torch.empty((b * sq,), dtype=torch.float32, device=dev)
-        inv_bits = _mm.cached_inv_scale_bits(out_scale)
+        out_scale_t = _mm.prepare_scale(out_scale, dev)
+        inv_bits = _mm.cached_inv_scale_bits(out_scale_t)
         if not _aot.launch(
             "hf8_action_splitkv_reduce_gate_d256",
             (dummy_bf16, out_hf8, out_scales, o_part, ml_part, gate2),
             (b, sq, n_chunks, inv_bits, 1),
         ):
             raise RuntimeError("hf8_action_splitkv_reduce_gate_d256 launch failed")
-        if inv_bits != 0 and out_scale is not None:
-            return out_hf8, out_scale.float().reshape(1)
+        if inv_bits != 0 and out_scale_t is not None:
+            return out_hf8, out_scale_t
         return out_hf8, out_scales
     out_thd = torch.empty((b * sq, 2048), dtype=torch.bfloat16, device=dev)
     if not _aot.launch(
@@ -1135,6 +1136,26 @@ def _adarms_branch_ok(residual, branch, branch_gate) -> bool:
     )
 
 
+def _modulated_rms_norm_fn():
+    return ascend_norm.modulated_rms_norm if ascend_norm._adarms is not None else norm_ref.modulated_rms_norm
+
+
+def _gated_residual_modulated_rms_norm_fn():
+    return (
+        ascend_norm.gated_residual_modulated_rms_norm
+        if ascend_norm._adarms is not None
+        else norm_ref.gated_residual_modulated_rms_norm
+    )
+
+
+def _identity_layer_norms_fn():
+    return (
+        ascend_norm.identity_layer_norms_
+        if callable(ascend_norm._double_adarmsnorm)
+        else norm_ref.identity_layer_norms_
+    )
+
+
 @register("hifloat8_modulated_rms_norm_quantize", backend="ascend", priority=PRIORITY, platforms=_HF8_PLATFORMS,
           requires=_HF8_REQUIRES, version=_HF8_VERSION)
 @partial(reference.modulated_rms_norm_quantize, check=_adarms_mod_ok)
@@ -1163,7 +1184,7 @@ def hifloat8_modulated_rms_norm_quantize(
             (_mm.float_bits(eps), _mm.float_bits(1.0 / d), b, seq_l, d, int(has_pinned)),
         ):
             return (q, s_scalar), gate_out
-    normed, gate = ascend_norm.modulated_rms_norm(
+    normed, gate = _modulated_rms_norm_fn()(
         x, modulation, eps, pinned_modulation=pinned_modulation, pinned_rows=pinned_rows
     )
     return hifloat8_quantize(normed.reshape(-1, d), scale=scale, per_tensor=True), gate
@@ -1205,7 +1226,7 @@ def hifloat8_gated_residual_modulated_rms_norm_quantize(
             (_mm.float_bits(eps), _mm.float_bits(1.0 / d), b, seq_l, d, bg_bcast, int(has_pinned)),
         ):
             return (q, s_scalar), gate_out, res_out
-    normed, gate, res_out = ascend_norm.gated_residual_modulated_rms_norm(
+    normed, gate, res_out = _gated_residual_modulated_rms_norm_fn()(
         residual, branch, branch_gate, modulation, eps, pinned_modulation=pinned_modulation, pinned_rows=pinned_rows
     )
     return hifloat8_quantize(normed.reshape(-1, d), scale=scale, per_tensor=True), gate, res_out
@@ -1253,7 +1274,7 @@ def hifloat8_identity_layer_norms_quantize(
             (_mm.float_bits(eps), _mm.float_bits(1.0 / d), b, seq_l, d, pg_bcast, int(has_pinned)),
         ):
             return gate_out, (q, s_scalar)
-    gate = ascend_norm.identity_layer_norms_(
+    gate = _identity_layer_norms_fn()(
         residual, branch, branch_gate, input_modulation, post_modulation, eps,
         pinned_input_modulation=pinned_input_modulation,
         pinned_post_modulation=pinned_post_modulation,

@@ -81,6 +81,15 @@ def _hifloat8_attention(
         groups = q.shape[1] // k.shape[1]
         k = k.repeat_interleave(groups, dim=1)
         v = v.repeat_interleave(groups, dim=1)
+    vis_kv = hf8_reference._visible_kv_mask(q, k.shape[2], mask, causal)
+    if vis_kv is not None:
+        vis_b = vis_kv.unsqueeze(-1)
+        k = torch.where(vis_b, k, torch.zeros_like(k))
+        v = torch.where(vis_b, v, torch.zeros_like(v))
+        if k_scale is None:
+            k_scale = hf8_reference._masked_per_tensor_scale(k, vis_kv)
+        if v_scale is None:
+            v_scale = hf8_reference._masked_per_tensor_scale(v, vis_kv)
     q_q, q_s = _ascend_hf8.hifloat8_quantize(q, scale=q_scale, per_tensor=True)
     k_q, k_s = _ascend_hf8.hifloat8_quantize(k, scale=k_scale, per_tensor=True)
     v_q, v_s = _ascend_hf8.hifloat8_quantize(v, scale=v_scale, per_tensor=True)
@@ -192,13 +201,6 @@ def hifloat8_gated_kvcache_attention(q, k_cache, v_cache, prefix_len, new_pos, g
             and v_cache.device == q.device
             and fm_numel_ok
         ):
-            q_q, q_s = _ascend_hf8.hifloat8_quantize(q.transpose(1, 2).contiguous(), scale=q_scale, per_tensor=True)
-            k_q, k_s = _ascend_hf8.hifloat8_quantize(
-                k_cache[:, :l_val].transpose(1, 2).contiguous(), scale=k_scale, per_tensor=True
-            )
-            v_q, v_s = _ascend_hf8.hifloat8_quantize(
-                v_cache[:, :l_val].transpose(1, 2).contiguous(), scale=v_scale, per_tensor=True
-            )
             b_sz = q.shape[0]
             cols = torch.arange(l_val, device=q.device, dtype=torch.int32)
             pl_dev = (
@@ -215,6 +217,17 @@ def hifloat8_gated_kvcache_attention(q, k_cache, v_cache, prefix_len, new_pos, g
                 ute0 = torch.zeros((b_sz, l_val), dtype=torch.int32, device=q.device)
             lts = torch.where(gap, torch.zeros_like(lts0), lts0)
             fm_eff = torch.stack((lts, ute0), dim=-1).to(torch.int32).unsqueeze(1).contiguous()
+            r_idx = torch.arange(sq, device=q.device, dtype=torch.int32).reshape(1, sq, 1)
+            vis_kv = ((r_idx < lts[:, None, :]) & (r_idx >= ute0[:, None, :])).any(dim=-2).unsqueeze(1)
+            k_raw = k_cache[:, :l_val].transpose(1, 2)
+            v_raw = v_cache[:, :l_val].transpose(1, 2)
+            k_slice = torch.where(vis_kv.unsqueeze(-1), k_raw, torch.zeros_like(k_raw)).contiguous()
+            v_slice = torch.where(vis_kv.unsqueeze(-1), v_raw, torch.zeros_like(v_raw)).contiguous()
+            ks_in = hf8_reference._masked_per_tensor_scale(k_slice, vis_kv) if k_scale is None else k_scale
+            vs_in = hf8_reference._masked_per_tensor_scale(v_slice, vis_kv) if v_scale is None else v_scale
+            q_q, q_s = _ascend_hf8.hifloat8_quantize(q.transpose(1, 2).contiguous(), scale=q_scale, per_tensor=True)
+            k_q, k_s = _ascend_hf8.hifloat8_quantize(k_slice, scale=ks_in, per_tensor=True)
+            v_q, v_s = _ascend_hf8.hifloat8_quantize(v_slice, scale=vs_in, per_tensor=True)
             return _ascend_hf8.hifloat8_cube_action_splitkv(
                 q_q, None, k_q, v_q, k_s, v_s, gate,
                 seq_len=l_val, flash_mask=fm_eff, scale=scale, q_scale=q_s, p_scale=p_scale, emit_hf8=False,

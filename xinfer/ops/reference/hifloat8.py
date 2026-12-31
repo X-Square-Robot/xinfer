@@ -483,7 +483,7 @@ def quant_prompt_kv(prompt_kv: torch.Tensor, extra_rows: int):
         kv_scales_all[idx, 0] = ks
         kv_scales_all[idx, 1] = vs
         scales_5_all[idx] = torch.tensor(
-            [ks, ks, vs, p_s, 1.0 / max(ks, 1e-30)], device=prompt_kv.device, dtype=torch.float32
+            [1.0, ks, vs, p_s, 0.0], device=prompt_kv.device, dtype=torch.float32
         )
     return cache_hf8, kv_scales_all, scales_5_all
 
@@ -591,6 +591,29 @@ def gemm_residual(
 # ------------------------------------------------------------------ HiFloat8 Attention & GDN
 
 
+def _visible_kv_mask(
+    q: torch.Tensor, k_len: int, mask: torch.Tensor | None, causal: bool
+) -> torch.Tensor | None:
+    if mask is None and not causal:
+        return None
+    vis = None
+    if mask is not None:
+        vis = mask if mask.dtype == torch.bool else (mask > float("-inf"))
+        if vis.device != q.device:
+            vis = vis.to(device=q.device)
+    if causal:
+        keep = torch.ones((q.shape[-2], k_len), dtype=torch.bool, device=q.device).tril()
+        vis = keep if vis is None else (vis & keep)
+    return vis if vis.ndim == 1 else vis.any(dim=-2)
+
+
+def _masked_per_tensor_scale(x: torch.Tensor, vis_kv: torch.Tensor) -> torch.Tensor:
+    x32 = x.to(torch.float32)
+    vis = vis_kv.unsqueeze(-1).expand_as(x32)
+    abs_vis = torch.where(vis & ~torch.isnan(x32), x32.abs(), torch.zeros_like(x32))
+    return (abs_vis.amax() / HIFLOAT8_DYN_MAX).reshape(1)
+
+
 def attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -610,9 +633,17 @@ def attention(
         groups = q.shape[1] // k.shape[1]
         k = k.repeat_interleave(groups, dim=1)
         v = v.repeat_interleave(groups, dim=1)
+    vis_kv = _visible_kv_mask(q, k.shape[2], mask, causal)
+    if k_scale is None and vis_kv is not None:
+        k_scale = _masked_per_tensor_scale(k, vis_kv)
+    if v_scale is None and vis_kv is not None:
+        v_scale = _masked_per_tensor_scale(v, vis_kv)
     q_hat = dequantize(*quantize(q, scale=q_scale, per_tensor=True))
     k_hat = dequantize(*quantize(k, scale=k_scale, per_tensor=True))
     v_hat = dequantize(*quantize(v, scale=v_scale, per_tensor=True))
+    if vis_kv is not None:
+        k_hat = torch.where(vis_kv.unsqueeze(-1), k_hat, torch.zeros_like(k_hat))
+        v_hat = torch.where(vis_kv.unsqueeze(-1), v_hat, torch.zeros_like(v_hat))
     inv_sqrt_d = q.shape[-1] ** -0.5 if scale is None else scale
     scores = (q_hat @ k_hat.transpose(-1, -2)) * inv_sqrt_d
     if mask is not None:

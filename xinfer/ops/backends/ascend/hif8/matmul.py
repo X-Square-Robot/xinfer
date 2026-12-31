@@ -546,7 +546,7 @@ def gdn_quant_out(
             gate = F.silu(z.view(tokens, r_hv, r_dv).float())
             raw = out.reshape(-1, r_dv).float()
             normed = raw * torch.rsqrt(raw.pow(2).mean(dim=-1, keepdim=True) + eps)
-            result = (norm_weight * normed.to(qkv.dtype) * gate.reshape(-1, r_dv)).to(qkv.dtype)
+            result = (norm_weight * normed.to(qkv.dtype) * gate.reshape(-1, r_dv)).to(qkv.dtype).reshape(tokens, c)
             return ops.hifloat8_quantize(result, scale=scale, per_tensor=True)
     zba_packed = torch.cat(zba, dim=-1) if isinstance(zba, tuple) else zba
     o = ops.gated_delta_net(qkv, zba_packed, conv_weight, A_log, dt_bias, norm_weight, hk, hv, dk, dv, eps)
