@@ -39,6 +39,7 @@ BUILTIN_MODULES = ("xinfer.ops.backends.cuda.attn", "xinfer.ops.backends.cuda.ge
                    "xinfer.ops.backends.ascend.bf16.rope", "xinfer.ops.backends.ascend.bf16.flow",
                    "xinfer.ops.backends.ascend.mxfp8",
                    "xinfer.ops.backends.ascend.hif8.ops", "xinfer.ops.backends.ascend.hif8.attn",
+                   "xinfer.ops.backends.ascend.dataflow",
                    "xinfer.ops.backends.ascend.official",
                    "xinfer.ops.backends.ascend.cann", "xinfer.ops.backends.rpu.registration")
 STRICT_ENV = "XINFER_OPS_STRICT"

@@ -1,11 +1,55 @@
-"""Tests for promoted macro OpSpecs and FUSED_OPS completeness."""
+"""Tests for promoted macro OpSpecs, FUSED_OPS completeness, and default ascend:dataflow priority."""
 
 from __future__ import annotations
 
-import torch
+import importlib
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
+import torch
+from safetensors.torch import save_file
+
+from xinfer import Policy, ops
+from xinfer.models.wall_oss_1_0_nano.model import WallOSS10Nano
 from xinfer.ops import CUDA_FUSED_OPS, FUSED_OPS
+from xinfer.ops.backends.ascend import _native
 from xinfer.ops.reference import flow, gemm, hifloat8, norm
+from xinfer.ops.registry import BUILTIN_MODULES, OpRegistry
+from xinfer.platforms import resolve_platform
+from xinfer.platforms.interface import Platform, PlatformCapabilities
+
+_DATAFLOW_PACKAGE = "xinfer.ops.backends.ascend.dataflow"
+_MODELS_TEST_DIR = str(Path(__file__).resolve().parents[1] / "models")
+_DATAFLOW_BF16_OPS = (
+    "action_step_preamble",
+    "add_layer_norm_cast",
+    "modulated_rms_norm",
+    "gated_residual_modulated_rms_norm",
+    "identity_layer_norms_",
+    "identity_mlp_chain",
+    "post_attn_mlp_norm",
+    "gated_post_attn_mlp",
+)
+
+
+def _platform(kind: str = "ascend", arch: str | None = "ascend950dt9582", device: str = "cpu") -> Platform:
+    caps = PlatformCapabilities(
+        kind,
+        arch,
+        kind in ("ascend", "cuda"),
+        False,
+        False,
+        None,
+        32 if kind == "ascend" else None,
+        None,
+    )
+    name = "ascend-950dt9582" if (kind == "ascend" and arch == "ascend950dt9582") else (
+        kind if arch is None else f"{kind}-{arch}"
+    )
+    return Platform(name, device, caps)
 
 
 def test_fused_ops_and_cuda_fused_ops_cover_macro_specs():
@@ -149,3 +193,160 @@ def test_macro_hifloat8_references_match_unfused_compositions():
         gate_up_act_scale=gu_s[0], down_act_scale=dn_s[0], o_act_scale=o_s,
     )
     assert hg.shape == h.shape and br_g.shape == h.shape and pg.shape == (1, 1, 16)
+
+
+@pytest.fixture
+def isolated_dataflow_registry(monkeypatch):
+    registry_module = importlib.import_module("xinfer.ops.registry")
+    ops_module = importlib.import_module("xinfer.ops")
+    # Pre-import Ascend kernel backends and dataflow package before swapping
+    # the registry so reloading dataflow submodules inside the isolated
+    # registry cannot trigger initial @register calls on bf16/hif8 modules.
+    registry_module.registry.load_plugins()
+    for mod_name in (
+        "xinfer.ops.backends.ascend.bf16",
+        "xinfer.ops.backends.ascend.bf16.attn",
+        "xinfer.ops.backends.ascend.bf16.conv_gemm",
+        "xinfer.ops.backends.ascend.bf16.flow",
+        "xinfer.ops.backends.ascend.bf16.gemm",
+        "xinfer.ops.backends.ascend.bf16.norm",
+        "xinfer.ops.backends.ascend.hif8",
+        "xinfer.ops.backends.ascend.hif8.matmul",
+        "xinfer.ops.backends.ascend.hif8.ops",
+        _DATAFLOW_PACKAGE,
+    ):
+        importlib.import_module(mod_name)
+    reg = OpRegistry()
+    for name in ops.registry.names():
+        reg.define(ops.registry.spec(name))
+    monkeypatch.setattr(registry_module, "registry", reg)
+    monkeypatch.setattr(ops_module, "registry", reg)
+    monkeypatch.setattr(registry_module, "BUILTIN_MODULES", ())
+    try:
+        yield reg
+    finally:
+        monkeypatch.undo()
+        if _DATAFLOW_PACKAGE in sys.modules:
+            importlib.reload(importlib.import_module(_DATAFLOW_PACKAGE))
+
+
+def test_dataflow_default_priority_and_standard_op_backends_override(isolated_dataflow_registry, monkeypatch):
+    reg = isolated_dataflow_registry
+    assert _DATAFLOW_PACKAGE in BUILTIN_MODULES
+
+    monkeypatch.setattr(_native, "NATIVE", dict(requires=None, platforms=(), version=None))
+    importlib.reload(importlib.import_module(_DATAFLOW_PACKAGE))
+    assert reg.backend_ops("ascend:dataflow") == []
+
+    monkeypatch.setattr(
+        _native,
+        "NATIVE",
+        dict(requires=SimpleNamespace(__name__="kernels"), platforms=("ascend950dt9582",), version="test-sha"),
+    )
+    importlib.reload(importlib.import_module(_DATAFLOW_PACKAGE))
+    df_ops = reg.backend_ops("ascend:dataflow")
+    assert set(_DATAFLOW_BF16_OPS) <= set(df_ops)
+    for op_name in df_ops:
+        impls = [i for i in reg.implementations(op_name) if i.name == "ascend:dataflow"]
+        assert len(impls) == 1 and impls[0].priority == 15
+
+    # Mock ascend:kernels priority=10 implementations alongside ascend:dataflow priority=15
+    for op_name in _DATAFLOW_BF16_OPS:
+        ref = reg.spec(op_name).reference
+        reg.add(
+            op_name,
+            ref,
+            backend="ascend",
+            library="kernels",
+            platforms=("ascend950dt9582",),
+            priority=10,
+            contract=ops.Contract(numerics="tolerance"),
+        )
+
+    ascend_plat = _platform("ascend", "ascend950dt9582", "cpu")
+    default_table = reg.build_table(ascend_plat)
+    for op_name in _DATAFLOW_BF16_OPS:
+        assert default_table.selection(op_name).name == "ascend:dataflow"
+
+    # Standard --op-backends / reference_only switches cleanly
+    switched = reg.build_table(ascend_plat, backends={"identity_mlp_chain": "ascend:kernels"})
+    assert switched.selection("identity_mlp_chain").name == "ascend:kernels"
+    assert switched.selection("modulated_rms_norm").name == "ascend:dataflow"
+    ref_table = reg.build_table(ascend_plat, reference_only=True)
+    for op_name in _DATAFLOW_BF16_OPS:
+        assert ref_table.selection(op_name).backend == "reference"
+
+    # Non-Ascend platforms never select ascend:dataflow
+    for other in (_platform("cpu", None, "cpu"), _platform("cuda", "sm120", "cpu"), _platform("rpu", None, "cpu")):
+        t = reg.build_table(other)
+        assert all(row["library"] != "dataflow" for row in t.report())
+
+
+def test_policy_and_serve_default_to_dataflow_on_ascend_without_model_hooks(
+    tmp_path, isolated_dataflow_registry, monkeypatch
+):
+    import xinfer.entrypoints.policy as policy_module
+    import xinfer.platforms as platforms_module
+    from xinfer.entrypoints.serve import main as serve_main
+
+    if _MODELS_TEST_DIR not in sys.path:
+        sys.path.insert(0, _MODELS_TEST_DIR)
+    from wall_oss_1_0_nano_checkpoint import write_checkpoint
+    from xinfer.models.wall_oss_1_0_nano.config import WallOSS10NanoConfig
+    from xinfer.models.wall_oss_1_0_nano.model import weight_mapping
+
+    reg = isolated_dataflow_registry
+    for op_name in _DATAFLOW_BF16_OPS:
+        ref = reg.spec(op_name).reference
+        reg.add(
+            op_name,
+            ref,
+            backend="ascend",
+            library="dataflow",
+            platforms=("ascend950dt9582",),
+            priority=15,
+            contract=ops.Contract(numerics="tolerance"),
+        )
+
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir(parents=True, exist_ok=True)
+    write_checkpoint(ckpt)
+    torch.manual_seed(0)
+    with ops.use_ops(reg.build_table(resolve_platform("cpu"))):
+        shell = WallOSS10Nano(WallOSS10NanoConfig.load(ckpt), embedding_rows=300, numerics="reference")
+    tensors = {}
+    params = dict(shell.named_parameters())
+    for target, source in weight_mapping(shell).items():
+        shape = params[target].shape
+        for name in source.keys:
+            tensors.setdefault(name, torch.randn(shape) * 0.02)
+    save_file(tensors, str(ckpt / "model.safetensors"))
+
+    ascend_plat = _platform("ascend", "ascend950dt9582", "cpu")
+    monkeypatch.setattr(policy_module, "resolve_platform", lambda device=None: ascend_plat)
+    monkeypatch.setattr(platforms_module, "resolve_platform", lambda device=None: ascend_plat)
+    monkeypatch.setattr(
+        policy_module._engine_factory,
+        "create_engine",
+        lambda platform, model, config: SimpleNamespace(shutdown=lambda: None),
+    )
+    monkeypatch.setattr(WallOSS10Nano, "input_processor", lambda self: (lambda obs: obs))
+    monkeypatch.setattr(WallOSS10Nano, "output_processor", lambda self: (lambda out, req: out))
+
+    assert not hasattr(WallOSS10Nano, "resolve_op_backends")
+    with Policy("wall-oss-1.0-nano", str(ckpt), cudagraphs=False) as policy:
+        ops_map = {row["op"]: row["library"] for row in policy.describe()["ops"]}
+        for op_name in _DATAFLOW_BF16_OPS:
+            assert ops_map[op_name] == "dataflow"
+
+    resolved_path = tmp_path / "resolved_serve.json"
+    serve_main([
+        "--model", "wall-oss-1.0-nano",
+        "--checkpoint", str(ckpt),
+        "--dry-run",
+        "--resolved-config", str(resolved_path),
+    ])
+    served = json.loads(resolved_path.read_text(encoding="utf-8"))
+    served_ops = {row["op"]: row["library"] for row in served["ops"]}
+    for op_name in _DATAFLOW_BF16_OPS:
+        assert served_ops[op_name] == "dataflow"

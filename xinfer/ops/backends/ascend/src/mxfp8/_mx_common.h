@@ -42,7 +42,7 @@ static inline int64_t _mx_pick_batch(int64_t rows, int64_t max_b) {
     return 1;
   }
   int64_t rpc = (rows + 63) / 64;
-  int64_t target = (rpc >= 8) ? max_b : ((rpc >= 4) ? (max_b < 2 ? max_b : 2) : 1);
+  int64_t target = (rpc >= max_b) ? max_b : ((rpc >= 2) ? rpc : 1);
   for (int64_t b = target; b >= 2; --b) {
     if ((rows % (64 * b)) == 0) {
       return b;

@@ -107,7 +107,11 @@ def qkv_rope_split(x_pair, weight_pair, bias, cos, sin, num_heads, head_dim):
             bias_bf = (
                 bias
                 if bias.dtype == torch.bfloat16 and bias.is_contiguous()
-                else bias.to(torch.bfloat16).contiguous()
+                else _native.derived(
+                    "mxfp8_qkv_bias_bf16",
+                    bias,
+                    lambda: bias.to(device=y.device, dtype=torch.bfloat16).contiguous(),
+                )
             )
             has_bias = 1
         else:
@@ -217,9 +221,21 @@ def fuse_qkv_bias_rope_kvcache(
         s_arg = sin.reshape(-1, rot_half)[:rows].float().contiguous() if rot_half > 0 else sin.float().contiguous()
         if has_bias:
             b_arg = (
-                bias_f32.contiguous()
-                if bias_f32 is not None
-                else bias.to(device=y.device, dtype=torch.float32).contiguous()
+                bias_f32
+                if bias_f32 is not None and bias_f32.is_contiguous()
+                else (
+                    _native.derived("mxfp8_qkv_bias_f32", bias_f32, lambda: bias_f32.contiguous())
+                    if bias_f32 is not None
+                    else (
+                        bias
+                        if bias.dtype == torch.float32 and bias.is_contiguous()
+                        else _native.derived(
+                            "mxfp8_qkv_bias_f32",
+                            bias,
+                            lambda: bias.to(device=y.device, dtype=torch.float32).contiguous(),
+                        )
+                    )
+                )
             )
         else:
             b_arg = c_arg

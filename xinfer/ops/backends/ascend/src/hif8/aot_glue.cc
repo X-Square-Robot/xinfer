@@ -69,6 +69,17 @@ void hf8_double_adarmsnorm_gated_residual_quant(TensorView res_io, TensorView br
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(hf8_double_adarmsnorm_gated_residual_quant, xinfer::aot::hif8_glue::hf8_double_adarmsnorm_gated_residual_quant);
 
 extern "C" {
+int32_t xinfer_aot_hf8_gated_post_attn_mlp_call(void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, int64_t, int64_t, int64_t, int64_t, int64_t, void* stream);
+const char* xinfer_aot_hf8_gated_post_attn_mlp_get_last_error();
+}
+
+void hf8_gated_post_attn_mlp(TensorView h_out, TensorView branch_out, TensorView post_gate, TensorView attn_q_ws, TensorView o_ws, TensorView mid_q_ws, TensorView hid_q_ws, TensorView attn_bf16, TensorView attn_q, TensorView attn_s, TensorView residual, TensorView branch_gate, TensorView o_q, TensorView o_ws_s, TensorView post_mod, TensorView gu_q, TensorView gu_ws_s, TensorView gu_as, TensorView dn_q, TensorView dn_ws_s, TensorView dn_as, TensorView pinned_post_mod, TensorView pinned_rows, int64_t eps_bits, int64_t inv_d_bits, int64_t bg_bcast, int64_t has_pinned, int64_t has_o_act_scale) {
+  xinfer::aot::glue::Launch("hf8_gated_post_attn_mlp", xinfer_aot_hf8_gated_post_attn_mlp_call,
+                            xinfer_aot_hf8_gated_post_attn_mlp_get_last_error, h_out, branch_out, post_gate, attn_q_ws, o_ws, mid_q_ws, hid_q_ws, attn_bf16, attn_q, attn_s, residual, branch_gate, o_q, o_ws_s, post_mod, gu_q, gu_ws_s, gu_as, dn_q, dn_ws_s, dn_as, pinned_post_mod, pinned_rows, eps_bits, inv_d_bits, bg_bcast, has_pinned, has_o_act_scale);
+}
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(hf8_gated_post_attn_mlp, xinfer::aot::hif8_glue::hf8_gated_post_attn_mlp);
+
+extern "C" {
 int32_t xinfer_aot_hf8_gated_residual_modulated_rmsnorm_quant_call(void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, void* stream);
 const char* xinfer_aot_hf8_gated_residual_modulated_rmsnorm_quant_get_last_error();
 }
@@ -113,6 +124,17 @@ void hf8_gelu_tanh_static_quant(TensorView q, TensorView x, TensorView s, int64_
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(hf8_gelu_tanh_static_quant, xinfer::aot::hif8_glue::hf8_gelu_tanh_static_quant);
 
 extern "C" {
+int32_t xinfer_aot_hf8_identity_mlp_chain_call(void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, int64_t, int64_t, int64_t, int64_t, void* stream);
+const char* xinfer_aot_hf8_identity_mlp_chain_get_last_error();
+}
+
+void hf8_identity_mlp_chain(TensorView h_io, TensorView br_io, TensorView gate_io, TensorView normed_q_ws, TensorView hidden_q_ws, TensorView gu_q0, TensorView gu_s0, TensorView dn_q0, TensorView dn_s0, TensorView gu_q1, TensorView gu_s1, TensorView dn_q1, TensorView dn_s1, TensorView gu_q2, TensorView gu_s2, TensorView dn_q2, TensorView dn_s2, TensorView gu_as0, TensorView gu_as1, TensorView gu_as2, TensorView dn_as0, TensorView dn_as1, TensorView dn_as2, TensorView mod0, TensorView mod1, TensorView mod2, TensorView mod3, TensorView mod4, TensorView mod5, TensorView pmod0, TensorView pmod1, TensorView pmod2, TensorView pmod3, TensorView pmod4, TensorView pmod5, TensorView prows_in, int64_t eps_bits, int64_t inv_d_bits, int64_t has_initial_branch, int64_t has_pinned) {
+  xinfer::aot::glue::Launch("hf8_identity_mlp_chain", xinfer_aot_hf8_identity_mlp_chain_call,
+                            xinfer_aot_hf8_identity_mlp_chain_get_last_error, h_io, br_io, gate_io, normed_q_ws, hidden_q_ws, gu_q0, gu_s0, dn_q0, dn_s0, gu_q1, gu_s1, dn_q1, dn_s1, gu_q2, gu_s2, dn_q2, dn_s2, gu_as0, gu_as1, gu_as2, dn_as0, dn_as1, dn_as2, mod0, mod1, mod2, mod3, mod4, mod5, pmod0, pmod1, pmod2, pmod3, pmod4, pmod5, prows_in, eps_bits, inv_d_bits, has_initial_branch, has_pinned);
+}
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(hf8_identity_mlp_chain, xinfer::aot::hif8_glue::hf8_identity_mlp_chain);
+
+extern "C" {
 int32_t xinfer_aot_hf8_layernorm_static_quant_call(void*, void*, void*, void*, void*, void*, void*, int64_t, int64_t, int64_t, int64_t, int64_t, void* stream);
 const char* xinfer_aot_hf8_layernorm_static_quant_get_last_error();
 }
@@ -133,6 +155,17 @@ void hf8_modulated_rmsnorm_quant(TensorView q_out, TensorView gate_out, TensorVi
                             xinfer_aot_hf8_modulated_rmsnorm_quant_get_last_error, q_out, gate_out, x_in, mod_in, pmod_in, prows_in, s_in, eps_bits, inv_d_bits, batch_b, seq_l, d, has_pinned);
 }
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(hf8_modulated_rmsnorm_quant, xinfer::aot::hif8_glue::hf8_modulated_rmsnorm_quant);
+
+extern "C" {
+int32_t xinfer_aot_hf8_post_attn_mlp_norm_call(void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, int64_t, int64_t, int64_t, int64_t, void* stream);
+const char* xinfer_aot_hf8_post_attn_mlp_norm_get_last_error();
+}
+
+void hf8_post_attn_mlp_norm(TensorView h_out, TensorView normed_bf16, TensorView next_q, TensorView attn_q_ws, TensorView o_ws, TensorView mid_q_ws, TensorView hid_q_ws, TensorView d_out_ws, TensorView attn_bf16, TensorView attn_q, TensorView attn_s, TensorView residual, TensorView o_q, TensorView o_ws_s, TensorView post_norm, TensorView gu_q, TensorView gu_ws_s, TensorView gu_as, TensorView dn_q, TensorView dn_ws_s, TensorView dn_as, TensorView next_norm, TensorView next_as, int64_t eps_bits, int64_t inv_d_bits, int64_t has_o_act_scale, int64_t emit_next_q) {
+  xinfer::aot::glue::Launch("hf8_post_attn_mlp_norm", xinfer_aot_hf8_post_attn_mlp_norm_call,
+                            xinfer_aot_hf8_post_attn_mlp_norm_get_last_error, h_out, normed_bf16, next_q, attn_q_ws, o_ws, mid_q_ws, hid_q_ws, d_out_ws, attn_bf16, attn_q, attn_s, residual, o_q, o_ws_s, post_norm, gu_q, gu_ws_s, gu_as, dn_q, dn_ws_s, dn_as, next_norm, next_as, eps_bits, inv_d_bits, has_o_act_scale, emit_next_q);
+}
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(hf8_post_attn_mlp_norm, xinfer::aot::hif8_glue::hf8_post_attn_mlp_norm);
 
 extern "C" {
 int32_t xinfer_aot_hf8_qkv_norm_rope_kvcache_hf8_call(void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, void* stream);

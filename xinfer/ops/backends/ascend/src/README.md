@@ -37,7 +37,8 @@ are needed. The TileLang compiler and standard Ascend SDK remain toolchain depen
 | `norm` | normalization and rotary/split layouts |
 | `mxfp8` | MXFP8 group-scale quantization and fused quantization epilogues |
 | `bf16` | BF16 fused epilogues such as GDN gate, Q/K norm and gated RMSNorm |
-| `hif8` | 21 Calibrated Per-Tensor Static HiF8 kernels: 7 TileLang `.py` vector kernels (`ROUND_H` -> `asc_float2hif8_rna_sat`), 10 runtime-shape-generic `STATIC_ASCENDC` hot vector `.asc` kernels (`_vec_static_common.h`), and 4 `STATIC_ASCENDC` Cube `hifloat8_t` small-M GEMM and Cube Attention kernels (`_cube_attn_common.h`) |
+| `dataflow` | Coupled `__mix__(1, 2)` AIC+AIV L2/UB dataflow block super-kernels (`identity_mlp_chain`, `post_attn_mlp_norm`, `gated_post_attn_mlp`, `action_attn_mix`, Vision/Prefill fused epilogues, 64-AIV `adarms_norm` & `action_step_preamble`) |
+| `hif8` | 24 Calibrated Per-Tensor Static HiF8 kernels: 7 TileLang `.py` vector kernels (`ROUND_H` -> `asc_float2hif8_rna_sat`), 10 runtime-shape-generic `STATIC_ASCENDC` hot vector `.asc` kernels (`_vec_static_common.h`), 4 `STATIC_ASCENDC` Cube `hifloat8_t` small-M GEMM and Cube Attention kernels, and 3 coupled `__mix__(1, 2)` `L0C->UB` static-quant Action block super-kernels (`_mix_hif8_common.h`) |
 | `denoise` | flow input and output |
 | `elem`, `finish` | elementwise and GEMM epilogues |
 | `common` | CANN bridges and build information |
