@@ -22,7 +22,8 @@ from __future__ import annotations
 import pytest
 import torch
 
-from xinfer.ops.backends.ascend import _aot, _mxfp8, mxfp8_qkv_rope
+from xinfer.ops.backends.ascend import _aot
+from xinfer.ops.backends.ascend.mxfp8 import ops as _mxfp8, qkv_rope as mxfp8_qkv_rope
 from xinfer.ops.reference import mxfp8 as reference_mx
 from xinfer.ops.reference.gemm import rope_qk_heads
 
@@ -120,6 +121,41 @@ def test_kernel_extra_widths_and_rot_half_zero(npu950, num_heads, head_dim):
         )
         expected = _expected_bf16_from_y(y, None, cos, sin, num_heads, head_dim).permute(1, 0, 2, 3).reshape(-1)
         assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.parametrize(
+    "num_heads,head_dim,rot_half",
+    (
+        (2, 72, 32),
+        (3, 40, 16),
+        (1, 36, 12),
+        (3, 50, 25),
+        (1, 72, 0),
+        (2, 128, 4),
+    ),
+)
+@pytest.mark.parametrize("has_bias", (1, 0))
+def test_kernel_general_alignment_with_bias(npu950, num_heads, head_dim, rot_half, has_bias):
+    """Non-16-aligned head_dim and section widths with bias must keep 32B UB alignment."""
+    dev = npu950
+    torch.manual_seed(9000 + num_heads * 17 + head_dim * 3 + rot_half + has_bias)
+    rows = 7
+    sec = num_heads * head_dim
+    y = torch.randn((rows, 3 * sec), dtype=torch.float32, device=dev)
+    bias = torch.randn((3 * sec,), dtype=torch.bfloat16, device=dev)
+    angles = torch.randn((rows, rot_half), dtype=torch.float32, device=dev)
+    cos, sin = angles.cos().contiguous(), angles.sin().contiguous()
+    out = torch.empty((3, rows, num_heads, head_dim), dtype=torch.bfloat16, device=dev)
+    b_arg = bias if has_bias else torch.full_like(bias, float("nan"))
+    assert _aot.launch(
+        "qkv_rope_split_bf16",
+        (out.view(-1), y.view(-1), b_arg.view(-1), cos.view(-1), sin.view(-1)),
+        (rows, num_heads, head_dim, rot_half, has_bias),
+    )
+    expected = _expected_bf16_from_y(
+        y, bias if has_bias else None, cos, sin, num_heads, head_dim
+    ).permute(1, 0, 2, 3).contiguous()
+    assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
 
 
 @pytest.mark.parametrize("num_heads,head_dim", ((8, 64), (16, 64), (32, 64), (8, 128), (16, 128), (32, 128)))

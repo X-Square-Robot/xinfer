@@ -48,6 +48,10 @@ IMAGE_PAD = "<|image_pad|>"
 VISION_START = "<|vision_start|>"
 VISION_END = "<|vision_end|>"
 STATE_BINS = 512
+QWEN2_SPLIT_REGEX = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|"
+    r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
 
 
 @dataclass(frozen=True)
@@ -218,24 +222,69 @@ class Normalizer:
 
 
 def load_tokenizer(checkpoint: Path):
-    """Load ``tokenizer.json`` and add the Wall-X tokens ``<|propri|>`` (151665) and ``<|action|>`` (151666).
+    """Load ``tokenizer.json`` (or build from ``vocab.json``/``merges.txt``) and add Wall-X tokens."""
+    import json
+    from tokenizers import AddedToken, Tokenizer
 
-    Args:
-        checkpoint: Checkpoint directory.
+    tok_file = checkpoint / "tokenizer.json"
+    if tok_file.exists():
+        tokenizer = Tokenizer.from_file(str(tok_file))
+        if tokenizer.get_vocab_size(with_added_tokens=True) != PROPRI_TOKEN_ID:
+            raise ValueError("tokenizer.json does not end at the base Qwen2.5 vocabulary")
+        tokenizer.add_tokens([PROPRI_TOKEN, ACTION_TOKEN])
+        if (
+            tokenizer.token_to_id(PROPRI_TOKEN) != PROPRI_TOKEN_ID
+            or tokenizer.token_to_id(ACTION_TOKEN) != ACTION_TOKEN_ID
+        ):
+            raise ValueError("added Wall-X tokens did not receive their training ids")
+        return tokenizer
 
-    Returns:
-        A ``tokenizers.Tokenizer``.
+    tokenizer = None
+    vocab_file, merges_file = checkpoint / "vocab.json", checkpoint / "merges.txt"
+    if vocab_file.exists() and merges_file.exists():
+        from tokenizers.models import BPE
 
-    Raises:
-        ValueError: The tokenizer does not end at the base Qwen2.5 vocabulary, or the added tokens did not
-            receive their training ids.
-    """
-    from tokenizers import Tokenizer
+        base_tok = Tokenizer(BPE.from_file(str(vocab_file), str(merges_file)))
+        tok_spec = json.loads(base_tok.to_str())
+        byte_level_cfg = {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False}
+        tok_spec["normalizer"] = {"type": "NFC"}
+        tok_spec["pre_tokenizer"] = {
+            "type": "Sequence",
+            "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": QWEN2_SPLIT_REGEX}, "behavior": "Isolated", "invert": False},
+                byte_level_cfg,
+            ],
+        }
+        tok_spec["decoder"] = byte_level_cfg
+        tok_spec["post_processor"] = dict(byte_level_cfg)
+        tokenizer = Tokenizer.from_str(json.dumps(tok_spec))
+        cfg_file = checkpoint / "tokenizer_config.json"
+        if cfg_file.exists():
+            declared = json.loads(cfg_file.read_text()).get("added_tokens_decoder", {})
+            for index in sorted(map(int, declared)):
+                if index >= tokenizer.get_vocab_size(with_added_tokens=True):
+                    spec = declared[str(index)]
+                    tokenizer.add_tokens([AddedToken(spec["content"], single_word=spec.get("single_word", False),
+                                                     lstrip=spec.get("lstrip", False), rstrip=spec.get("rstrip", False),
+                                                     normalized=spec.get("normalized", False),
+                                                     special=spec.get("special", False))])
+    else:
+        try:
+            from transformers import AutoTokenizer
 
-    tokenizer = Tokenizer.from_file(str(checkpoint / "tokenizer.json"))
-    if tokenizer.get_vocab_size(with_added_tokens=True) != PROPRI_TOKEN_ID:
-        raise ValueError("tokenizer.json does not end at the base Qwen2.5 vocabulary")
-    tokenizer.add_tokens([PROPRI_TOKEN, ACTION_TOKEN])
+            hf_tok = AutoTokenizer.from_pretrained(str(checkpoint), local_files_only=True, use_fast=True)
+            tokenizer = getattr(hf_tok, "backend_tokenizer", None)
+        except Exception:
+            tokenizer = None
+
+    if tokenizer is None:
+        raise FileNotFoundError(f"neither tokenizer.json nor vocab.json+merges.txt found in {checkpoint}")
+
+    to_add = [t for t in (PROPRI_TOKEN, ACTION_TOKEN) if tokenizer.token_to_id(t) is None]
+    if to_add:
+        if tokenizer.get_vocab_size(with_added_tokens=True) != PROPRI_TOKEN_ID:
+            raise ValueError("tokenizer does not end at the base Qwen2.5 vocabulary")
+        tokenizer.add_tokens(to_add)
     if tokenizer.token_to_id(PROPRI_TOKEN) != PROPRI_TOKEN_ID or tokenizer.token_to_id(ACTION_TOKEN) != ACTION_TOKEN_ID:
         raise ValueError("added Wall-X tokens did not receive their training ids")
     return tokenizer

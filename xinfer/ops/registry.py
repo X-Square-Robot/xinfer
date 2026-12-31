@@ -34,9 +34,11 @@ PLUGIN_GROUP = "xinfer.ops"
 # Built-in backend modules, loaded like ``xinfer.ops`` entry points but without relying on installed package metadata.
 BUILTIN_MODULES = ("xinfer.ops.backends.cuda.attn", "xinfer.ops.backends.cuda.gemm", "xinfer.ops.backends.cuda.norm",
                    "xinfer.ops.backends.cuda.flow", "xinfer.ops.backends.cuda.position",
-                   "xinfer.ops.backends.ascend._torch_attn", "xinfer.ops.backends.ascend.gemm",
-                   "xinfer.ops.backends.ascend.attn", "xinfer.ops.backends.ascend.norm",
-                   "xinfer.ops.backends.ascend.rope", "xinfer.ops.backends.ascend.flow",
+                   "xinfer.ops.backends.ascend.bf16._torch_attn", "xinfer.ops.backends.ascend.bf16.gemm",
+                   "xinfer.ops.backends.ascend.bf16.attn", "xinfer.ops.backends.ascend.bf16.norm",
+                   "xinfer.ops.backends.ascend.bf16.rope", "xinfer.ops.backends.ascend.bf16.flow",
+                   "xinfer.ops.backends.ascend.mxfp8",
+                   "xinfer.ops.backends.ascend.hif8.ops", "xinfer.ops.backends.ascend.hif8.attn",
                    "xinfer.ops.backends.ascend.official",
                    "xinfer.ops.backends.ascend.cann", "xinfer.ops.backends.rpu.registration")
 STRICT_ENV = "XINFER_OPS_STRICT"
@@ -229,7 +231,9 @@ class OpTable:
         """A copy of this table whose operators call ``wrap(implementation)`` instead, for instrumentation.
 
         Selections, contracts and ``report()`` are unchanged; only ``Implementation.function`` differs. This table
-        is not modified.
+        is not modified. Each selected operator is wrapped once and keeps its own ``Implementation.op`` name; callables
+        attached as attributes on an operator's function are not operators of the table and are not promoted or
+        wrapped under the parent operator's name.
 
         Args:
             wrap: given each selected ``Implementation``, returns the callable that layers bind.
@@ -245,6 +249,11 @@ class OpTable:
                 def bind(*, layer_index, _i=implementation, _binder=binder):
                     return wrap(replace(_i, function=_binder(layer_index=layer_index)))
                 function.bind = bind
+            if getattr(implementation.function, "_needs_dispatch_table", False):
+                try:
+                    function._needs_dispatch_table = True
+                except AttributeError:
+                    pass
             selections[name] = replace(implementation, function=function)
         return OpTable(self.platform_name, selections)
 
@@ -255,9 +264,20 @@ class OpTable:
             AttributeError: ``name`` is not an operator of this table.
         """
         try:
-            return self.__dict__["_selections"][name].function
+            fn = self.__dict__["_selections"][name].function
         except KeyError:
             raise AttributeError(f"operator {name!r} is not in this op table") from None
+        if getattr(fn, "_needs_dispatch_table", False):
+            @functools.wraps(fn)
+            def _table_bound(*args, _fn=fn, _table=self, **kwargs):
+                token = _dispatch_table.set(_table)
+                try:
+                    return _fn(*args, **kwargs)
+                finally:
+                    _dispatch_table.reset(token)
+
+            return _table_bound
+        return fn
 
     def selection(self, name: str) -> Implementation:
         """The ``Implementation`` selected for operator ``name`` (KeyError if it is not in the table)."""
@@ -530,6 +550,12 @@ class OpRegistry:
 registry = OpRegistry()  # process-wide; ``xinfer.ops`` defines the operators
 
 _active: contextvars.ContextVar[OpTable | None] = contextvars.ContextVar("xinfer_ops", default=None)
+_dispatch_table: contextvars.ContextVar[OpTable | None] = contextvars.ContextVar("xinfer_ops_dispatch", default=None)
+
+
+def current_dispatch_table() -> OpTable | None:
+    """Return the ``OpTable`` currently executing a table-scoped operator, else the active ``use_ops`` table."""
+    return _dispatch_table.get() or _active.get()
 
 
 @contextlib.contextmanager

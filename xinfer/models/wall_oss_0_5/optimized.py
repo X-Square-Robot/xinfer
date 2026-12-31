@@ -18,16 +18,46 @@ which selects the small-M kernel. Differences to the reference:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import torch
 from torch import nn
 
 from xinfer.models.layers.basic import ParamGroup
+from xinfer.models.layers.quantization import QuantConfig, make_method
+from xinfer.models.layers.quantization.config import (
+    ResolvedQuantConfig,
+    resolve_quant_config as resolve_base_quant_config,
+    validate_method_options,
+    validate_quant_platform,
+)
 from xinfer.models.layers.rotary import inverse_frequencies, mrope_cos_sin, vision_rotary_angles
 from xinfer.loader import Source
 from xinfer.ops import active_ops
 
 DTYPE = torch.bfloat16
 FLOW_TIME_SCALE = 0.999
+
+QUANT_GROUPS_ALL = ("vision", "vision.blocks", "vision.merger", "vision.patch_embed", "prefill", "action")
+PREQUANT_DEFAULT_GROUPS = ("vision.blocks", "vision.merger", "prefill", "action")
+
+QUANT_PRESETS = {
+    "bf16": QuantConfig(),
+    "mxfp8": QuantConfig(
+        groups={
+            "vision.blocks": "mxfp8",
+            "vision.merger": "mxfp8",
+            "prefill": "mxfp8",
+        }
+    ),
+    "hif8": QuantConfig(
+        groups={
+            "vision.blocks": "hif8",
+            "vision.merger": "hif8",
+            "prefill": "hif8",
+            "action": "hif8",
+        }
+    ),
+}
 
 OPTIMIZED_STAGE_OPS = {
     "vision": ("gemm_epilogue", "gemm_glu_epilogue", "gemm_add_rms_norm", "qkv_rope_split", "rms_norm",
@@ -38,6 +68,228 @@ OPTIMIZED_STAGE_OPS = {
                "rms_norm", "add_rms_norm", "flow_velocity_euler", "linear", "silu", "prefetch_weights",
                "join_prefetch"),
 }
+
+
+def resolve_model_quant_config(
+    quantization,
+    *,
+    device,
+    numerics: str = "optimized",
+    quantization_config=None,
+    path=None,
+) -> ResolvedQuantConfig:
+    """Resolve and validate ``quantization`` and optional checkpoint metadata for ``WallOSS05``.
+
+    Non-BF16 execution (``mxfp8``, ``hif8``, or custom ``QuantConfig``) is strictly gated to
+    Ascend NPU (``device_type == "npu"``), except explicit host ``QuantConfig`` tests (or
+    ``hif8`` with ``allow_cpu=True``). ``"cuda"`` and ``"rpu"`` are always rejected for non-BF16
+    quantization so NVIDIA paths stay 100% untouched.
+    """
+    resolved = resolve_base_quant_config(
+        path,
+        quantization,
+        QUANT_PRESETS,
+        default_groups=PREQUANT_DEFAULT_GROUPS,
+        quantization_config=quantization_config,
+    )
+    quant = resolved.config
+    resolved_prequant = resolved.prequant_cfg
+
+    methods = {quant.default, *quant.groups.values()}
+    uses_hf8 = "hif8" in methods or (
+        resolved_prequant is not None and resolved_prequant.get("quant_method") == "hif8"
+    )
+    has_quant = methods != {"bf16"} or bool(quant.options) or resolved_prequant is not None
+    if not has_quant:
+        return resolved
+    validate_quant_platform(quant, device, prequant_cfg=resolved_prequant, numerics=numerics)
+    if numerics != "optimized":
+        raise ValueError("WALL-OSS-0.5 quantization requires numerics='optimized'")
+    device_type = str(device).split(":", 1)[0].lower()
+    if uses_hf8:
+        if (quant.default != "bf16"
+                or not set(quant.groups).issubset(QUANT_GROUPS_ALL)
+                or not set(quant.groups.values()).issubset({"bf16", "hif8"})
+                or not set(quant.options).issubset({"hif8"})):
+            raise ValueError(f"WALL-OSS-0.5 quantization {quantization!r} is not supported")
+        hf8_opts = validate_method_options("hif8", quant.options.get("hif8"))
+        quant = QuantConfig(default=quant.default, groups=dict(quant.groups), options={"hif8": hf8_opts})
+    else:
+        if (quant.default != "bf16"
+                or not set(quant.groups).issubset(QUANT_GROUPS_ALL)
+                or not set(quant.groups.values()).issubset({"bf16", "mxfp8"})):
+            raise ValueError(f"WALL-OSS-0.5 quantization {quantization!r} is not supported")
+        mx_opts = quant.options.get("mxfp8", {})
+        unsupported_opts = set(quant.options) - {"mxfp8"}
+        if not isinstance(mx_opts, Mapping):
+            unsupported_opts.add("mxfp8")
+        else:
+            unsupported_opts.update(f"mxfp8.{key}" for key in mx_opts if key not in ("share_scale_128", "fast_accum"))
+            if mx_opts.get("share_scale_128", True) is not True:
+                unsupported_opts.add("mxfp8.share_scale_128")
+            if mx_opts.get("fast_accum", "auto") != "auto":
+                unsupported_opts.add("mxfp8.fast_accum")
+        if unsupported_opts:
+            raise ValueError(
+                f"WALL-OSS-0.5 mxfp8 quantization options {sorted(unsupported_opts)!r} are not supported "
+                "(only 1x128 shared scales and default accumulation)"
+            )
+        if device_type != "npu" and not (device_type == "cpu" and isinstance(quantization, QuantConfig)):
+            raise ValueError(
+                f"WALL-OSS-0.5 quantization {quantization!r} is only supported on Ascend NPU (got device={device!r})"
+            )
+    for name in sorted(methods - {"bf16"}):
+        try:
+            make_method(name, quant)
+        except KeyError as error:
+            raise ValueError(f"unsupported WALL-OSS-0.5 quantization method {name!r}") from error
+    effective = quant if resolved.quantization is resolved.config else resolved.quantization
+    return ResolvedQuantConfig(config=quant, quantization=effective, prequant_cfg=resolved_prequant)
+
+
+class _StageQuant:
+    """Dispatch adapter bridging ``ParamGroup`` stages to ``mxfp8`` or ``hif8`` operators."""
+
+    def __init__(self, ops, method):
+        self.ops = ops
+        self.method = method
+        self.fmt = method.name
+        self.op_prefix = "hifloat8" if self.fmt == "hif8" else self.fmt
+        self.allow_cpu = bool(getattr(method, "allow_cpu", False))
+
+    def _scale_kw(
+        self, group: ParamGroup | None, scale_attr: str | None, prefix: str | None = None, *, out: bool = False
+    ) -> dict:
+        if self.fmt != "hif8":
+            return {}
+        s_key, pt_key = ("out_scale", "out_per_tensor") if out else ("scale", "per_tensor")
+        if group is not None and scale_attr is not None:
+            candidates = [f"{scale_attr}_act_scale"]
+            if scale_attr == "weight":
+                candidates.append("act_scale")
+            elif scale_attr.endswith("_weight"):
+                candidates.append(f"{scale_attr[:-7]}_act_scale")
+            for attr in candidates:
+                buf = getattr(group, attr, None)
+                if buf is not None:
+                    return {s_key: buf, pt_key: True}
+        if prefix and prefix in getattr(self.method, "act_scales", {}):
+            return {s_key: self.method.act_scales[prefix], pt_key: True}
+        raise ValueError(
+            f"Calibrated Per-Tensor Static HiF8 requires calibrated '{scale_attr}_act_scale' buffers"
+        )
+
+    def quantize_weight(self, group: ParamGroup, *names: str) -> None:
+        group.quantize(self.fmt, self.ops, *names, allow_cpu=self.allow_cpu)
+
+    @staticmethod
+    def weight(group: ParamGroup, name: str):
+        return group.quantized(name) if hasattr(group, f"{name}_q") else getattr(group, name)
+
+    def quantize(self, x: torch.Tensor, *, prefix: str | None = None,
+                 group: ParamGroup | None = None, scale_attr: str | None = None):
+        return getattr(self.ops, f"{self.op_prefix}_quantize")(x, **self._scale_kw(group, scale_attr, prefix))
+
+    def rmsnorm_quantize(self, x: torch.Tensor, weight: torch.Tensor, eps: float, *, prefix: str | None = None,
+                         group: ParamGroup | None = None, scale_attr: str | None = None):
+        op_name = "hifloat8_rms_norm_quantize" if self.fmt == "hif8" else f"{self.op_prefix}_rmsnorm_quantize"
+        return getattr(self.ops, op_name)(x, weight, eps, **self._scale_kw(group, scale_attr, prefix))
+
+    def gemm_epilogue(self, x, weight, bias=None, *, activation=None, residual=None, out_quant: bool = False,
+                      prefix: str | None = None, out_group: ParamGroup | None = None,
+                      out_scale_attr: str | None = None):
+        kw = self._scale_kw(out_group, out_scale_attr, prefix, out=True) if out_quant else {}
+        return getattr(self.ops, f"{self.op_prefix}_gemm_epilogue")(
+            x, weight, bias, activation=activation, residual=residual, out_quant=out_quant, **kw
+        )
+
+    def gemm_glu_quantize(self, x, weight, *, prefix: str | None = None,
+                          group: ParamGroup | None = None, scale_attr: str | None = None):
+        return getattr(self.ops, f"{self.op_prefix}_gemm_glu_quantize")(
+            x, weight, **self._scale_kw(group, scale_attr, prefix)
+        )
+
+    def qkv_rope_epilogue(self, x, weight, bias, cos, sin, num_heads: int, head_dim: int):
+        return getattr(self.ops, f"{self.op_prefix}_qkv_rope_epilogue")(x, weight, bias, cos, sin, num_heads, head_dim)
+
+    def add_rms_norm_quantize(self, x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float,
+                              *, prefix: str | None = None, group: ParamGroup | None = None,
+                              scale_attr: str | None = None):
+        if self.fmt == "hif8":
+            return self.ops.hifloat8_add_rms_norm_quantize(
+                x, residual, weight, eps, **self._scale_kw(group, scale_attr, prefix)
+            )
+        add_quant = getattr(self.ops.mxfp8_rmsnorm_quantize, "add_quant", None)
+        if add_quant is not None:
+            return add_quant(x, residual, weight, eps)
+        x_sum, normed = self.ops.add_rms_norm(x, residual, weight, eps)
+        return x_sum, self.quantize(
+            normed.reshape(-1, normed.shape[-1]), prefix=prefix, group=group, scale_attr=scale_attr
+        )
+
+    def silu_mul_quantize(self, gu: torch.Tensor, *, prefix: str | None = None,
+                          group: ParamGroup | None = None, scale_attr: str | None = None):
+        return getattr(self.ops, f"{self.op_prefix}_silu_mul_quantize")(
+            gu, **self._scale_kw(group, scale_attr, prefix)
+        )
+
+
+def _stage_quant(ops, config: QuantConfig | None, group: str, in_features: int | None = None,
+                 out_features: int | None = None) -> _StageQuant | None:
+    if config is None:
+        return None
+    name = config.method_for(group)
+    if name == "bf16":
+        return None
+    method = make_method(name, config)
+    if in_features is not None and out_features is not None and not method.supports(in_features, out_features):
+        return None
+    return _StageQuant(ops, method)
+
+
+def pad_vit_gate_up(
+    tensors: list[torch.Tensor], target_width: int, *, configured_width: int | None = None
+) -> torch.Tensor:
+    """Zero-pad both halves of ``mlp.gate_up_proj`` from ``stored`` to ``target_width`` when needed."""
+    w = tensors[0]
+    if w.shape[0] % 2 != 0:
+        raise ValueError(f"ViT gate_up_proj leading dimension {w.shape[0]} must be even")
+    stored = w.shape[0] // 2
+    if configured_width is not None and stored not in (configured_width, target_width):
+        raise ValueError(
+            f"ViT gate_up_proj half width {stored} does not match configured {configured_width} "
+            f"or aligned {target_width}"
+        )
+    if stored == target_width:
+        return w
+    if stored > target_width:
+        raise ValueError(f"ViT gate_up_proj half width {stored} exceeds aligned target {target_width}")
+    out = w.new_zeros((2 * target_width, *w.shape[1:]))
+    out[:stored] = w[:stored]
+    out[target_width:target_width + stored] = w[stored:]
+    return out
+
+
+def pad_vit_down(
+    tensors: list[torch.Tensor], target_width: int, *, configured_width: int | None = None
+) -> torch.Tensor:
+    """Zero-pad ``mlp.down_proj`` input columns from ``stored`` to ``target_width`` when needed."""
+    w = tensors[0]
+    if w.ndim < 2:
+        raise ValueError(f"ViT down_proj weight must be 2D, got shape {tuple(w.shape)}")
+    stored = w.shape[1]
+    if configured_width is not None and stored not in (configured_width, target_width):
+        raise ValueError(
+            f"ViT down_proj input width {stored} does not match configured {configured_width} "
+            f"or aligned {target_width}"
+        )
+    if stored == target_width:
+        return w
+    if stored > target_width:
+        raise ValueError(f"ViT down_proj input width {stored} exceeds aligned target {target_width}")
+    out = w.new_zeros((w.shape[0], target_width))
+    out[:, :stored] = w
+    return out
 
 
 def compact_rope(inv_freq: torch.Tensor, positions: torch.Tensor, section) -> tuple[torch.Tensor, torch.Tensor]:
@@ -53,13 +305,14 @@ def compact_rope(inv_freq: torch.Tensor, positions: torch.Tensor, section) -> tu
 
 
 class OptimizedVision(nn.Module):
-    """The Qwen2.5-VL ViT and patch merger (BF16 weights, ``[out, in]`` as in the checkpoint).
+    """The Qwen2.5-VL ViT and patch merger (BF16 or quantized via ``QuantConfig``, ``[out, in]``).
 
     Args:
         config: ``VisionTowerConfig`` of the checkpoint.
+        quant: Optional ``QuantConfig`` selecting per-group quantization methods.
     """
 
-    def __init__(self, config):
+    def __init__(self, config, quant: QuantConfig | None = None):
         super().__init__()
         self.config = c = config
         h, i = c.hidden_size, c.mlp_size
@@ -70,12 +323,69 @@ class OptimizedVision(nn.Module):
                                                down_weight=(h, i), down_bias=(h,))
                                     for _ in range(c.depth))
         width = h * c.spatial_merge_size ** 2
+        self.merge_width = width
         self.merger = ParamGroup(norm=(h,), fc1_weight=(width, width), fc1_bias=(width,),
                                  fc2_weight=(c.out_hidden_size, width), fc2_bias=(c.out_hidden_size,))
         half = c.head_dim // 2
         self.register_buffer("inv_freq", 1.0 / (c.rope_theta ** (torch.arange(0, half, 2, dtype=torch.float) / half)),
                              persistent=False)
         self.ops = active_ops()
+        self._patch_quant = (
+            _stage_quant(self.ops, quant, "vision.patch_embed", c.in_features, h)
+            if quant is not None and (
+                "vision.patch_embed" in quant.groups or quant.method_for("vision.patch_embed") != "hif8"
+            )
+            else None
+        )
+        self._blocks_quant = _stage_quant(self.ops, quant, "vision.blocks", h, i)
+        self._merger_quant = _stage_quant(self.ops, quant, "vision.merger", width, c.out_hidden_size)
+        if self._patch_quant is None and self._blocks_quant is None and self._merger_quant is None:
+            self.stage_ops = OPTIMIZED_STAGE_OPS["vision"]
+        else:
+            stage = ["varlen_attention", "rms_norm"]
+            if self._patch_quant is None or self._merger_quant is None:
+                stage.append("gemm_epilogue")
+            if self._blocks_quant is None:
+                stage.extend(("gemm_glu_epilogue", "gemm_add_rms_norm", "qkv_rope_split"))
+            else:
+                op_pfx = self._blocks_quant.op_prefix
+                if self._blocks_quant.fmt == "hif8":
+                    stage.extend((
+                        "add_rms_norm", f"{op_pfx}_quantize", "hifloat8_rms_norm_quantize",
+                        "hifloat8_add_rms_norm_quantize", "hifloat8_silu_mul_quantize",
+                        f"{op_pfx}_gemm_epilogue", f"{op_pfx}_qkv_rope_split",
+                    ))
+                else:
+                    stage.extend(("add_rms_norm", f"{op_pfx}_silu_mul_quantize", f"{op_pfx}_quantize",
+                                  f"{op_pfx}_rmsnorm_quantize", f"{op_pfx}_gemm_epilogue",
+                                  "mxfp8_qkv_rope_split"))
+            for qm in (self._patch_quant, self._merger_quant):
+                if qm is not None:
+                    stage.extend((f"{qm.op_prefix}_quantize", f"{qm.op_prefix}_gemm_epilogue"))
+            self.stage_ops = tuple(dict.fromkeys(stage))
+
+    def hif8_targets(self, prefix: str = "vision") -> set[str]:
+        targets: set[str] = set()
+        if self._patch_quant is not None and self._patch_quant.fmt == "hif8":
+            targets.add(f"{prefix}.patch.weight")
+        if self._blocks_quant is not None and self._blocks_quant.fmt == "hif8":
+            for i in range(len(self.blocks)):
+                targets.update(
+                    f"{prefix}.blocks.{i}.{w}"
+                    for w in ("qkv_weight", "proj_weight", "gate_up_weight", "down_weight")
+                )
+        if self._merger_quant is not None and self._merger_quant.fmt == "hif8":
+            targets.update((f"{prefix}.merger.fc1_weight", f"{prefix}.merger.fc2_weight"))
+        return targets
+
+    def quantize_weights(self) -> None:
+        if self._patch_quant is not None:
+            self._patch_quant.quantize_weight(self.patch, "weight")
+        if self._blocks_quant is not None:
+            for block in self.blocks:
+                self._blocks_quant.quantize_weight(block, "qkv_weight", "proj_weight", "gate_up_weight", "down_weight")
+        if self._merger_quant is not None:
+            self._merger_quant.quantize_weight(self.merger, "fc1_weight", "fc2_weight")
 
     def forward(self, pixel_values, layout):
         """Image token embeddings (see ``VisionTower.forward``; the same layout and output order).
@@ -89,25 +399,88 @@ class OptimizedVision(nn.Module):
         """
         c, ops = self.config, self.ops
         unit, eps, heads, d = c.spatial_merge_size ** 2, c.eps, c.num_heads, c.head_dim
-        x = ops.gemm_epilogue(pixel_values.to(DTYPE), self.patch.weight)
+        if self._patch_quant is not None:
+            pq = self._patch_quant
+            x = pq.gemm_epilogue(
+                pq.quantize(pixel_values.to(DTYPE), prefix="vision.patch_embed", group=self.patch, scale_attr="weight"),
+                pq.weight(self.patch, "weight"),
+                prefix="vision.patch_embed",
+            )
+        else:
+            x = ops.gemm_epilogue(pixel_values.to(DTYPE), self.patch.weight)
         n = x.shape[0]
         window_index = layout["window_index"]
         angles = vision_rotary_angles(self.inv_freq, layout["positions"])
         x = x.reshape(n // unit, unit, -1)[window_index].reshape(n, -1)
         angles = angles.reshape(n // unit, unit, -1)[window_index].reshape(n, -1)
         cos, sin = angles.cos(), angles.sin()
-        normed = ops.rms_norm(x, self.blocks[0].norm1, eps)
-        for i, block in enumerate(self.blocks):
-            cu_seqlens = layout["cu_full"] if i in c.fullatt_block_indexes else layout["cu_window"]
-            q, k, v = ops.qkv_rope_split(normed, block.qkv_weight, block.qkv_bias, cos, sin, heads, d,
-                                         qk_order="any")
-            o = ops.varlen_attention(q, k, v, cu_seqlens).reshape(n, -1)
-            x, normed = ops.gemm_add_rms_norm(o, block.proj_weight, x, block.norm2, eps, bias=block.proj_bias)
-            hidden = ops.gemm_glu_epilogue(normed, block.gate_up_weight, bias=block.gate_up_bias)
-            following = self.blocks[i + 1].norm1 if i + 1 < len(self.blocks) else self.merger.norm
-            x, normed = ops.gemm_add_rms_norm(hidden, block.down_weight, x, following, eps, bias=block.down_bias)
-        merged = ops.gemm_epilogue(normed.reshape(-1, self.merger.fc1_weight.shape[1]), self.merger.fc1_weight,
-                                   self.merger.fc1_bias, activation="gelu")
+        bq = self._blocks_quant
+        if bq is not None:
+            attn_op = ops.varlen_attention
+            normed = bq.rmsnorm_quantize(
+                x, self.blocks[0].norm1, eps, prefix="vision.blocks.0.attn.qkv",
+                group=self.blocks[0], scale_attr="qkv_weight",
+            )
+            for i, block in enumerate(self.blocks):
+                cu_seqlens = layout["cu_full"] if i in c.fullatt_block_indexes else layout["cu_window"]
+                prefix = f"vision.blocks.{i}"
+                if bq.fmt == "mxfp8":
+                    q, k, v = ops.mxfp8_qkv_rope_split(
+                        normed, bq.weight(block, "qkv_weight"), block.qkv_bias, cos, sin, heads, d
+                    )
+                elif bq.fmt == "hif8":
+                    q, k, v = ops.hifloat8_qkv_rope_split(
+                        normed, bq.weight(block, "qkv_weight"), block.qkv_bias, cos, sin, heads, d
+                    )
+                else:
+                    qkv = bq.qkv_rope_epilogue(normed, bq.weight(block, "qkv_weight"), block.qkv_bias, cos, sin,
+                                               heads, d)
+                    q, k, v = qkv.view(n, 3, heads, d).unbind(1)
+                o = attn_op(q, k, v, cu_seqlens).reshape(n, -1)
+                o_q = bq.quantize(o, prefix=f"{prefix}.attn.proj", group=block, scale_attr="proj_weight")
+                o_out = bq.gemm_epilogue(o_q, bq.weight(block, "proj_weight"), bias=block.proj_bias,
+                                         prefix=f"{prefix}.attn.proj")
+                x, normed = bq.add_rms_norm_quantize(
+                    o_out, x, block.norm2, eps, prefix=f"{prefix}.mlp.gate_up",
+                    group=block, scale_attr="gate_up_weight",
+                )
+                gu = bq.gemm_epilogue(normed, bq.weight(block, "gate_up_weight"), bias=block.gate_up_bias,
+                                      prefix=f"{prefix}.mlp.gate_up")
+                hidden_q = bq.silu_mul_quantize(
+                    gu, prefix=f"{prefix}.mlp.down", group=block, scale_attr="down_weight"
+                )
+                down_out = bq.gemm_epilogue(hidden_q, bq.weight(block, "down_weight"), bias=block.down_bias,
+                                            prefix=f"{prefix}.mlp.down")
+                if i + 1 < len(self.blocks):
+                    x, normed = bq.add_rms_norm_quantize(
+                        down_out, x, self.blocks[i + 1].norm1, eps, prefix=f"vision.blocks.{i + 1}.attn.qkv",
+                        group=self.blocks[i + 1], scale_attr="qkv_weight",
+                    )
+                else:
+                    x, normed = ops.add_rms_norm(down_out, x, self.merger.norm, eps)
+        else:
+            normed = ops.rms_norm(x, self.blocks[0].norm1, eps)
+            for i, block in enumerate(self.blocks):
+                cu_seqlens = layout["cu_full"] if i in c.fullatt_block_indexes else layout["cu_window"]
+                q, k, v = ops.qkv_rope_split(normed, block.qkv_weight, block.qkv_bias, cos, sin, heads, d,
+                                             qk_order="any")
+                o = ops.varlen_attention(q, k, v, cu_seqlens).reshape(n, -1)
+                x, normed = ops.gemm_add_rms_norm(o, block.proj_weight, x, block.norm2, eps, bias=block.proj_bias)
+                hidden = ops.gemm_glu_epilogue(normed, block.gate_up_weight, bias=block.gate_up_bias)
+                following = self.blocks[i + 1].norm1 if i + 1 < len(self.blocks) else self.merger.norm
+                x, normed = ops.gemm_add_rms_norm(hidden, block.down_weight, x, following, eps, bias=block.down_bias)
+        merged_in = normed.reshape(-1, self.merge_width)
+        if self._merger_quant is not None:
+            mq = self._merger_quant
+            merged = mq.gemm_epilogue(
+                mq.quantize(merged_in, prefix="vision.merger.fc1", group=self.merger, scale_attr="fc1_weight"),
+                mq.weight(self.merger, "fc1_weight"), self.merger.fc1_bias,
+                activation="gelu", out_quant=True, prefix="vision.merger.fc2",
+                out_group=self.merger, out_scale_attr="fc2_weight",
+            )
+            return mq.gemm_epilogue(merged, mq.weight(self.merger, "fc2_weight"), self.merger.fc2_bias,
+                                    prefix="vision.merger.fc2")[layout["reverse_index"]]
+        merged = ops.gemm_epilogue(merged_in, self.merger.fc1_weight, self.merger.fc1_bias, activation="gelu")
         return ops.gemm_epilogue(merged, self.merger.fc2_weight, self.merger.fc2_bias)[layout["reverse_index"]]
 
 
@@ -127,9 +500,10 @@ class OptimizedPrefill(nn.Module):
 
     Args:
         config: ``WallOSS05Config`` of the checkpoint.
+        quant: Optional ``QuantConfig`` selecting quantization for ``"prefill"``.
     """
 
-    def __init__(self, config):
+    def __init__(self, config, quant: QuantConfig | None = None):
         super().__init__()
         self.config = c = config
         expert = c.experts[0]
@@ -138,6 +512,39 @@ class OptimizedPrefill(nn.Module):
         self.layers = nn.ModuleList(_layer_params(expert.hidden_size, expert.intermediate_size, rows, q_width)
                                     for _ in range(c.num_hidden_layers))
         self.ops = active_ops()
+        self._quant = _stage_quant(self.ops, quant, "prefill", expert.hidden_size, expert.intermediate_size)
+        if self._quant is None:
+            self.stage_ops = OPTIMIZED_STAGE_OPS["prefill"]
+        else:
+            op_pfx = self._quant.op_prefix
+            attn_op_name = "causal_attention"
+            if self._quant.fmt == "hif8":
+                self.stage_ops = (
+                    attn_op_name, "hifloat8_add_rms_norm_quantize", f"{op_pfx}_quantize",
+                    "hifloat8_rms_norm_quantize", f"{op_pfx}_gemm_epilogue", f"{op_pfx}_gemm_glu_quantize",
+                    f"{op_pfx}_qkv_rope_kvcache",
+                )
+            else:
+                self.stage_ops = (
+                    attn_op_name, "add_rms_norm", f"{op_pfx}_quantize",
+                    f"{op_pfx}_rmsnorm_quantize", f"{op_pfx}_gemm_epilogue", f"{op_pfx}_gemm_glu_quantize",
+                    f"{op_pfx}_qkv_rope_kvcache",
+                )
+
+    def hif8_targets(self, prefix: str = "prefill_stack") -> set[str]:
+        if self._quant is None or self._quant.fmt != "hif8":
+            return set()
+        return {
+            f"{prefix}.layers.{i}.{w}"
+            for i in range(len(self.layers))
+            for w in ("qkv", "o", "gate_up", "down")
+        }
+
+    def quantize_weights(self) -> None:
+        if self._quant is None:
+            return
+        for layer in self.layers:
+            self._quant.quantize_weight(layer, "qkv", "o", "gate_up", "down")
 
     def forward(self, h, cos, sin, prompt_kv):
         """Run expert 0 and write ``prompt_kv`` ``[layers, 2, 1, kv_heads, P, head_dim]``.
@@ -151,8 +558,41 @@ class OptimizedPrefill(nn.Module):
         c, ops = self.config, self.ops
         heads, kv_heads, d, eps = c.num_attention_heads, c.num_key_value_heads, c.head_dim, c.rms_norm_eps
         p = h.shape[1]
-        normed = ops.rms_norm(h, self.layers[0].input_norm, eps)
         last = len(self.layers) - 1
+        pq = self._quant
+        if pq is not None:
+            attn_op = ops.causal_attention
+            qkv_kvcache = getattr(ops, f"{pq.op_prefix}_qkv_rope_kvcache")
+            normed = pq.rmsnorm_quantize(
+                h.view(p, -1), self.layers[0].input_norm, eps,
+                prefix="prefill.layers.0.qkv", group=self.layers[0], scale_attr="qkv",
+            )
+            for i, layer in enumerate(self.layers):
+                prefix = f"prefill.layers.{i}"
+                keys, values = prompt_kv[i, 0, 0], prompt_kv[i, 1, 0]  # [KV, P, D]
+                q_rot, k_arg, v_arg = qkv_kvcache(
+                    normed, pq.weight(layer, "qkv"), layer.qkv_bias, cos, sin, keys, values,
+                    heads, kv_heads, d, start=0, q_bnsd=True,
+                )
+                if i == last:
+                    return
+                o = attn_op(q_rot, k_arg, v_arg)
+                o_q = pq.quantize(o.reshape(p, -1), prefix=f"{prefix}.o", group=layer, scale_attr="o")
+                o_out = pq.gemm_epilogue(o_q, pq.weight(layer, "o"), prefix=f"{prefix}.o").view(1, p, -1)
+                h, normed = pq.add_rms_norm_quantize(
+                    o_out, h, layer.post_norm, eps,
+                    prefix=f"{prefix}.mlp.gate_up", group=layer, scale_attr="gate_up",
+                )
+                hidden_q = pq.gemm_glu_quantize(normed, pq.weight(layer, "gate_up"),
+                                                prefix=f"{prefix}.mlp.down", group=layer, scale_attr="down")
+                down_out = pq.gemm_epilogue(hidden_q, pq.weight(layer, "down"),
+                                            prefix=f"{prefix}.mlp.down").view(1, p, -1)
+                h, normed = pq.add_rms_norm_quantize(
+                    down_out, h, self.layers[i + 1].input_norm, eps,
+                    prefix=f"prefill.layers.{i + 1}.qkv", group=self.layers[i + 1], scale_attr="qkv",
+                )
+            return
+        normed = ops.rms_norm(h, self.layers[0].input_norm, eps)
         for i, layer in enumerate(self.layers):
             keys, values = prompt_kv[i, 0, 0], prompt_kv[i, 1, 0]  # [KV, P, D]
             q = ops.qkv_rope_kvcache(normed.view(p, -1), layer.qkv, layer.qkv_bias, cos, sin, keys, values, 0, heads,
@@ -172,21 +612,55 @@ class OptimizedAction(nn.Module):
     Args:
         config: ``WallOSS05Config`` of the checkpoint.
         action_head: The model's ``ActionHead``.
+        quant: Optional ``QuantConfig`` selecting quantization for ``"action"``.
     """
 
-    def __init__(self, config, action_head):
+    def __init__(self, config, action_head, quant: QuantConfig | None = None):
         super().__init__()
         self.config = c = config
         expert = c.experts[1]
         q_width = c.num_attention_heads * c.head_dim
         rows = q_width + 2 * c.num_key_value_heads * c.head_dim
-        self.layers = nn.ModuleList(_layer_params(expert.hidden_size, expert.intermediate_size, rows, q_width, True)
-                                    for _ in range(c.num_hidden_layers))
+        self.ops = active_ops()
+        self._quant = _stage_quant(self.ops, quant, "action", expert.hidden_size, expert.intermediate_size)
+        down_t = self._quant is None
+        self.layers = nn.ModuleList(
+            _layer_params(expert.hidden_size, expert.intermediate_size, rows, q_width, down_t)
+            for _ in range(c.num_hidden_layers)
+        )
         self.final_norm = nn.Parameter(torch.empty(expert.hidden_size, device="meta"), requires_grad=False)
         self.action_head = action_head
         self.register_buffer("inv_freq", inverse_frequencies(c.head_dim, c.rope_theta), persistent=False)
-        self.ops = active_ops()
         self._steps: dict[int, list[float]] = {}
+        if self._quant is None:
+            self.stage_ops = OPTIMIZED_STAGE_OPS["action"]
+        else:
+            op_pfx = self._quant.op_prefix
+            attn_op_name = "prefix_kvcache_attention"
+            if self._quant.fmt == "hif8":
+                head_ops = ("flow_velocity_euler", "linear", "silu", f"{op_pfx}_quantize",
+                            "hifloat8_rms_norm_quantize", "hifloat8_add_rms_norm_quantize",
+                            f"{op_pfx}_gemm_epilogue", f"{op_pfx}_gemm_glu_quantize", f"{op_pfx}_qkv_rope_kvcache")
+            else:
+                head_ops = ("flow_velocity_euler", "linear", "silu", f"{op_pfx}_quantize",
+                            f"{op_pfx}_rmsnorm_quantize", f"{op_pfx}_gemm_epilogue", f"{op_pfx}_gemm_glu_quantize",
+                            f"{op_pfx}_qkv_rope_kvcache")
+            self.stage_ops = (attn_op_name, "add_rms_norm", *head_ops)
+
+    def hif8_targets(self, prefix: str = "action") -> set[str]:
+        if self._quant is None or self._quant.fmt != "hif8":
+            return set()
+        return {
+            f"{prefix}.layers.{i}.{w}"
+            for i in range(len(self.layers))
+            for w in ("qkv", "o", "gate_up", "down")
+        }
+
+    def quantize_weights(self) -> None:
+        if self._quant is None:
+            return
+        for layer in self.layers:
+            self._quant.quantize_weight(layer, "qkv", "o", "gate_up", "down")
 
     def step_sizes(self, steps: int, device) -> list[float]:
         """``t[k + 1] − t[k]`` of the FP32 flow times ``linspace(0, 1, steps + 1) · 0.999`` on ``device``."""
@@ -245,6 +719,46 @@ class OptimizedAction(nn.Module):
             dof_mask, padding = dof, x_in["padding_action"].to(torch.float32) - x
         pinned_rows = delay.to(torch.int32) if rtc else None
         last = len(self.layers) - 1
+        aq = self._quant
+        if aq is not None:
+            attn_op = ops.prefix_kvcache_attention
+            qkv_kvcache = getattr(ops, f"{aq.op_prefix}_qkv_rope_kvcache")
+            for step in range(steps):
+                tau = torch.where(pinned, torch.ones_like(times[step]), times[step])
+                h = self.action_head.embed(x, tau, dof).to(DTYPE)
+                normed = aq.rmsnorm_quantize(
+                    h[0], self.layers[0].input_norm, eps,
+                    prefix="action.layers.0.qkv", group=self.layers[0], scale_attr="qkv",
+                )
+                for i, layer in enumerate(self.layers):
+                    layer_prefix = f"action.layers.{i}"
+                    keys, values, k_arg, v_arg = cache_views[i]
+                    q_rot = qkv_kvcache(
+                        normed, aq.weight(layer, "qkv"), layer.qkv_bias, cos, sin, keys, values,
+                        heads, kv_heads, d, start=p, q_bnsd=False,
+                    )
+                    o = attn_op(q_rot, k_arg, v_arg, start, p, flash_mask=flash_mask)
+                    o_q = aq.quantize(o[0], prefix=f"{layer_prefix}.o", group=layer, scale_attr="o")
+                    o_out = aq.gemm_epilogue(o_q, aq.weight(layer, "o"), prefix=f"{layer_prefix}.o")[None]
+                    h, normed = aq.add_rms_norm_quantize(
+                        o_out, h, layer.post_norm, eps,
+                        prefix=f"{layer_prefix}.mlp.gate_up", group=layer, scale_attr="gate_up",
+                    )
+                    hidden_q = aq.gemm_glu_quantize(normed, aq.weight(layer, "gate_up"),
+                                                    prefix=f"{layer_prefix}.mlp.down", group=layer, scale_attr="down")
+                    down_out = aq.gemm_epilogue(hidden_q, aq.weight(layer, "down"),
+                                                prefix=f"{layer_prefix}.mlp.down")[None]
+                    if i == last:
+                        h, normed = ops.add_rms_norm(down_out, h, self.final_norm, eps)
+                    else:
+                        h, normed = aq.add_rms_norm_quantize(
+                            down_out, h, self.layers[i + 1].input_norm, eps,
+                            prefix=f"action.layers.{i + 1}.qkv", group=self.layers[i + 1], scale_attr="qkv",
+                        )
+                x = ops.flow_velocity_euler(x, normed, self.action_head.proj_back.weight, dts[step],
+                                            dof_mask, padding, pinned_rows, prefix)
+            out.copy_(x)
+            return
         prefetch_weights, qkv_rope_kvcache = ops.prefetch_weights, ops.qkv_rope_kvcache
         gemm_epilogue, gemm_glu_epilogue = ops.gemm_epilogue, ops.gemm_glu_epilogue
         add_rms_norm = ops.add_rms_norm
@@ -288,6 +802,7 @@ def optimized_weight_mapping(model) -> dict[str, Source]:
     one = lambda key: Source.one(key, bf16)  # noqa: E731
     t = lambda key: Source((key,), bf16, combine=lambda w: w[0].t().contiguous())  # noqa: E731
     vision = model.vision.config
+    mlp_w = vision.mlp_size
     mapping = {
         "vision.patch.weight": Source(("visual.patch_embed.proj.weight",), bf16,
                                       combine=lambda w: w[0].reshape(vision.hidden_size, -1)),
@@ -306,10 +821,24 @@ def optimized_weight_mapping(model) -> dict[str, Source]:
         source, target = f"visual.blocks.{i}", f"vision.blocks.{i}"
         mapping[f"{target}.norm1"] = one(f"{source}.norm1.weight")
         mapping[f"{target}.norm2"] = one(f"{source}.norm2.weight")
-        for name, key in (("qkv", "attn.qkv"), ("proj", "attn.proj"), ("gate_up", "mlp.gate_up_proj"),
-                          ("down", "mlp.down_proj")):
+        for name, key in (("qkv", "attn.qkv"), ("proj", "attn.proj")):
             mapping[f"{target}.{name}_weight"] = one(f"{source}.{key}.weight")
             mapping[f"{target}.{name}_bias"] = one(f"{source}.{key}.bias")
+        configured_w = model.config.vision.intermediate_size
+        for part in ("weight", "bias"):
+            mapping[f"{target}.gate_up_{part}"] = Source(
+                (f"{source}.mlp.gate_up_proj.{part}",), bf16,
+                combine=lambda w, width=mlp_w, cfg_w=configured_w: pad_vit_gate_up(
+                    w, width, configured_width=cfg_w
+                ),
+            )
+        mapping[f"{target}.down_weight"] = Source(
+            (f"{source}.mlp.down_proj.weight",), bf16,
+            combine=lambda w, width=mlp_w, cfg_w=configured_w: pad_vit_down(
+                w, width, configured_width=cfg_w
+            ),
+        )
+        mapping[f"{target}.down_bias"] = one(f"{source}.mlp.down_proj.bias")
     for i in range(model.config.num_hidden_layers):
         source = f"model.layers.{i}"
         for expert, stack in ((0, "prefill_stack"), (1, "action")):
@@ -321,7 +850,7 @@ def optimized_weight_mapping(model) -> dict[str, Source]:
             mapping[f"{target}.gate_up"] = one(f"{source}.moe.experts.{expert}.gate_up_proj.weight")
             o = f"{source}.self_attn.o_proj_experts.{expert}.weight"
             down = f"{source}.moe.experts.{expert}.down_proj.weight"
-            if expert == 0:
+            if expert == 0 or model.action._quant is not None:
                 mapping[f"{target}.o"], mapping[f"{target}.down"] = one(o), one(down)
             else:
                 mapping[f"{target}.o_t"], mapping[f"{target}.down_t"] = t(o), t(down)

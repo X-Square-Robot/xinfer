@@ -208,8 +208,12 @@ Assets: `XINFER_WALL_OSS_0_5_CHECKPOINT`, `XINFER_WALL_OSS_0_5_REFERENCE` (direc
 
 ## Ascend 950DT
 
-Measured on Ascend 950DT (`ascend950dt9582`, CANN 9.3.0, PyTorch 2.10.0, TorchNPU and `xinfer_kernels_ascend.so`) with [wall_oss_0_5.env](../../examples/ascend/wall_oss_0_5.env). Closed-loop capacity uses CPU image preprocessing and 8 rounds of 80 requests per robot (first 20 excluded).
+Measured on Ascend 950DT (`ascend950dt9582`, CANN 9.3.0, PyTorch 2.10.0, TorchNPU and `xinfer_kernels_ascend.so`, `H=16, M_vit=2112, P=768`) with [wall_oss_0_5.env](../../examples/ascend/wall_oss_0_5.env), [wall_oss_0_5_mxfp8.env](../../examples/ascend/wall_oss_0_5_mxfp8.env), and [wall_oss_0_5_hif8.env](../../examples/ascend/wall_oss_0_5_hif8.env) (`Calibrated Per-Tensor Static HiF8`: 1D MSE weight scaling, tapered-headroom balanced Output-MSE static `act_scale`, and upstream-protected closed-loop full-MLP SwiGLU balancing via `tools/quantize_hif8.py`). Single-request DVPP P50 and closed-loop capacity both use `image_preprocess_device="gpu"`; closed-loop load runs 8 rounds of 80 requests per robot (first 20 excluded; BF16 reports linear zero-underflow capacity, while optimized MXFP8 and HiF8 report bounded 1.5× knees).
 
-| Composition | Vision | Prefill | Action | Stage sum | DVPP P50 | CPU P50 | Capacity (robots) | Server P50 / P95 | Peak throughput |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| BF16 | 13.17 ms | 15.66 ms | 7.33 ms | 36.17 ms | 40.0 ms | 41.6 ms | 5 | 113.3 / 131.5 ms | 30.7 req/s |
+| Composition | Vision | Prefill | Action | Stage sum | DVPP P50 | Capacity (robots) | Server P50 / P95 | Peak throughput |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| BF16 | 13.25 ms | 17.27 ms | 7.57 ms | 38.10 ms | 45.2 ms | 6 | 154.3 / 166.2 ms | 33.4 req/s |
+| MXFP8 (1×128, V+P) | 8.88 ms | 9.71 ms | 7.58 ms | 26.17 ms | 32.4 ms | 9 | 92.0 / 131.3 ms | 50.0 req/s |
+| Calibrated Per-Tensor Static HiF8 | 7.64 ms | 8.72 ms | 6.76 ms | 23.12 ms | 30.4 ms | 10 | 84.9 / 111.2 ms | 58.6 req/s |
+
+On 40 open-source LIBERO trajectories against BF16 reference, all-3-stage Calibrated Per-Tensor Static HiF8 achieves `0.01821` raw MAE (`36.3%` lower than `MXFP8 V+P`'s `0.02859`), `0.00986` unwrapped MAE, `0.01537` RMSE (`3.5%` lower than `MXFP8 V+P`'s `0.01592`), `0.01821` Relative L2 (vs `0.01886`), and `0.99983` cosine similarity (surpassing `MXFP8 V+P`'s `0.99982`, with `0.00919` unwrapped MAE on `MXFP8 V+P`), outperforms MXFP8 across deployed Weight (`31.54` vs `31.51 dB`), Activation (`31.59` vs `31.49 dB`), and Output (`32.51` vs `32.42 dB`) SQNR across all 418 layers, and satisfies exact determinism (`max_abs_diff = 0.0`, `captures_after_warmup == 0`). Against the optimized AscendC SIMD + `FRACTAL_NZ` MXFP8 baseline (`9` robots, `50.0 req/s`), Calibrated Per-Tensor Static HiF8 reaches a bounded knee at `10` robots (`84.9 / 111.2 ms`), sustains zero RTC underflow through `11` robots, and peaks at `58.6 req/s` (`+75.4%` vs BF16, `+17.2%` / `1.17×` vs MXFP8). See [Ascend 950DT HiF8 Report](../ascend950dt_hif8_report.md).

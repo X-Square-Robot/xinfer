@@ -168,8 +168,12 @@ RTX 5090（驱动 595.91.07，功率上限 575 W，运行结束时 SM 时钟 290
 
 ## 昇腾 950DT
 
-在昇腾 950DT（`ascend950dt9582`，CANN 9.3.0、PyTorch 2.10.0、TorchNPU 与 `xinfer_kernels_ascend.so`）上使用 [wall_oss_0_5.env](../../examples/ascend/wall_oss_0_5.env) 测得。闭环容量测试采用 CPU 图像预处理，每档 8 轮、每台机器人 80 次请求（剔除前 20 次）。
+在昇腾 950DT（`ascend950dt9582`，CANN 9.3.0、PyTorch 2.10.0、TorchNPU 与 `xinfer_kernels_ascend.so`，`H=16, M_vit=2112, P=768`）上使用 [wall_oss_0_5.env](../../examples/ascend/wall_oss_0_5.env)、[wall_oss_0_5_mxfp8.env](../../examples/ascend/wall_oss_0_5_mxfp8.env) 与 [wall_oss_0_5_hif8.env](../../examples/ascend/wall_oss_0_5_hif8.env)（带校准的逐张量静态 HiF8：通过 `tools/quantize_hif8.py` 完成 1D MSE 权重缩放、变精度余量平衡 Output-MSE 静态激活校准与上游尾数保护的全 MLP 闭环 SwiGLU 通道均衡）测得。单请求 DVPP P50 与闭环容量测试均启用 `image_preprocess_device="gpu"`；闭环负载每档运行 8 轮、每台机器人 80 次请求（剔除前 20 次；BF16 报告零欠载线性容量，优化版 MXFP8 与 HiF8 均报告 1.5× 拐点容量）。
 
-| 计算组合 | 视觉 | 预填充 | 动作 | 阶段合计 | DVPP P50 | CPU P50 | 容量（台） | 服务端 P50 / P95 | 峰值吞吐 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| BF16 | 13.17 ms | 15.66 ms | 7.33 ms | 36.17 ms | 40.0 ms | 41.6 ms | 5 | 113.3 / 131.5 ms | 30.7 req/s |
+| 计算组合 | 视觉 | 预填充 | 动作 | 阶段合计 | DVPP P50 | 容量（台） | 服务端 P50 / P95 | 峰值吞吐 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| BF16 | 13.25 ms | 17.27 ms | 7.57 ms | 38.10 ms | 45.2 ms | 6 | 154.3 / 166.2 ms | 33.4 req/s |
+| MXFP8（1×128，视觉、预填充） | 8.88 ms | 9.71 ms | 7.58 ms | 26.17 ms | 32.4 ms | 9 | 92.0 / 131.3 ms | 50.0 req/s |
+| 带校准的逐张量静态 HiF8 | 7.64 ms | 8.72 ms | 6.76 ms | 23.12 ms | 30.4 ms | 10 | 84.9 / 111.2 ms | 58.6 req/s |
+
+在 40 条开源 LIBERO 轨迹上对照 BF16 参考，全三阶段带校准逐张量静态 HiF8 的原始 MAE 为 `0.01821`（较 `MXFP8 V+P` 的 `0.02859` 低 `36.3%`）、解包 MAE 为 `0.00986`、RMSE 为 `0.01537`（较 `MXFP8 V+P` 的 `0.01592` 低 `3.5%`）、相对 L2 为 `0.01821`（vs `0.01886`）、余弦相似度达 `0.99983`（反超仅 V+P 量化的优化版 MXFP8：`0.99982` 余弦 / `0.00919` 解包 MAE），418 层实际部署权重（`31.54` vs `31.51 dB`）、激活（`31.59` vs `31.49 dB`）与输出（`32.51` vs `32.42 dB`）三项 SQNR 全面超越 MXFP8，满足完全确定性（`max_abs_diff = 0.0`、`captures_after_warmup == 0`）。对照深度优化的 AscendC SIMD + `FRACTAL_NZ` MXFP8 基线（`9` 台、`50.0 req/s`），带校准的逐张量静态 HiF8 单卡在 `10` 台处达到 1.5× 拐点（`84.9 / 111.2 ms`），至 `11` 台仍保持零 RTC 欠载，峰值吞吐达 `58.6 req/s`（较 BF16 `+75.4%`，较 MXFP8 `+17.2%` / `1.17×`）。详见[昇腾 950DT HiF8 技术报告](../ascend950dt_hif8_report.zh-CN.md)。

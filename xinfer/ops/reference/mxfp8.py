@@ -429,3 +429,49 @@ def qkv_rope_split_from(project, x, weight, bias: torch.Tensor, cos: torch.Tenso
     rows = x[0].shape[0]
     out = project(x, weight, bias, cos, sin, num_heads, head_dim)
     return out.view(rows, 3, num_heads, head_dim).unbind(1)
+
+
+def qkv_rope_kvcache(
+    x,
+    weight,
+    bias: torch.Tensor | None,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    num_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    *,
+    start: int = 0,
+    q_bnsd: bool = True,
+):
+    """MXFP8 QKV projection with optional bias, FP32 half-split RoPE, and BF16 KV-cache write."""
+    y = dequantize(*x) @ dequantize(*weight).T
+    if bias is not None:
+        y = y + bias.float()
+    rows = y.shape[0]
+    q_dim, kv_dim = int(num_heads) * int(head_dim), int(kv_heads) * int(head_dim)
+    q_raw, k_raw, v_raw = y.split((q_dim, kv_dim, kv_dim), dim=-1)
+    q_h = q_raw.view(rows, int(num_heads), int(head_dim)).float()
+    k_h = k_raw.view(rows, int(kv_heads), int(head_dim)).float()
+    v_h = v_raw.view(rows, int(kv_heads), int(head_dim)).to(torch.bfloat16)
+    rot_half = int(cos.shape[-1])
+    if rot_half > 0:
+        c = cos.reshape(-1, rot_half)[:rows].to(device=y.device, dtype=torch.float32)[:, None, :]
+        s = sin.reshape(-1, rot_half)[:rows].to(device=y.device, dtype=torch.float32)[:, None, :]
+        r = 2 * rot_half
+        q_rot = torch.cat((q_h[..., :rot_half] * c - q_h[..., rot_half:r] * s,
+                           q_h[..., rot_half:r] * c + q_h[..., :rot_half] * s, q_h[..., r:]), dim=-1)
+        k_rot = torch.cat((k_h[..., :rot_half] * c - k_h[..., rot_half:r] * s,
+                           k_h[..., rot_half:r] * c + k_h[..., :rot_half] * s, k_h[..., r:]), dim=-1)
+        q_bf, k_bf = q_rot.to(torch.bfloat16), k_rot.to(torch.bfloat16)
+    else:
+        q_bf, k_bf = q_h.to(torch.bfloat16), k_h.to(torch.bfloat16)
+    start_int = int(start)
+    k_cache[:, start_int : start_int + rows, :].copy_(k_bf.transpose(0, 1))
+    v_cache[:, start_int : start_int + rows, :].copy_(v_h.transpose(0, 1))
+    if q_bnsd:
+        q_view = q_bf.transpose(0, 1).contiguous().transpose(0, 1)[None]
+        return q_view, k_cache.transpose(0, 1)[None], v_cache.transpose(0, 1)[None]
+    return q_bf[None].contiguous()

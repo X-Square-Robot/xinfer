@@ -138,3 +138,59 @@ def test_cost_recorder_keys_costs_by_span_label():
         annotate.configure()
     assert labels[0] == "op::linear x=float32[4,8] weight=float32[16,8]"
     assert recorder.costs == {labels[0]: OpCost(2 * 4 * 16 * 8, (4 * 8 + 16 * 8) * 4, 4 * 16 * 4, "fp32")}
+
+
+def test_wrapped_optable_wraps_only_selected_operators_under_their_own_names():
+    from dataclasses import replace
+    from xinfer.ops.registry import OpTable
+
+    base = ops.registry.build_table(resolve_platform("cpu"), reference_only=True)
+    mx_impl = base._selections["mxfp8_qkv_rope_epilogue"]
+
+    def fake_mx_qkv(x, weight, bias, cos, sin, num_heads, head_dim):
+        return mx_impl.function(x, weight, bias, cos, sin, num_heads, head_dim)
+
+    def fake_cube(*args, **kwargs):
+        return "cube"
+
+    predicate_calls = []
+    fake_mx_qkv.can_run_prefill_cube = lambda rows, cap: (predicate_calls.append((rows, cap)), True)[1]
+    fake_mx_qkv.cube_prefill_causal = fake_cube
+
+    custom = OpTable("cpu", {**base._selections, "mxfp8_qkv_rope_epilogue": replace(mx_impl, function=fake_mx_qkv)})
+    wrapped_fns = []
+
+    def wrap(impl):
+        wrapped_fns.append(impl.function)
+
+        def call(*args, **kwargs):
+            with annotate.span(f"op::{impl.op}", **annotate.call_args(annotate.parameter_names(impl.function),
+                                                                     args, kwargs)):
+                return impl.function(*args, **kwargs)
+
+        return call
+
+    labels = []
+
+    def sink(name, args):
+        labels.append(annotate.label(name, args))
+        return contextlib.nullcontext()
+
+    annotate.configure(sink)
+    try:
+        table = custom.wrapped(wrap)
+        assert fake_cube not in wrapped_fns
+        assert len(wrapped_fns) == len(custom._selections)
+
+        x_pair = ops.reference.mxfp8.quantize(torch.randn(4, 64, dtype=torch.bfloat16))
+        w_pair = ops.reference.mxfp8.quantize(torch.randn(48, 64, dtype=torch.bfloat16))
+        bias = torch.zeros(48, dtype=torch.bfloat16)
+        cos = torch.ones(4, 4, dtype=torch.float32)
+        sin = torch.zeros(4, 4, dtype=torch.float32)
+        table.mxfp8_qkv_rope_epilogue(x_pair, w_pair, bias, cos, sin, 2, 8)
+    finally:
+        annotate.configure()
+
+    assert predicate_calls == []
+    mx_labels = [label for label in labels if label.startswith("op::mxfp8_qkv_rope_epilogue ")]
+    assert len(mx_labels) == 1

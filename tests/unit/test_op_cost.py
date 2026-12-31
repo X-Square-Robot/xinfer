@@ -71,6 +71,10 @@ FORMULA_CASES = {
                                 OpCost(2 * GEMM, 256 + 512 + 4096 + 512, 4 * 32 + 512, "mxfp8")),
     "mxfp8_qkv_rope_epilogue": (((A8, S), (W8, S), t(32), t(4, 2, dtype=F32), t(4, 2, dtype=F32), 2, 4),
                                 OpCost(GEMM, 256 + 512 + 2048 + 512 + 64 + 64, 4 * 32 * 2, "mxfp8")),
+    "mxfp8_qkv_rope_kvcache": (
+        ((A8, S), (W8, S), t(32), t(4, 2, dtype=F32), t(4, 2, dtype=F32), t(1, 12, 4), t(1, 12, 4), 2, 1, 4),
+        OpCost(GEMM, 256 + 512 + 2048 + 512 + 64 + 64, 4 * 32 * 2, "mxfp8"),
+    ),
     "nvfp4_gemm": ((A4, S4, W4, S4), OpCost(GEMM, 128 + 512 + 1024 + 512, 4 * 32 * 2, "nvfp4")),
     # weights (q, scales, global scale); an NVFP4 output writes 9/32 of the BF16 bytes
     "nvfp4_gemm_epilogue": (((A4, S4), (W4, S4, 0.5), t(32)),

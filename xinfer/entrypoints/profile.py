@@ -149,7 +149,7 @@ def _in_process(args) -> tuple[list[dict], dict, dict]:
                                                             **options)
     prepare = model.input_processor()
     requests = [prepare(request) for request in read_requests(args.requests)]
-    quantization = options.get("quantization", "bf16")
+    quantization = getattr(model, "quantization", options.get("quantization", "bf16"))
     resolved = resolve(model, platform, model_name=args.model,
                        quantization=quantization if isinstance(quantization, str) else None)
     engine = Engine(model, platform, resolved.engine_config())

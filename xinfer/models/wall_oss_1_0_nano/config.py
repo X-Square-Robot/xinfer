@@ -150,7 +150,7 @@ class ModelGeometry:
             _expect(f"vla_config.{key}", vla.get(key), expected)
         _expect("vla_config.use_x_pred", vla.get("use_x_pred", False), False)
         _expect("vla_config.dim_inputs", list(vla["dim_inputs"]), [text["hidden_size"], vla["action_hidden_size"]])
-        scheduler = vla["noise_scheduler"]
+        scheduler = vla.get("noise_scheduler") or {}
         return cls(
             hidden_size=text["hidden_size"],
             layer_types=tuple(text["layer_types"]),
@@ -289,9 +289,14 @@ class WallOSS10NanoConfig:
         validate_checkpoint_model(root, WALL_OSS_1_0_NANO_ID)
         cj = json.loads((root / "config.json").read_text())
         cy = yaml.safe_load((root / "config.yml").read_text())
-        image = json.loads((root / "preprocessor_config.json").read_text())
+        preproc_path = root / "preprocessor_config.json"
+        if not preproc_path.exists() and (root / "assets" / "processor" / "preprocessor_config.json").exists():
+            preproc_path = root / "assets" / "processor" / "preprocessor_config.json"
+        image = json.loads(preproc_path.read_text())
         _expect("model_type (config.yml)", cy.get("model_type"), "qwen3_5")
-        _expect("image_processor_type", image.get("image_processor_type"), "Qwen2VLImageProcessorFast")
+        proc_type = image.get("image_processor_type")
+        if proc_type not in ("Qwen2VLImageProcessorFast", "Qwen2VLImageProcessor"):
+            _expect("image_processor_type", proc_type, "Qwen2VLImageProcessorFast")
         _expect("temporal_patch_size", image.get("temporal_patch_size"), 2)
 
         task = cy["task"]
@@ -324,6 +329,9 @@ class WallOSS10NanoConfig:
         if (action_norm.min.shape != (horizon, sum(d for _, d in dof_config))
                 or state_norm.min.shape != (sum(d for _, d in agent_pos_config),)):
             raise ValueError("normalizer statistics do not match the checkpoint's action/state layout")
+        size_cfg = image.get("size") or {}
+        min_pixels = int(size_cfg.get("shortest_edge", image.get("min_pixels", 65536)))
+        max_pixels = int(size_cfg.get("longest_edge", image.get("max_pixels", 16777216)))
         return cls(
             model=ModelGeometry.load(root),
             image_token_id=cj["image_token_id"],
@@ -332,7 +340,7 @@ class WallOSS10NanoConfig:
             action_horizon=horizon,
             dof_config=dof_config,
             agent_pos_config=agent_pos_config,
-            num_steps=int(cj["vla_config"]["noise_scheduler"]["num_inference_timesteps"]),
+            num_steps=int((cj["vla_config"].get("noise_scheduler") or {}).get("num_inference_timesteps", 10)),
             rtc_rope_gap=int(rtc.get("rope_gap", 0)),
             rtc_max_delay=int(rtc["max_delay"]),
             action_norm=action_norm,
@@ -344,8 +352,8 @@ class WallOSS10NanoConfig:
             resize_factor=int(vision.get("image_factor", 32)),
             resize_min_pixels=int(vision.get("min_pixels", 4096)),
             resize_max_pixels=int(vision.get("max_pixels", 16777216)),
-            min_pixels=int(image["size"]["shortest_edge"]),
-            max_pixels=int(image["size"]["longest_edge"]),
+            min_pixels=min_pixels,
+            max_pixels=max_pixels,
             patch_size=int(image["patch_size"]),
             temporal_patch_size=int(image["temporal_patch_size"]),
             merge_size=int(image["merge_size"]),

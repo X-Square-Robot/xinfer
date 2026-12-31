@@ -25,6 +25,8 @@ from xinfer.engine.executor import run_stage
 from xinfer.models.interface import DeviceImage, PreparedRequest
 from xinfer.platforms import resolve_platform
 
+from hif8_checkpoint import write_prequantized_hif8_checkpoint
+
 DOF = {
     "follow_left_ee_cartesian_pos_relative": 3, "follow_left_ee_rotation_6D_relative": 6,
     "follow_left_gripper": 1, "follow_right_ee_cartesian_pos_relative": 3,
@@ -35,48 +37,63 @@ AGENT = {k.replace("_relative", ""): v for k, v in DOF.items()}
 ROWS, IMAGE_TOKEN, H, D = 300, 250, 16, 26
 
 
-def _config(root: Path):
+def _config(root: Path, *, horizon: int = H, action_inter: int = 48, vit_inter: int = 40, resolution=None):
     cj = {
         "model_type": "qwen2_5_vl", "num_experts": 2, "attention_moe": True, "mlp_moe": True, "norm_moe": True,
         "hidden_act": "silu", "hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 4,
         "num_key_value_heads": 2, "rms_norm_eps": 1e-6, "rope_theta": 10000.0,
         "rope_scaling": {"type": "mrope", "mrope_section": [2, 3, 3]}, "vocab_size": ROWS,
         "image_token_id": IMAGE_TOKEN, "vision_start_token_id": 251, "vision_end_token_id": 252,
-        "experts": [{"hidden_size": 64, "intermediate_size": 96}, {"hidden_size": 32, "intermediate_size": 48}],
-        "vision_config": {"depth": 2, "hidden_size": 32, "intermediate_size": 40, "num_heads": 2,
+        "experts": [
+            {"hidden_size": 64, "intermediate_size": 96},
+            {"hidden_size": 32, "intermediate_size": action_inter},
+        ],
+        "vision_config": {"depth": 2, "hidden_size": 32, "intermediate_size": vit_inter, "num_heads": 2,
                           "in_chans": 3, "patch_size": 14, "temporal_patch_size": 2, "spatial_merge_size": 2,
                           "window_size": 112, "out_hidden_size": 64, "fullatt_block_indexes": [1],
                           "hidden_act": "silu"},
     }
     cy = {"model_type": "qwen2_5", "dof_config": DOF, "agent_pos_config": AGENT,
           "use_state_string_representation": True, "use_per_token_tau": True, "rtc_rope_gap": 10,
-          "rtc_train": {"max_delay": 8}, "data": {"action_horizon_flow": H, "resolution": {}}}
+          "rtc_train": {"max_delay": 8},
+          "data": {"action_horizon_flow": horizon, "resolution": {} if resolution is None else resolution}}
     (root / "config.json").write_text(json.dumps(cj))
     (root / "config.yml").write_text(yaml.safe_dump(cy))
 
 
-@pytest.fixture(scope="module")
-def tiny(tmp_path_factory):
+def _write_tiny_ckpt(
+    root: Path, *, seed: int = 0, horizon: int = H, action_inter: int = 48, vit_inter: int = 40,
+    resolution=None, shape_override=None,
+):
     from xinfer.models.wall_oss_0_5.config import WallOSS05Config
     from xinfer.models.wall_oss_0_5.model import WallOSS05, weight_mapping
 
+    _config(root, horizon=horizon, action_inter=action_inter, vit_inter=vit_inter, resolution=resolution)
+    torch.manual_seed(seed)
+    shell = WallOSS05(WallOSS05Config.load(root), root, embedding_rows=ROWS, numerics="reference")
+    targets = dict(shell.named_parameters())
+    tensors = {}
+    for name, source in weight_mapping(shell).items():
+        key, shape = source.keys[0], tuple(targets[name].shape)
+        if key == "visual.patch_embed.proj.weight":
+            shape = (shape[0], 3, 2, 14, 14)
+        elif shape_override is not None:
+            shape = shape_override(key, shape)
+        tensors[key] = torch.randn(shape) * 0.2
+    tensors["model.embed_tokens.weight"] = torch.randn(ROWS, 64) * 0.2
+    save_file(tensors, str(root / "model.safetensors"))
+    stats = {"min.ex_normal": torch.randn(horizon, D), "delta.ex_normal": torch.rand(horizon, D) + 0.5}
+    torch.save(stats, root / "normalizer_action.pth")
+
+
+@pytest.fixture(scope="module")
+def tiny(tmp_path_factory):
+    from xinfer.models.wall_oss_0_5.model import WallOSS05
+
     root = tmp_path_factory.mktemp("wall-oss-0.5")
-    _config(root)
     table = ops.registry.build_table(resolve_platform("cpu"))
-    torch.manual_seed(0)
     with ops.use_ops(table):
-        shell = WallOSS05(WallOSS05Config.load(root), root, embedding_rows=ROWS, numerics="reference")
-        targets = dict(shell.named_parameters())
-        tensors = {}
-        for name, source in weight_mapping(shell).items():
-            shape = tuple(targets[name].shape)
-            if source.keys[0] == "visual.patch_embed.proj.weight":
-                shape = (shape[0], 3, 2, 14, 14)
-            tensors[source.keys[0]] = torch.randn(shape) * 0.2
-        tensors["model.embed_tokens.weight"] = torch.randn(ROWS, 64) * 0.2
-        save_file(tensors, str(root / "model.safetensors"))
-        stats = {"min.ex_normal": torch.randn(H, D), "delta.ex_normal": torch.rand(H, D) + 0.5}
-        torch.save(stats, root / "normalizer_action.pth")
+        _write_tiny_ckpt(root, seed=0)
         model = WallOSS05.from_checkpoint(root, device="cpu", processing={"prompt_bucket": 0}, numerics="reference")
     model.root = root
     return model
@@ -423,3 +440,589 @@ def test_image_preprocess_device_is_validated():
 
     with pytest.raises(ValueError, match="image_preprocess_device"):
         ProcessingConfig(image_preprocess_device="cuda")
+
+
+def test_hf_layout_pads_vit_mlp(tmp_path):
+    from xinfer.models.wall_oss_0_5.model import WallOSS05
+
+    horizon_hf, stored_vit_w = 32, 36
+
+    def _vit_unpadded_shape(key: str, shape: tuple[int, ...]) -> tuple[int, ...]:
+        if "mlp.gate_up_proj.weight" in key:
+            return (2 * stored_vit_w, shape[1])
+        if "mlp.gate_up_proj.bias" in key:
+            return (2 * stored_vit_w,)
+        if "mlp.down_proj.weight" in key:
+            return (shape[0], stored_vit_w)
+        return shape
+
+    table = ops.registry.build_table(resolve_platform("cpu"))
+    with ops.use_ops(table):
+        _write_tiny_ckpt(
+            tmp_path, seed=1, horizon=horizon_hf, action_inter=64, vit_inter=stored_vit_w,
+            resolution={"face_view": 112}, shape_override=_vit_unpadded_shape,
+        )
+        opt = WallOSS05.from_checkpoint(tmp_path, device="cpu", processing={"prompt_bucket": 0})
+        ref = WallOSS05.from_checkpoint(tmp_path, device="cpu", processing={"prompt_bucket": 0}, numerics="reference")
+    assert opt.load_report.unused_keys == ()
+    assert ref.load_report.unused_keys == ()
+    assert opt.action_min.shape == (horizon_hf, D)
+    blk0 = opt.vision.blocks[0]
+    assert blk0.gate_up_weight.shape == (256, 32)
+    assert (blk0.gate_up_weight[stored_vit_w:128] == 0).all()
+    assert (blk0.gate_up_weight[128 + stored_vit_w:] == 0).all()
+    assert (blk0.gate_up_bias[stored_vit_w:128] == 0).all()
+    assert (blk0.gate_up_bias[128 + stored_vit_w:] == 0).all()
+    assert (blk0.down_weight[:, stored_vit_w:] == 0).all()
+
+    # Run all 3 stages with H=32
+    from xinfer.models.layers.vision.qwen2_5_vit import vision_layout
+    from xinfer.models.wall_oss_0_5.model import vision_config
+
+    g = torch.Generator().manual_seed(9)
+    text = torch.randint(0, 200, (12,), generator=g)
+    token_ids = torch.cat([text[:5], torch.full((4,), IMAGE_TOKEN), text[5:], torch.full((horizon_hf,), 210)])[None]
+    positions = torch.arange(token_ids.shape[1]).expand(3, 1, -1).clone()
+    layout = vision_layout([(1, 4, 4)], vision_config(opt.config))
+    req = PreparedRequest(dict(
+        input_ids=token_ids, position_ids=positions,
+        image_0=torch.randint(0, 256, (56, 56, 3), dtype=torch.uint8, generator=g),
+        dof_mask=torch.ones(1, horizon_hf, D, dtype=torch.float64), padding_action=torch.zeros(1, horizon_hf, D),
+        noise=torch.randn(1, horizon_hf, D, generator=g), inference_delay=torch.tensor([0]), num_steps=5,
+        prompt_len=token_ids.shape[1] - horizon_hf,
+        action_position_base=torch.tensor([int(positions[0, 0, -horizon_hf])]),
+        image_token_index=torch.arange(5, 9), dof_mask_all=True,
+        vision_positions=layout["positions"], vision_window_index=layout["window_index"],
+        vision_reverse_index=layout["reverse_index"], vision_cu_window=layout["cu_window"],
+        vision_cu_full=layout["cu_full"],
+    ))
+    a = Engine(ref, resolve_platform("cpu")).run(req)["predict_action"]
+    b = Engine(opt, resolve_platform("cpu")).run(req)["predict_action"]
+    assert a.shape == (1, horizon_hf, D) and torch.isfinite(b).all()
+    assert float((a - b).norm() / a.norm()) < 0.05
+
+
+@pytest.mark.parametrize("device,quant", [
+    ("cuda", "mxfp8"), ("cuda:0", "hif8"), ("rpu", "mxfp8"), ("rpu:0", "hif8"),
+    ("cpu", "mxfp8"), ("cpu", "hif8"), ("cpu", "hifloat8"),
+])
+def test_quantization_is_strictly_gated_to_ascend(tiny, device, quant):
+    from xinfer.models.wall_oss_0_5.model import WallOSS05
+
+    with pytest.raises(ValueError, match="Ascend NPU"):
+        WallOSS05.from_checkpoint(tiny.root, device=device, quantization=quant)
+
+
+def test_quantization_rejects_reference_numerics(tiny):
+    from xinfer.models.layers.quantization import QuantConfig
+    from xinfer.models.wall_oss_0_5.model import WallOSS05
+
+    with pytest.raises(ValueError, match="optimized"):
+        WallOSS05.from_checkpoint(tiny.root, device="cpu", numerics="reference",
+                                  quantization=QuantConfig(groups={"prefill": "mxfp8"}))
+
+
+def test_cpu_quantconfig_mxfp8_tracks_reference_and_reports_stage_ops(tmp_path):
+    from xinfer.models.layers.quantization import QuantConfig
+    from xinfer.models.wall_oss_0_5.model import WallOSS05
+    from xinfer.observability.op_profile import ReferenceRecorder
+
+    refs = ReferenceRecorder()
+    table = ops.registry.build_table(resolve_platform("cpu")).wrapped(refs)
+    with ops.use_ops(table):
+        _write_tiny_ckpt(tmp_path, seed=0, action_inter=64)
+        ref = WallOSS05.from_checkpoint(tmp_path, device="cpu", processing={"prompt_bucket": 0}, numerics="reference")
+        qcfg = QuantConfig(groups={"vision.blocks": "mxfp8", "vision.merger": "mxfp8",
+                                   "prefill": "mxfp8", "action": "mxfp8"})
+        mxfp8_model = WallOSS05.from_checkpoint(tmp_path, device="cpu", processing={"prompt_bucket": 0},
+                                                quantization=qcfg)
+
+    assert not hasattr(mxfp8_model.action.layers[0], "o_t")
+    assert mxfp8_model.action.layers[0].o_q.shape == (32, 64)
+    assert mxfp8_model.action.layers[0].down_q.shape == (32, 64)
+    stages = mxfp8_model.capabilities().stage_ops
+    assert "add_rms_norm" in stages["vision"]
+    for stage in ("vision", "prefill", "action"):
+        assert "mxfp8_gemm_epilogue" in stages[stage]
+
+    platform = resolve_platform("cpu")
+    req = _request(ref, delay=3, rtc_rows=15, seed=3)
+    out_ref = Engine(ref, platform).run(req)["predict_action"]
+    refs.seen.clear()
+    out_mx = Engine(mxfp8_model, platform).run(req)["predict_action"]
+    assert refs.seen <= set().union(*stages.values())
+    assert torch.isfinite(out_mx).all()
+    assert float((out_ref - out_mx).norm() / out_ref.norm()) < 0.15
+
+
+def test_wall_oss_0_5_processor_bpe_fallback(tmp_path):
+    from xinfer.models.wall_oss_0_5.config import BASE_VOCAB_SIZE, PAD_TOKEN_ID, WallOSS05Config
+    from xinfer.models.wall_oss_0_5.processing import WallOSS05InputProcessor
+
+    _config(tmp_path)
+    torch.save({"min.ex_normal": torch.zeros(H, D), "delta.ex_normal": torch.ones(H, D)},
+               tmp_path / "normalizer_action.pth")
+    torch.save({"min.ex_normal": torch.zeros(D), "delta.ex_normal": torch.ones(D)},
+               tmp_path / "normalizer_propri.pth")
+
+    tokenizers = pytest.importorskip("tokenizers")
+    from tokenizers.decoders import ByteLevel as ByteLevelDecoder
+    from tokenizers.models import BPE
+    from tokenizers.pre_tokenizers import ByteLevel
+
+    vocab = {f"<tok_{i}>": i for i in range(PAD_TOKEN_ID)}
+    tok = tokenizers.Tokenizer(BPE(vocab=vocab, merges=[]))
+    tok.pre_tokenizer = ByteLevel(add_prefix_space=False, use_regex=True)
+    tok.decoder = ByteLevelDecoder()
+    # Write vocab.json + merges.txt + tokenizer_config.json (no tokenizer.json) to exercise the BPE fallback
+    tok.model.save(str(tmp_path))
+    added = {}
+    special_names = {151652: "<|vision_start|>", 151653: "<|vision_end|>", 151655: "<|image_pad|>"}
+    for idx in range(PAD_TOKEN_ID, BASE_VOCAB_SIZE):
+        added[str(idx)] = {"content": special_names.get(idx, f"<|spec_{idx}|>"),
+                           "single_word": False, "lstrip": False, "rstrip": False,
+                           "normalized": False, "special": True}
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({"added_tokens_decoder": added}))
+    assert not (tmp_path / "tokenizer.json").exists()
+    cfg = replace(WallOSS05Config.load(tmp_path), image_token_id=151655, resolution={"face_view": 112})
+    proc = WallOSS05InputProcessor(tmp_path, cfg)
+    assert proc.action_norm.min.shape == (H, D)
+    assert proc.state_norm.min.shape == (D,)
+    views = {cam.wire_key: np.zeros((112, 112, 3), dtype=np.uint8) for cam in proc.config.cameras}
+    req = proc(_observation(views))
+    assert req.tensors["input_ids"].ndim == 2
+
+
+def test_wall_oss_0_5_rejects_missing_mismatched_or_fallback_normalizers(tmp_path, monkeypatch):
+    from safetensors.torch import load_file
+    from xinfer.models.wall_oss_0_5 import processing
+    from xinfer.models.wall_oss_0_5.config import ACTION_TOKEN, ACTION_TOKEN_ID, WallOSS05Config
+    from xinfer.models.wall_oss_0_5.model import WallOSS05
+
+    special = {
+        processing.IMAGE_PAD: IMAGE_TOKEN,
+        processing.VISION_START: 251,
+        processing.VISION_END: 252,
+        ACTION_TOKEN: ACTION_TOKEN_ID,
+    }
+    pattern = "(" + "|".join(re.escape(token) for token in special) + ")"
+    fake_tok = SimpleNamespace(
+        encode=lambda text, add_special_tokens=False: SimpleNamespace(
+            ids=[special.get(part, 1) for part in re.split(pattern, text) if part]
+        ),
+        get_added_tokens_decoder=lambda: {
+            index: SimpleNamespace(content=token) for token, index in special.items()
+        },
+    )
+    monkeypatch.setattr(processing, "load_tokenizer", lambda checkpoint: fake_tok)
+
+    table = ops.registry.build_table(resolve_platform("cpu"))
+    with ops.use_ops(table):
+        _write_tiny_ckpt(tmp_path, seed=0)
+        # Embed safetensors normalizer keys as in production checkpoints: must appear in unused_keys
+        # (never silently stripped or used as a fallback when .pth files are missing or mismatched).
+        embedded = {
+            "action_preprocessor.normalizer_action.min.ex_normal": torch.zeros(H, D),
+            "action_preprocessor.normalizer_action.delta.ex_normal": torch.ones(H, D),
+            "action_preprocessor.normalizer_propri.min.ex_normal": torch.zeros(D),
+            "action_preprocessor.normalizer_propri.delta.ex_normal": torch.ones(D),
+        }
+        sf_tensors = load_file(str(tmp_path / "model.safetensors"))
+        sf_tensors.update(embedded)
+        save_file(sf_tensors, str(tmp_path / "model.safetensors"))
+        torch.save({"min.ex_normal": torch.zeros(D), "delta.ex_normal": torch.ones(D)},
+                   tmp_path / "normalizer_propri.pth")
+
+        cfg = replace(WallOSS05Config.load(tmp_path), resolution={"face_view": 112})
+        loaded = WallOSS05.from_checkpoint(tmp_path, device="cpu", processing={"prompt_bucket": 0})
+        assert set(embedded) <= set(loaded.load_report.unused_keys)
+        proc = processing.WallOSS05InputProcessor(tmp_path, cfg)
+        assert proc.action_norm.min.shape == (H, D) and proc.state_norm.min.shape == (D,)
+
+        # Explicit typo / unknown norm_key -> KeyError in both model and input processor.
+        with pytest.raises(KeyError):
+            WallOSS05.from_checkpoint(tmp_path, device="cpu", norm_key="ex_norml")
+        with pytest.raises(KeyError):
+            processing.WallOSS05InputProcessor(
+                tmp_path, cfg, processing.ProcessingConfig(norm_key="ex_norml")
+            )
+
+        # Action (ex_normal) vs propri (other_dataset) dataset mismatch -> KeyError (no single-key fallback).
+        torch.save({"min.other_dataset": torch.zeros(D), "delta.other_dataset": torch.ones(D)},
+                   tmp_path / "normalizer_propri.pth")
+        with pytest.raises(KeyError):
+            processing.WallOSS05InputProcessor(tmp_path, cfg)
+
+        # Cross-model alias ("ex_normal" -> "x2_normal") with multiple available keys -> KeyError.
+        multi_act = {
+            "min.x2_normal": torch.zeros(H, D), "delta.x2_normal": torch.ones(H, D),
+            "min.other_dataset": torch.zeros(H, D), "delta.other_dataset": torch.ones(H, D),
+        }
+        multi_prop = {
+            "min.x2_normal": torch.zeros(D), "delta.x2_normal": torch.ones(D),
+            "min.other_dataset": torch.zeros(D), "delta.other_dataset": torch.ones(D),
+        }
+        torch.save(multi_act, tmp_path / "normalizer_action.pth")
+        torch.save(multi_prop, tmp_path / "normalizer_propri.pth")
+        with pytest.raises(KeyError):
+            WallOSS05.from_checkpoint(tmp_path, device="cpu")
+        with pytest.raises(KeyError):
+            processing.WallOSS05InputProcessor(tmp_path, cfg)
+
+        # 1D [D] action normalizer -> ValueError (no silent 1D -> [H, D] broadcast).
+        torch.save({"min.ex_normal": torch.zeros(D), "delta.ex_normal": torch.ones(D)},
+                   tmp_path / "normalizer_action.pth")
+        torch.save({"min.ex_normal": torch.zeros(D), "delta.ex_normal": torch.ones(D)},
+                   tmp_path / "normalizer_propri.pth")
+        with pytest.raises(ValueError, match="action normalizer"):
+            WallOSS05.from_checkpoint(tmp_path, device="cpu")
+        with pytest.raises(ValueError, match="normalizer"):
+            processing.WallOSS05InputProcessor(tmp_path, cfg)
+
+        # Missing .pth files -> FileNotFoundError even when embedded safetensors normalizer keys exist.
+        torch.save({"min.ex_normal": torch.zeros(H, D), "delta.ex_normal": torch.ones(H, D)},
+                   tmp_path / "normalizer_action.pth")
+        (tmp_path / "normalizer_propri.pth").unlink()
+        with pytest.raises(FileNotFoundError):
+            processing.WallOSS05InputProcessor(tmp_path, cfg)
+        (tmp_path / "normalizer_action.pth").unlink()
+        with pytest.raises(FileNotFoundError):
+            WallOSS05.from_checkpoint(tmp_path, device="cpu")
+        with pytest.raises(FileNotFoundError):
+            processing.WallOSS05InputProcessor(tmp_path, cfg)
+
+
+def test_hif8_quantization_config_and_prequantized_static_checkpoint(tiny, tmp_path):
+    from xinfer.models.layers.quantization import QuantConfig
+    from xinfer.models.wall_oss_0_5.model import WallOSS05
+
+    write_prequantized_hif8_checkpoint(
+        tiny.root, tmp_path,
+        groups={"vision.blocks": "hif8", "vision.merger": "hif8", "prefill": "hif8", "action": "hif8"},
+        quantize_attention=False,
+        exclude_substrings=("model.embed_tokens.weight", "visual.patch_embed.proj.weight", "action_preprocessor."),
+        include_quantized_keys=False,
+    )
+
+    platform = resolve_platform("cpu")
+    table = ops.registry.build_table(platform)
+    user_q = QuantConfig(
+        groups={"vision.blocks": "hif8", "vision.merger": "hif8", "prefill": "hif8", "action": "hif8"},
+        options={"hif8": {"allow_cpu": True}},
+    )
+    with ops.use_ops(table):
+        model = WallOSS05.from_checkpoint(
+            tmp_path,
+            device="cpu",
+            processing={"prompt_bucket": 0},
+            quantization=user_q,
+        )
+    assert model.load_report.unused_keys == ()
+    assert model.quantization == "hif8"
+    assert hasattr(model.action.layers[0], "o_q") and not hasattr(model.action.layers[0], "o_t_q")
+    assert hasattr(model.action.layers[0], "o_act_scale")
+    out = Engine(model, platform).run(_request(tiny, delay=3, rtc_rows=15, seed=5))["predict_action"]
+    assert out.shape == (1, H, D) and torch.isfinite(out).all()
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"mxfp8": {"share_scale_128": False}},
+        {"mxfp8": {"share_scale_128": 1}},
+        {"mxfp8": {"fast_accum": True}},
+        {"mxfp8": {"fast_accum": False}},
+        {"mxfp8": {"share_scale_128": False, "fast_accum": "auto"}},
+        {"mxfp8": {"unknown_option": True}},
+        {"mxfp8": {"share_scale_128": True, "extra": 1}},
+        {"mxfp8": None},
+        {"mxfp8": "not-a-mapping"},
+        {"nvfp4": {"scale": 1}},
+        {"other_section": {}},
+    ],
+)
+def test_mxfp8_non_default_options_are_rejected(options):
+    """oss05-f5 (plan B): non-default mxfp8 options raise ValueError containing 'quantization' (QuantConfig & dict)."""
+    from xinfer.models.layers.quantization import QuantConfig
+    from xinfer.models.wall_oss_0_5.optimized import resolve_model_quant_config
+
+    qc = QuantConfig(groups={"prefill": "mxfp8"}, options=options)
+    dict_form = {"groups": {"prefill": "mxfp8"}, "options": options}
+    for qarg in (qc, dict_form):
+        with pytest.raises(ValueError, match="quantization"):
+            resolve_model_quant_config(qarg, device="npu")
+        # Option validation precedes device gating, so CPU host QuantConfig also gets the explicit option error.
+        with pytest.raises(ValueError, match="quantization"):
+            resolve_model_quant_config(qc, device="cpu")
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"mxfp8": {}},
+        {"mxfp8": {"share_scale_128": True}},
+        {"mxfp8": {"share_scale_128": True, "fast_accum": "auto"}},
+    ],
+)
+def test_mxfp8_default_options_still_accepted(options):
+    """Default 1x128 mxfp8 options are accepted on NPU device / host QuantConfig; non-NPU dict stays gated."""
+    from xinfer.models.layers.quantization import QuantConfig
+    from xinfer.models.wall_oss_0_5.optimized import resolve_model_quant_config
+
+    platform = resolve_platform("cpu")
+    table = ops.registry.build_table(platform)
+    with ops.use_ops(table):
+        qc = QuantConfig(groups={"prefill": "mxfp8"}, options=options)
+        out_qc = resolve_model_quant_config(qc, device="cpu").config
+        assert out_qc.groups == qc.groups and out_qc.options == options
+        out_npu = resolve_model_quant_config(qc, device="npu").config
+        assert out_npu.groups == qc.groups and out_npu.options == options
+
+        dict_form = {"groups": {"prefill": "mxfp8"}, "options": options}
+        out_dict_npu = resolve_model_quant_config(dict_form, device="npu").config
+        assert out_dict_npu.groups.get("prefill") == "mxfp8"
+        with pytest.raises(ValueError, match="Ascend NPU"):
+            resolve_model_quant_config(dict_form, device="cpu")
+
+        # Plain BF16 request still short-circuits before option checks.
+        bf16_out = resolve_model_quant_config("bf16", device="cpu").config
+        assert bf16_out.default == "bf16"
+
+
+_QWEN2_ADDED_TEXTS = [
+    "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<|object_ref_start|>", "<|object_ref_end|>",
+    "<|box_start|>", "<|box_end|>", "<|quad_start|>", "<|quad_end|>", "<|vision_start|>",
+    "<|vision_end|>", "<|vision_pad|>", "<|image_pad|>", "<|video_pad|>", "<tool_call>",
+    "</tool_call>", "<tool_response>", "</tool_response>", "<|fim_pad|>", "<|fim_rep|>",
+    "<|fim_sep|>", "<|file_sep|>",
+]
+
+_BPE_COMPARE_TEXTS = [
+    "目标物体：苹果；初始位置：(12, 34)；速度：0.5 m/s。",
+    "Pick a package and place it on the table.",
+    "(a)",
+    "vision-language-action",
+    "系统提示\n\n第一行：抓取苹果。\r\n第二行  \n尾部空格   ",
+    "Cafe\u0301 与 Café，e\u0301té",
+    "I'm testing it's we're they'll I'd you've 25000 12 34",
+    "，苹果：（目标）；“测试”…… 9.75 kg",
+]
+
+
+def _build_synthetic_qwen2_bpe_dirs(tokenizers, bpe_dir: Path, ref_dir: Path):
+    """Export BPE vocab+merges via model.save and reference tokenizer.json via tokenizers API."""
+    from tokenizers import AddedToken, Regex, Tokenizer
+    from tokenizers.models import BPE
+    from tokenizers.normalizers import NFC
+    from tokenizers.pre_tokenizers import ByteLevel as BLPre, Sequence, Split
+
+    from xinfer.models.wall_oss_0_5.config import BASE_VOCAB_SIZE, PAD_TOKEN_ID, PROPRI_TOKEN_ID
+
+    pattern = (
+        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|"
+        r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    )
+    direct = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
+    extra = [b for b in range(256) if b not in direct]
+    bl_map = {b: chr(c) for b, c in zip(direct + extra, direct + list(range(256, 256 + len(extra))))}
+    vocab = {bl_map[b]: b for b in range(256)}
+    merges, merge_set = [], set()
+    for piece in (
+        "目", "标", "物", "体", "苹", "果", "位", "置", "速", "度", "：", "（", "）", "。", "12", "34", "0.5",
+        "vision", "language", "action", "vision-language-action", "m/s",
+    ):
+        seq = [bl_map[b] for b in piece.encode("utf-8")]
+        while len(seq) >= 2:
+            pair = (seq[0], seq[1])
+            merged = seq[0] + seq[1]
+            if pair not in merge_set:
+                merges.append(pair)
+                merge_set.add(pair)
+            vocab.setdefault(merged, len(vocab))
+            seq = [merged] + seq[2:]
+    for i in range(len(vocab), PAD_TOKEN_ID):
+        vocab[f"<unused_base_{i}>"] = i
+
+    bpe_dir.mkdir(parents=True, exist_ok=True)
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    ref = Tokenizer(BPE(vocab=vocab, merges=merges))
+    ref.normalizer = NFC()
+    ref.pre_tokenizer = Sequence([
+        Split(Regex(pattern), behavior="isolated", invert=False),
+        BLPre(add_prefix_space=False, trim_offsets=False, use_regex=False),
+    ])
+    ref.decoder = tokenizers.decoders.ByteLevel()
+    ref.model.save(str(bpe_dir))
+
+    assert len(_QWEN2_ADDED_TEXTS) == BASE_VOCAB_SIZE - PAD_TOKEN_ID
+    extra_tokens, declared = [], {}
+    for offset, content in enumerate(_QWEN2_ADDED_TEXTS):
+        special = not content.startswith(("<tool_", "</tool_"))
+        extra_tokens.append(AddedToken(content, single_word=False, lstrip=False, rstrip=False,
+                                       normalized=False, special=special))
+        declared[str(PAD_TOKEN_ID + offset)] = {
+            "content": content, "single_word": False, "lstrip": False, "rstrip": False,
+            "normalized": False, "special": special,
+        }
+    ref.add_tokens(extra_tokens)
+    assert ref.get_vocab_size(with_added_tokens=True) == PROPRI_TOKEN_ID
+    ref.save(str(ref_dir / "tokenizer.json"))
+    (bpe_dir / "tokenizer_config.json").write_text(
+        json.dumps({"added_tokens_decoder": declared}, ensure_ascii=False), encoding="utf-8"
+    )
+
+
+def _assert_bpe_fallback_token_ids_match(bpe_tok, ref_tok, extra_texts):
+    from xinfer.models.processing import SegmentTokenizer
+    from xinfer.models.wall_oss_0_5.config import (
+        ACTION_TOKEN, ACTION_TOKEN_ID, PROPRI_TOKEN, PROPRI_TOKEN_ID,
+    )
+
+    assert bpe_tok.token_to_id(PROPRI_TOKEN) == ref_tok.token_to_id(PROPRI_TOKEN) == PROPRI_TOKEN_ID
+    assert bpe_tok.token_to_id(ACTION_TOKEN) == ref_tok.token_to_id(ACTION_TOKEN) == ACTION_TOKEN_ID
+    assert bpe_tok.token_to_id("<|image_pad|>") == ref_tok.token_to_id("<|image_pad|>") is not None
+
+    seg_bpe, seg_ref = SegmentTokenizer(bpe_tok), SegmentTokenizer(ref_tok)
+    for text in list(_BPE_COMPARE_TEXTS) + list(extra_texts):
+        ids_bpe = bpe_tok.encode(text, add_special_tokens=False).ids
+        ids_ref = ref_tok.encode(text, add_special_tokens=False).ids
+        assert len(ids_bpe) > 0 and ids_bpe == ids_ref
+        assert seg_bpe(text) == seg_ref(text)
+
+
+def test_wall_oss_0_5_bpe_fallback_matches_reference_tokenizer(tmp_path):
+    """BPE vocab+merges fallback produces exact Qwen2 reference token ids."""
+    tokenizers = pytest.importorskip("tokenizers")
+    from xinfer.models.wall_oss_0_5.processing import load_tokenizer
+
+    bpe_dir, ref_dir = tmp_path / "bpe_only", tmp_path / "ref_json_only"
+    _build_synthetic_qwen2_bpe_dirs(tokenizers, bpe_dir, ref_dir)
+    assert (bpe_dir / "vocab.json").is_file() and (bpe_dir / "merges.txt").is_file()
+    assert not (bpe_dir / "tokenizer.json").exists()
+
+    bpe_tok, ref_loaded = load_tokenizer(bpe_dir), load_tokenizer(ref_dir)
+    extra_texts = [
+        "<|vision_start|><|image_pad|><|vision_end|>识别目标<|propri|><|action|><|action|>",
+        "Cafe\u0301<|image_pad|>初始位置：(12, 34)",
+    ]
+    _assert_bpe_fallback_token_ids_match(bpe_tok, ref_loaded, extra_texts)
+
+    # Independent behavioral oracles: Qwen2 single-digit \p{N} split and NFC normalization.
+    assert bpe_tok.encode("12", add_special_tokens=False).ids == (
+        bpe_tok.encode("1", add_special_tokens=False).ids + bpe_tok.encode("2", add_special_tokens=False).ids
+    )
+    assert bpe_tok.encode("Cafe\u0301", add_special_tokens=False).ids == bpe_tok.encode(
+        "Café", add_special_tokens=False
+    ).ids
+
+    # Adding tokenizer.json then removing it again yields identical ids.
+    (bpe_dir / "tokenizer.json").write_bytes((ref_dir / "tokenizer.json").read_bytes())
+    with_json = load_tokenizer(bpe_dir)
+    (bpe_dir / "tokenizer.json").unlink()
+    without_json = load_tokenizer(bpe_dir)
+    for text in _BPE_COMPARE_TEXTS:
+        assert with_json.encode(text, add_special_tokens=False).ids == without_json.encode(
+            text, add_special_tokens=False
+        ).ids
+
+
+def test_hif8_rejects_missing_single_act_scale_and_accepts_override(tiny, tmp_path):
+    from safetensors.torch import load_file
+    from xinfer.models.wall_oss_0_5.model import WallOSS05
+
+    base_dir = write_prequantized_hif8_checkpoint(
+        tiny.root, tmp_path / "base_05_hif8",
+        groups={"vision.blocks": "hif8", "vision.merger": "hif8", "prefill": "hif8", "action": "hif8"},
+        quantize_attention=False,
+        exclude_substrings=("model.embed_tokens.weight", "visual.patch_embed.proj.weight", "action_preprocessor."),
+        include_quantized_keys=False,
+    )
+    missing_key = "visual.blocks.0.attn.proj.weight.act_scale"
+    tensors = load_file(str(base_dir / "model.safetensors"))
+    assert missing_key in tensors
+    del tensors[missing_key]
+    save_file(tensors, str(base_dir / "model.safetensors"))
+
+    platform = resolve_platform("cpu")
+    table = ops.registry.build_table(platform)
+    with ops.use_ops(table), pytest.raises(ValueError, match=r"proj\.weight\.act_scale"):
+        WallOSS05.from_checkpoint(
+            base_dir,
+            device="cpu",
+            processing={"prompt_bucket": 0},
+            quantization={"options": {"hif8": {"allow_cpu": True}}},
+        )
+
+    with ops.use_ops(table):
+        model = WallOSS05.from_checkpoint(
+            base_dir,
+            device="cpu",
+            processing={"prompt_bucket": 0},
+            quantization={"options": {"hif8": {"allow_cpu": True, "act_scales": {missing_key: 0.25}}}},
+        )
+    out = Engine(model, platform).run(_request(tiny, delay=3, rtc_rows=15, seed=5))["predict_action"]
+    assert out.shape == (1, H, D) and torch.isfinite(out).all()
+
+
+@pytest.mark.parametrize(
+    ("key_to_corrupt", "bad_shape"),
+    [
+        ("visual.blocks.0.mlp.down_proj.weight", (32, 1)),
+        ("visual.blocks.0.mlp.gate_up_proj.weight", (10, 32)),
+        ("visual.blocks.0.mlp.gate_up_proj.weight", (71, 32)),
+        ("visual.blocks.0.mlp.gate_up_proj.weight", (256, 32)),  # 128 while down_proj is 36
+        ("visual.blocks.0.mlp.down_proj.weight", (32, 128)),     # 128 while gate_up_proj is 36
+    ],
+)
+def test_vit_mlp_rejects_truncated_odd_or_mismatched_widths(tmp_path, key_to_corrupt, bad_shape):
+    from safetensors.torch import load_file
+    from xinfer.models.wall_oss_0_5.model import WallOSS05
+    from xinfer.models.wall_oss_0_5.optimized import pad_vit_down, pad_vit_gate_up
+
+    with pytest.raises(ValueError):
+        pad_vit_down([torch.zeros((32, 1))], 128, configured_width=36)
+    with pytest.raises(ValueError):
+        pad_vit_gate_up([torch.zeros((10, 32))], 128, configured_width=36)
+    with pytest.raises(ValueError):
+        pad_vit_gate_up([torch.zeros((71, 32))], 128, configured_width=36)
+
+    vit_inter = 36
+
+    def _vit_unpadded_shape(key: str, shape: tuple[int, ...]) -> tuple[int, ...]:
+        if "mlp.gate_up_proj.weight" in key:
+            return (2 * vit_inter, shape[1])
+        if "mlp.gate_up_proj.bias" in key:
+            return (2 * vit_inter,)
+        if "mlp.down_proj.weight" in key:
+            return (shape[0], vit_inter)
+        return shape
+
+    table = ops.registry.build_table(resolve_platform("cpu"))
+    with ops.use_ops(table):
+        _write_tiny_ckpt(tmp_path, seed=1, action_inter=64, vit_inter=vit_inter, shape_override=_vit_unpadded_shape)
+    tensors = load_file(str(tmp_path / "model.safetensors"))
+    tensors[key_to_corrupt] = torch.randn(bad_shape) * 0.1
+    save_file(tensors, str(tmp_path / "model.safetensors"))
+
+    for numerics in ("reference", "optimized"):
+        with ops.use_ops(table), pytest.raises(ValueError):
+            WallOSS05.from_checkpoint(tmp_path, device="cpu", processing={"prompt_bucket": 0}, numerics=numerics)
+
+
+def test_resolve_model_quant_config_mxfp8_rejects_unknown_groups_and_methods():
+    from xinfer.models.layers.quantization import QuantConfig
+    from xinfer.models.wall_oss_0_5.optimized import resolve_model_quant_config
+
+    bad_cases = (
+        {"groups": {"prefil": "mxfp8"}},
+        QuantConfig(groups={"vision.block": "mxfp8"}),
+        {"groups": {"prefill": "nvfp4_mse"}},
+        {"groups": {"prefill": "nvfp4"}},
+        {"groups": {"prefill": "hifp8"}},
+        QuantConfig(default="mxfp8"),
+        QuantConfig(default="nvfp4"),
+    )
+    for bad_quantization in bad_cases:
+        with pytest.raises(ValueError):
+            resolve_model_quant_config(bad_quantization, device="npu:0")

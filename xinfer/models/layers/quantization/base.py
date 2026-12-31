@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import importlib
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -104,12 +104,33 @@ class QuantMethod:
 
     Attributes:
         name: method name used in ``QuantConfig`` and in the ``process_weights`` counts.
+        aliases: legacy or alternate names that resolve to this method.
     """
 
     name = "abstract"
+    aliases: tuple[str, ...] = ()
 
     def __init__(self):
         self._silu_and_mul = active_ops().silu_and_mul
+
+    @classmethod
+    def validate_options(cls, options: Any) -> dict[str, Any]:
+        """Validate and copy ``QuantConfig.options[cls.name]``."""
+        if options is None:
+            return {}
+        if not isinstance(options, Mapping):
+            raise ValueError(f"unsupported {cls.name} quantization options {options!r}")
+        return dict(options)
+
+    @classmethod
+    def check_platform(
+        cls,
+        platform_or_device: Any,
+        *,
+        options: Mapping[str, Any] | None = None,
+        numerics: str = "optimized",
+    ) -> None:
+        """Verify that ``platform_or_device`` supports this quantization method (base: all platforms)."""
 
     def supports(self, in_features: int, out_features: int) -> bool:
         """Whether this method can serve an ``in_features`` → ``out_features`` linear layer (base: always)."""
@@ -242,6 +263,11 @@ def quant_config(value, presets: Mapping[str, QuantConfig]) -> QuantConfig:
         return value
     if isinstance(value, str):
         if value not in presets:
+            if value not in METHODS and value in _MODULES:
+                importlib.import_module(f"xinfer.models.layers.quantization.{_MODULES[value]}")
+            canonical = METHODS[value].name if value in METHODS else None
+            if canonical is not None and canonical in presets:
+                return presets[canonical]
             raise ValueError(f"unknown quantization preset {value!r}; supported: {', '.join(presets)}")
         return presets[value]
     if isinstance(value, Mapping):
@@ -251,7 +277,55 @@ def quant_config(value, presets: Mapping[str, QuantConfig]) -> QuantConfig:
 
 METHODS: dict[str, type] = {"bf16": Unquantized}
 # Modules imported on first use of their methods; they add themselves to METHODS.
-_MODULES = {"mxfp8": "mxfp8", "nvfp4": "nvfp4", "nvfp4_mse": "nvfp4"}
+_MODULES = {
+    "mxfp8": "mxfp8",
+    "nvfp4": "nvfp4",
+    "nvfp4_mse": "nvfp4",
+    "hif8": "hif8",
+    "hifloat8": "hif8",
+}
+
+
+def merge_method_options(
+    raw_opts: Mapping[str, Any] | None,
+    canonical: str,
+    aliases: Iterable[str] = (),
+    *,
+    name: str | None = None,
+    validate: Callable[[Any], Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Merge method option mappings from ``raw_opts`` with canonical-name precedence, per option key.
+
+    Keys are applied in a fixed priority order independent of ``raw_opts`` insertion order: ``aliases``
+    (in tuple order), then ``name`` (defaulting to ``canonical``), and canonical ``canonical`` last.
+    Later keys override earlier ones per option key while disjoint keys from aliases act as defaults.
+    Missing and ``None`` entries are skipped. Neither ``raw_opts`` nor its nested mappings are mutated.
+
+    Args:
+        raw_opts: mapping from method or alias name to that method's option mapping.
+        canonical: canonical method name (``QuantMethod.name``); its options take highest precedence.
+        aliases: alias names for the same method, from lowest to higher precedence.
+        name: optional requested method name applied after ``aliases`` and before ``canonical``.
+        validate: optional per-entry validator (e.g. ``QuantMethod.validate_options``). When omitted,
+            each present non-None entry must be a ``Mapping`` or ``ValueError`` is raised.
+
+    Returns:
+        A new merged option dict.
+    """
+    merged: dict[str, Any] = {}
+    ordered_keys = dict.fromkeys((*aliases, canonical if name is None else name, canonical))
+    for key in ordered_keys:
+        if not raw_opts or key not in raw_opts:
+            continue
+        candidate = raw_opts[key]
+        if candidate is None:
+            continue
+        if validate is not None:
+            candidate = validate(candidate)
+        elif not isinstance(candidate, Mapping):
+            raise ValueError(f"unsupported {canonical} quantization options {candidate!r}")
+        merged.update(candidate)
+    return merged
 
 
 def make_method(name: str, config: QuantConfig | None = None) -> QuantMethod:
@@ -261,7 +335,8 @@ def make_method(name: str, config: QuantConfig | None = None) -> QuantMethod:
 
     Args:
         name: method name, a key of ``METHODS``.
-        config: supplies ``options[name]`` as constructor keyword arguments; None for no options.
+        config: supplies ``options[name]`` (merged with ``QuantMethod.aliases`` entries via
+            ``merge_method_options``) as constructor keyword arguments; None for no options.
 
     Returns:
         A new ``QuantMethod`` instance.
@@ -273,8 +348,16 @@ def make_method(name: str, config: QuantConfig | None = None) -> QuantMethod:
         importlib.import_module(f"xinfer.models.layers.quantization.{_MODULES[name]}")
     if name not in METHODS:
         raise KeyError(f"unknown quantization method {name!r}; known: {sorted(METHODS.keys() | _MODULES.keys())}")
-    options = dict((config.options if config else {}).get(name, {}))
-    return METHODS[name](**options)
+    method_cls = METHODS[name]
+    raw_opts = config.options if config else {}
+    options = merge_method_options(
+        raw_opts,
+        method_cls.name,
+        getattr(method_cls, "aliases", ()),
+        name=name,
+        validate=method_cls.validate_options,
+    )
+    return method_cls(**options)
 
 
 _active: contextvars.ContextVar[QuantConfig | None] = contextvars.ContextVar("xinfer_quant", default=None)
@@ -314,9 +397,10 @@ def process_weights(module: torch.nn.Module) -> dict[str, int]:
         Method name → number of layers processed.
     """
     counts: dict[str, int] = {}
-    for submodule in module.modules():
+    for name, submodule in module.named_modules():
         method = getattr(submodule, "quant", None)
         if isinstance(method, QuantMethod):
+            submodule._quant_prefix = name
             method.process_weights_after_loading(submodule)
             counts[method.name] = counts.get(method.name, 0) + 1
     return counts

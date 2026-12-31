@@ -259,7 +259,7 @@ def main(argv=None) -> None:
         max_running_requests=args.max_running_requests, max_queued_requests=args.max_queued_requests,
         per_robot_inflight=args.per_robot_inflight, cudagraphs=False if args.enforce_eager else None,
         frontends=args.frontends, frontend_workers=args.frontend_workers, shm_buffers=args.shm_buffers)
-    quantization = model_options.get("quantization", "bf16")
+    quantization = getattr(model, "quantization", model_options.get("quantization", "bf16"))
     tuned = {"auto": True, "none": None}[args.tuned] if args.tuned in ("auto", "none") else load_tuned(args.tuned)
     resolved = resolve(model, platform, model_name=args.model,
                        quantization=quantization if isinstance(quantization, str) else None,
