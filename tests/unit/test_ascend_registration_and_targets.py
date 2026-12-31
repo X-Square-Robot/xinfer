@@ -18,7 +18,7 @@ _MODELS_DIR = str(Path(__file__).resolve().parents[1] / "models")
 if _MODELS_DIR not in sys.path:
     sys.path.insert(0, _MODELS_DIR)
 
-from hifp8_checkpoint import write_prequantized_hifp8_checkpoint  # noqa: E402
+from hif8_checkpoint import write_prequantized_hif8_checkpoint  # noqa: E402
 from test_wall_oss_0_5_tiny import _write_tiny_ckpt  # noqa: E402
 
 BF16_MODULES = tuple(
@@ -70,17 +70,17 @@ def prequantized_05_dir(tmp_path_factory):
     src.mkdir()
     with ops.use_ops(ops.registry.build_table(resolve_platform("cpu"))):
         _write_tiny_ckpt(src, seed=0)
-    return src, write_prequantized_hifp8_checkpoint(
+    return src, write_prequantized_hif8_checkpoint(
         src,
-        base / "hifp8",
-        groups={"vision.blocks": "hifp8", "vision.merger": "hifp8", "prefill": "hifp8", "action": "hifp8"},
+        base / "hif8",
+        groups={"vision.blocks": "hif8", "vision.merger": "hif8", "prefill": "hif8", "action": "hif8"},
         quantize_attention=False,
         exclude_substrings=("model.embed_tokens.weight", "visual.patch_embed.proj.weight", "action_preprocessor."),
     )
 
 
 def test_wall05_prequantized_targets_and_reference_rejection(prequantized_05_dir, monkeypatch):
-    import xinfer.loader.hifp8 as loader_hf8
+    import xinfer.loader.hif8 as loader_hf8
 
     src, hf8_dir = prequantized_05_dir
     seen = []
@@ -92,7 +92,7 @@ def test_wall05_prequantized_targets_and_reference_rejection(prequantized_05_dir
 
     monkeypatch.setattr(loader_hf8, "prepare_prequantized_targets", spy_prep)
     table = ops.registry.build_table(resolve_platform("cpu"))
-    opts = {"options": {"hifp8": {"allow_cpu": True}}}
+    opts = {"options": {"hif8": {"allow_cpu": True}}}
 
     with ops.use_ops(table), pytest.raises(ValueError, match=r"requires numerics='optimized'"):
         WallOSS05.from_checkpoint(hf8_dir, device="cpu", numerics="reference",
@@ -102,10 +102,10 @@ def test_wall05_prequantized_targets_and_reference_rejection(prequantized_05_dir
     with ops.use_ops(table):
         model = WallOSS05.from_checkpoint(hf8_dir, device="cpu", numerics="optimized",
                                           processing={"prompt_bucket": 0}, quantization=opts)
-    expected = model.vision.hifp8_targets() | model.prefill_stack.hifp8_targets() | model.action.hifp8_targets()
-    assert model.quantization == "hifp8" and model.load_report.unused_keys == ()
+    expected = model.vision.hif8_targets() | model.prefill_stack.hif8_targets() | model.action.hif8_targets()
+    assert model.quantization == "hif8" and model.load_report.unused_keys == ()
     assert seen == [expected] and len(expected) == 26
-    assert (model.vision._blocks_quant.method.name, model.vision._merger_quant.method.name) == ("hifp8", "hifp8")
-    assert (model.prefill_stack._quant.method.name, model.action._quant.method.name) == ("hifp8", "hifp8")
-    assert json.loads((hf8_dir / "quantization_config.json").read_text())["quant_method"] == "hifp8"
+    assert (model.vision._blocks_quant.method.name, model.vision._merger_quant.method.name) == ("hif8", "hif8")
+    assert (model.prefill_stack._quant.method.name, model.action._quant.method.name) == ("hif8", "hif8")
+    assert json.loads((hf8_dir / "quantization_config.json").read_text())["quant_method"] == "hif8"
     assert (src / "model.safetensors").exists()

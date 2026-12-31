@@ -39,16 +39,16 @@ DTYPE = torch.bfloat16
 NUMERICS = ("optimized", "reference")
 QUANT_GROUPS = ("vision", "prefill")  # stages whose GEMMs may run quantized in mxfp8/nvfp4
 QUANT_GROUPS_ALL = ("vision", "prefill", "action")
-# Calibrated Per-Tensor Static HiFP8 preset: Prefill and Action enable HiFP8 Cube Attention
+# Calibrated Per-Tensor Static HiF8 preset: Prefill and Action enable HiF8 Cube Attention
 # (QK-Norm keeps softmax logits bounded), while Vision attention stays on BF16 FIA V5.
 QUANT_PRESETS = {
     "bf16": QuantConfig(),
     "mxfp8": QuantConfig(groups={group: "mxfp8" for group in QUANT_GROUPS}),
     # the Wall-X NVFP4 recipe: amax weight scales in the ViT, MSE weight scales with a global scale in the prompt stream
     "nvfp4": QuantConfig(groups={"vision": "nvfp4", "prefill": "nvfp4_mse"}),
-    "hifp8": QuantConfig(
-        groups={"vision": "hifp8", "prefill": "hifp8", "action": "hifp8"},
-        options={"hifp8": {"quantize_attention": True}},
+    "hif8": QuantConfig(
+        groups={"vision": "hif8", "prefill": "hif8", "action": "hif8"},
+        options={"hif8": {"quantize_attention": True}},
     ),
 }
 
@@ -136,7 +136,7 @@ class WallXQwen35(VLAModel, nn.Module):
         self._hf8_opts = dict(hf8_opts or {})
         if numerics not in NUMERICS:
             raise ValueError(f"numerics must be one of {NUMERICS}, got {numerics!r}")
-        if quant and numerics != "optimized" and "hifp8" not in quant.values():
+        if quant and numerics != "optimized" and "hif8" not in quant.values():
             raise ValueError("quantized GEMMs need numerics='optimized'")
         self.config, self.checkpoint, self.processing, self.numerics = config, checkpoint, processing, numerics
         g = self.geometry
@@ -210,9 +210,9 @@ class WallXQwen35(VLAModel, nn.Module):
         validate_quant_platform(quant, device, prequant_cfg=prequant_cfg, numerics=numerics)
 
         uses_hf8 = (
-            "hifp8" in quant.groups.values()
-            or quant.default == "hifp8"
-            or (prequant_cfg is not None and prequant_cfg.get("quant_method") == "hifp8")
+            "hif8" in quant.groups.values()
+            or quant.default == "hif8"
+            or (prequant_cfg is not None and prequant_cfg.get("quant_method") == "hif8")
         )
         if not uses_hf8:
             if (quant.default != "bf16" or quant.options or not set(quant.groups).issubset(QUANT_GROUPS)
@@ -224,11 +224,11 @@ class WallXQwen35(VLAModel, nn.Module):
         else:
             if (quant.default != "bf16"
                     or not set(quant.groups).issubset(QUANT_GROUPS_ALL)
-                    or not set(quant.groups.values()).issubset({"bf16", "hifp8"})
-                    or not set(quant.options).issubset({"hifp8"})):
+                    or not set(quant.groups.values()).issubset({"bf16", "hif8"})
+                    or not set(quant.options).issubset({"hif8"})):
                 raise ValueError(f"{cls.__name__} quantization {quantization!r} is not supported")
-            hf8_opts = validate_method_options("hifp8", quant.options.get("hifp8"))
-            quant = QuantConfig(default=quant.default, groups=dict(quant.groups), options={"hifp8": hf8_opts})
+            hf8_opts = validate_method_options("hif8", quant.options.get("hif8"))
+            quant = QuantConfig(default=quant.default, groups=dict(quant.groups), options={"hif8": hf8_opts})
             stages = {group: quant.method_for(group) for group in QUANT_GROUPS_ALL
                       if quant.method_for(group) != "bf16"}
 
@@ -246,7 +246,7 @@ class WallXQwen35(VLAModel, nn.Module):
             if "action" in ref_groups:
                 ref_groups["action_expert"] = ref_groups.pop("action")
             ref_hf8_opts = {**hf8_opts, "allow_cpu": True}
-            ref_opts = {**quant.options, "hifp8": ref_hf8_opts} if uses_hf8 else quant.options
+            ref_opts = {**quant.options, "hif8": ref_hf8_opts} if uses_hf8 else quant.options
             with use_quant(QuantConfig(groups=ref_groups, options=ref_opts)):
                 model = cls(config, Path(path), embedding_rows=rows, processing=processing, numerics=numerics,
                             quant=stages, hf8_opts=hf8_opts)
@@ -265,20 +265,20 @@ class WallXQwen35(VLAModel, nn.Module):
             quant if resolved_quant.quantization is resolved_quant.config else resolved_quant.quantization
         )
         mapping = model.checkpoint_mapping()
-        if prequant_cfg is not None and prequant_cfg.get("quant_method") == "hifp8":
-            from xinfer.loader.hifp8 import prepare_prequantized_targets
+        if prequant_cfg is not None and prequant_cfg.get("quant_method") == "hif8":
+            from xinfer.loader.hif8 import prepare_prequantized_targets
 
             if numerics == "optimized":
                 quantized_targets = (
-                    model.vision.hifp8_targets()
-                    | model.prefill_stack.hifp8_targets()
-                    | getattr(model.action, "hifp8_targets", lambda: set())()
+                    model.vision.hif8_targets()
+                    | model.prefill_stack.hif8_targets()
+                    | getattr(model.action, "hif8_targets", lambda: set())()
                 )
             else:
                 quantized_targets = {
                     f"{mod_name}.weight"
                     for mod_name, mod in model.named_modules()
-                    if isinstance(mod, Linear) and getattr(mod.quant, "name", None) == "hifp8"
+                    if isinstance(mod, Linear) and getattr(mod.quant, "name", None) == "hif8"
                 }
             mapping = prepare_prequantized_targets(
                 model, mapping, checkpoint, prequant_cfg, quantized_targets=quantized_targets
@@ -288,13 +288,13 @@ class WallXQwen35(VLAModel, nn.Module):
         if numerics == "optimized":
             if uses_hf8:
                 for stage in (model.vision, model.prefill_stack, model.action):
-                    if getattr(stage, "quant", None) == "hifp8" and not any(
+                    if getattr(stage, "quant", None) == "hif8" and not any(
                         name == "act_scale" or name.endswith(("_act_scale", ".act_scale"))
                         for name, _ in stage.named_buffers()
                     ):
                         raise ValueError(
-                            "Calibrated Per-Tensor Static HiFP8 requires calibrated 'act_scale' buffers; "
-                            "export a calibrated checkpoint with tools/quantize_hifp8.py"
+                            "Calibrated Per-Tensor Static HiF8 requires calibrated 'act_scale' buffers; "
+                            "export a calibrated checkpoint with tools/quantize_hif8.py"
                         )
             with use_ops(model._op_table):
                 model.action.prepare()
@@ -306,7 +306,7 @@ class WallXQwen35(VLAModel, nn.Module):
                 if uses_hf8:
                     missing = []
                     for mod_name, mod in model.named_modules():
-                        if isinstance(mod, Linear) and getattr(mod.quant, "name", None) == "hifp8":
+                        if isinstance(mod, Linear) and getattr(mod.quant, "name", None) == "hif8":
                             mod._quant_prefix = mod_name
                             try:
                                 mod.quant._act_scale(mod)
@@ -314,10 +314,10 @@ class WallXQwen35(VLAModel, nn.Module):
                                 missing.append(mod_name)
                     if missing:
                         raise ValueError(
-                            "Calibrated Per-Tensor Static HiFP8 requires calibrated 'act_scale' buffers for layers: "
+                            "Calibrated Per-Tensor Static HiF8 requires calibrated 'act_scale' buffers for layers: "
                             + ", ".join(missing[:8])
                             + (f" (and {len(missing) - 8} more)" if len(missing) > 8 else "")
-                            + "; export a calibrated checkpoint with tools/quantize_hifp8.py"
+                            + "; export a calibrated checkpoint with tools/quantize_hif8.py"
                         )
                 process_weights(model)
         return model

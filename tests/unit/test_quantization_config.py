@@ -1,4 +1,4 @@
-"""Unit tests for public quantization config decoupling, lazy loading, and Ascend-only HiFP8 guards."""
+"""Unit tests for public quantization config decoupling, lazy loading, and Ascend-only HiF8 guards."""
 
 from __future__ import annotations
 
@@ -49,8 +49,8 @@ def _platform(device_type: str, device: str, name: str | None = None) -> Platfor
     )
 
 
-def test_non_hifp8_flows_never_import_or_execute_hifp8_module(tmp_path):
-    """Importing entrypoints/models and resolving BF16/MXFP8/NVFP4/RPU-FP16 must never load hifp8 modules."""
+def test_non_hif8_flows_never_import_or_execute_hif8_module(tmp_path):
+    """Importing entrypoints/models and resolving BF16/MXFP8/NVFP4/RPU-FP16 must never load hif8 modules."""
     script = """
 import sys
 from pathlib import Path
@@ -112,8 +112,8 @@ assert isinstance(m_rpu, WallOSS10NanoRPU) and m_rpu.quantization == "fp16"
 with Policy("echo_model:EchoModel", str(ckpt), device="cpu", cudagraphs=False) as policy:
     assert list(policy.infer({"x": [1.0, 2.0]})["y"]) == [3.0, 5.0]
 
-assert "xinfer.models.layers.quantization.hifp8" not in sys.modules
-assert "xinfer.loader.hifp8" not in sys.modules
+assert "xinfer.models.layers.quantization.hif8" not in sys.modules
+assert "xinfer.loader.hif8" not in sys.modules
 """
     models_tests = ROOT / "tests" / "models"
     env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(ROOT), str(HERE), str(models_tests)]))
@@ -231,39 +231,39 @@ def test_load_quantization_config_boundary_and_error_cases(tmp_path):
 @pytest.mark.parametrize(
     ("quant_arg", "preq_arg"),
     [
-        ("hifp8", None),
+        ("hif8", None),
         ("hifloat8", None),
-        (QuantConfig(default="hifp8"), None),
+        (QuantConfig(default="hif8"), None),
         (QuantConfig(groups={"vision": "hifloat8"}), None),
-        (QuantConfig(options={"hifp8": {"quantize_attention": True}}), None),
-        ({"groups": {"prefill": "hifp8"}}, None),
+        (QuantConfig(options={"hif8": {"quantize_attention": True}}), None),
+        ({"groups": {"prefill": "hif8"}}, None),
         ({"options": {"hifloat8": {"quantize_attention": False}}}, None),
-        (None, {"quant_method": "hifp8"}),
+        (None, {"quant_method": "hif8"}),
     ],
 )
-def test_hifp8_ascend_platform_check_blocks_all_non_ascend_platforms(bad_target, quant_arg, preq_arg):
+def test_hif8_ascend_platform_check_blocks_all_non_ascend_platforms(bad_target, quant_arg, preq_arg):
     with pytest.raises(ValueError, match="Ascend-exclusive.*Ascend NPU"):
         validate_quant_platform(quant_arg, bad_target, prequant_cfg=preq_arg)
 
 
-def test_hifp8_ascend_platform_check_allow_cpu_and_ascend():
+def test_hif8_ascend_platform_check_allow_cpu_and_ascend():
     for non_cpu in (_platform("cuda", "cuda:0"), _platform("rpu", "rpu:0"), "cuda:0", "rpu:0"):
-        q = QuantConfig(groups={"vision": "hifp8"}, options={"hifp8": {"allow_cpu": True}})
+        q = QuantConfig(groups={"vision": "hif8"}, options={"hif8": {"allow_cpu": True}})
         with pytest.raises(ValueError, match="Ascend-exclusive.*Ascend NPU"):
             validate_quant_platform(q, non_cpu, numerics="reference")
 
     ascend = _platform("ascend", "npu:0", "ascend-950dt9582")
-    validate_quant_platform("hifp8", ascend)
+    validate_quant_platform("hif8", ascend)
     validate_quant_platform("hifloat8", "npu:0")
-    validate_quant_platform(None, ascend, prequant_cfg={"quant_method": "hifp8"})
+    validate_quant_platform(None, ascend, prequant_cfg={"quant_method": "hif8"})
     validate_quant_platform(
-        QuantConfig(groups={"vision": "hifp8"}, options={"hifp8": {"allow_cpu": True}}),
+        QuantConfig(groups={"vision": "hif8"}, options={"hif8": {"allow_cpu": True}}),
         _platform("cpu", "cpu", "cpu"),
     )
-    validate_quant_platform("hifp8", "cpu", numerics="reference")
+    validate_quant_platform("hif8", "cpu", numerics="reference")
 
 
-def test_policy_and_serve_fail_fast_on_hifp8_for_non_ascend_platforms(monkeypatch, tmp_path):
+def test_policy_and_serve_fail_fast_on_hif8_for_non_ascend_platforms(monkeypatch, tmp_path):
     """Policy and serve pass options through cleanly; Model.from_checkpoint rejects non-Ascend before weight loading."""
     import xinfer.loader as loader_pkg
     from xinfer.entrypoints import policy as policy_module
@@ -278,10 +278,10 @@ def test_policy_and_serve_fail_fast_on_hifp8_for_non_ascend_platforms(monkeypatc
     for mod in (loader_pkg, qwen35_module, oss05_model_module):
         monkeypatch.setattr(mod, "SafetensorsCheckpoint", forbidden_safetensors)
 
-    preq_dir = tmp_path / "hifp8_ckpt"
+    preq_dir = tmp_path / "hif8_ckpt"
     preq_dir.mkdir()
     (preq_dir / QUANT_CONFIG_FILE).write_text(
-        json.dumps({"schema_version": 1, "quant_method": "hifp8"}), encoding="utf-8"
+        json.dumps({"schema_version": 1, "quant_method": "hif8"}), encoding="utf-8"
     )
 
     for model_id in ("wall-oss-1.0-nano", "wall-oss-0.5"):
@@ -298,9 +298,9 @@ def test_policy_and_serve_fail_fast_on_hifp8_for_non_ascend_platforms(monkeypatc
                 else "Ascend-exclusive|Ascend NPU"
             )
             for kwargs in (
-                {"quantization": "hifp8"},
+                {"quantization": "hif8"},
                 {"quantization": "hifloat8"},
-                {"quantization_config": {"quant_method": "hifp8"}},
+                {"quantization_config": {"quant_method": "hif8"}},
             ):
                 with pytest.raises(ValueError, match=expected_err):
                     policy_module.Policy(model_id, str(tmp_path), **kwargs)
@@ -312,7 +312,7 @@ def test_policy_and_serve_fail_fast_on_hifp8_for_non_ascend_platforms(monkeypatc
         stage_graph=StageGraph(Stage("step", "step")),
         capabilities=lambda: Capabilities(batch_sizes={"step": (1,)}, num_steps=1),
         shape_buckets=lambda: {}, io_schema=lambda: None, input_processor=lambda: None, output_processor=lambda: None,
-        quantization="hifp8",
+        quantization="hif8",
     )
     received_opts, tuned_quantizations = [], []
 
@@ -335,19 +335,19 @@ def test_policy_and_serve_fail_fast_on_hifp8_for_non_ascend_platforms(monkeypatc
     )
     with policy_module.Policy("test", str(tmp_path), device="npu:0", quantization_config={"quant_method": "hifloat8"}):
         assert received_opts == [("npu:0", {"quantization_config": {"quant_method": "hifloat8"}})]
-        assert tuned_quantizations == ["hifp8"]
+        assert tuned_quantizations == ["hif8"]
 
     for model_id in ("wall-oss-1.0-nano", "wall-oss-0.5"):
         with pytest.raises(ValueError, match="Ascend-exclusive|Ascend NPU"):
             serve_module.main([
                 "--model", model_id, "--checkpoint", str(tmp_path),
-                "--device", "cpu", "--model-options", '{"quantization": "hifp8"}', "--dry-run",
+                "--device", "cpu", "--model-options", '{"quantization": "hif8"}', "--dry-run",
             ])
         with pytest.raises(ValueError, match="Ascend-exclusive|Ascend NPU"):
             serve_module.main(["--model", model_id, "--checkpoint", str(preq_dir), "--device", "cpu", "--dry-run"])
 
 
-def test_hifp8_optable_and_prequantized_tensor_device_guards():
+def test_hif8_optable_and_prequantized_tensor_device_guards():
     from xinfer.models.wall_oss_0_5.optimized import _StageQuant, resolve_model_quant_config
     from xinfer.models.wallx.qwen35 import WallXQwen35
     from xinfer.ops.registry import OpTable
@@ -355,33 +355,33 @@ def test_hifp8_optable_and_prequantized_tensor_device_guards():
     cpu_table = ops.registry.build_table(resolve_platform("cpu"))
     for bad_p in ("cuda-sm120", "rpu-tp8", "tpu-v5e", "gaudi-2", "asic-0"):
         with ops.use_ops(OpTable(bad_p, cpu_table._selections)), pytest.raises(ValueError, match="Ascend-exclusive"):
-            make_method("hifp8")
+            make_method("hif8")
 
     with ops.use_ops(cpu_table):
         for bad_opt in ("not-a-mapping", 123, ["bad"]):
             with pytest.raises(ValueError, match="unsupported mxfp8 quantization options"):
                 make_method("mxfp8", QuantConfig(default="mxfp8", options={"mxfp8": bad_opt}))
-            with pytest.raises(ValueError, match="unsupported hifp8 quantization options"):
-                make_method("hifp8", QuantConfig(default="hifp8", options={"hifp8": bad_opt}))
-            with pytest.raises(ValueError, match="unsupported hifp8 quantization options"):
+            with pytest.raises(ValueError, match="unsupported hif8 quantization options"):
+                make_method("hif8", QuantConfig(default="hif8", options={"hif8": bad_opt}))
+            with pytest.raises(ValueError, match="unsupported hif8 quantization options"):
                 validate_quant_platform(
-                    QuantConfig(default="hifp8", options={"hifp8": bad_opt}),
+                    QuantConfig(default="hif8", options={"hif8": bad_opt}),
                     _platform("ascend", "npu:0", "ascend-950dt9582"),
                 )
 
         dual_opts = QuantConfig(
-            default="hifloat8", options={"hifloat8": {"allow_cpu": False}, "hifp8": {"allow_cpu": True}},
+            default="hifloat8", options={"hifloat8": {"allow_cpu": False}, "hif8": {"allow_cpu": True}},
         )
         assert make_method("hifloat8", dual_opts).allow_cpu is True
         validate_quant_platform(dual_opts, _platform("cpu", "cpu", "cpu"))
 
-    for bad_q in (QuantConfig(default="hifp8"), {"groups": {"vision": "mxfp8", "action": "hifp8"}}):
+    for bad_q in (QuantConfig(default="hif8"), {"groups": {"vision": "mxfp8", "action": "hif8"}}):
         with pytest.raises(ValueError, match="Ascend-exclusive"):
             WallXQwen35.from_checkpoint("unused", device="cuda:0", quantization=bad_q)
         with pytest.raises(ValueError, match="Ascend-exclusive"):
             resolve_model_quant_config(bad_q, device="cuda:0")
 
-    with ops.use_ops(cpu_table), use_quant(QuantConfig(default="hifp8")):
+    with ops.use_ops(cpu_table), use_quant(QuantConfig(default="hif8")):
         lin = Linear(32, 16, bias=False).to("meta")
         del lin._parameters["weight"]
         lin.register_buffer("weight_q", torch.zeros((16, 32), dtype=torch.uint8))
@@ -393,7 +393,7 @@ def test_hifp8_optable_and_prequantized_tensor_device_guards():
         sq_pg = ParamGroup()
         sq_pg.register_buffer("w_q", torch.zeros((16, 32), dtype=torch.uint8))
         sq_pg.register_buffer("w_scales", torch.ones((1,), dtype=torch.float32))
-        sq = _StageQuant(cpu_table, make_method("hifp8"))
+        sq = _StageQuant(cpu_table, make_method("hif8"))
         with pytest.raises(RuntimeError, match="Ascend-exclusive"):
             sq.quantize_weight(sq_pg, "w")
 
@@ -401,7 +401,7 @@ def test_hifp8_optable_and_prequantized_tensor_device_guards():
     pg.register_buffer("w_q", torch.zeros((16, 32), dtype=torch.uint8))
     pg.register_buffer("w_scales", torch.ones((1,), dtype=torch.float32))
     with pytest.raises(RuntimeError, match="Ascend-exclusive"):
-        pg.quantize("hifp8", cpu_table, "w", allow_cpu=False)
+        pg.quantize("hif8", cpu_table, "w", allow_cpu=False)
 
 
 def test_single_read_centralized_quant_config_across_models_policy_and_serve(monkeypatch, tmp_path):
@@ -419,7 +419,7 @@ def test_single_read_centralized_quant_config_across_models_policy_and_serve(mon
     from test_wall_oss_0_5_tiny import _write_tiny_ckpt
     from wall_oss_1_0_nano_checkpoint import write_checkpoint
 
-    def _export_tiny_hifp8(src_dir: Path, dst_dir: Path, *, groups: dict[str, str], quantize_attention: bool) -> Path:
+    def _export_tiny_hif8(src_dir: Path, dst_dir: Path, *, groups: dict[str, str], quantize_attention: bool) -> Path:
         dst_dir.mkdir(parents=True, exist_ok=True)
         for p in src_dir.iterdir():
             if p.is_file() and p.name != "model.safetensors":
@@ -444,7 +444,7 @@ def test_single_read_centralized_quant_config_across_models_policy_and_serve(mon
                 tensors[k] = t
         save_file(tensors, str(dst_dir / "model.safetensors"))
         (dst_dir / QUANT_CONFIG_FILE).write_text(json.dumps({
-            "schema_version": 1, "quant_method": "hifp8", "strategy": "calibrated_per_tensor_static",
+            "schema_version": 1, "quant_method": "hif8", "strategy": "calibrated_per_tensor_static",
             "quantize_attention": quantize_attention, "groups": groups, "quantized_keys": quantized_keys,
         }), encoding="utf-8")
         return dst_dir
@@ -464,13 +464,13 @@ def test_single_read_centralized_quant_config_across_models_policy_and_serve(mon
             nano_raw.setdefault(name, torch.randn(shape) * 0.02)
     save_file(nano_raw, str(nano_bf16 / "model.safetensors"))
 
-    nano_hf8 = _export_tiny_hifp8(
+    nano_hf8 = _export_tiny_hif8(
         nano_bf16, tmp_path / "nano_hf8",
-        groups={"vision": "hifloat8", "prefill": "hifp8", "action": "hifp8"}, quantize_attention=True,
+        groups={"vision": "hifloat8", "prefill": "hif8", "action": "hif8"}, quantize_attention=True,
     )
-    oss05_hf8 = _export_tiny_hifp8(
+    oss05_hf8 = _export_tiny_hif8(
         oss05_bf16, tmp_path / "oss05_hf8",
-        groups={"vision.blocks": "hifp8", "vision.merger": "hifp8", "prefill": "hifp8", "action": "hifp8"},
+        groups={"vision.blocks": "hif8", "vision.merger": "hif8", "prefill": "hif8", "action": "hif8"},
         quantize_attention=False,
     )
     ext_nano_cfg = tmp_path / "external_nano_quant.json"
@@ -494,7 +494,7 @@ def test_single_read_centralized_quant_config_across_models_policy_and_serve(mon
         )[1],
     )
 
-    allow_cpu_q = {"options": {"hifp8": {"allow_cpu": True}}}
+    allow_cpu_q = {"options": {"hif8": {"allow_cpu": True}}}
     for call_kwargs, expected_file in (
         ({"quantization": allow_cpu_q}, QUANT_CONFIG_FILE),
         ({"quantization": allow_cpu_q, "quantization_config": str(ext_oss05_cfg)}, ext_oss05_cfg.name),
@@ -503,7 +503,7 @@ def test_single_read_centralized_quant_config_across_models_policy_and_serve(mon
         json_reads.clear()
         with ops.use_ops(cpu_table):
             m05 = WallOSS05.from_checkpoint(oss05_hf8, device="cpu", processing={"prompt_bucket": 0}, **call_kwargs)
-        assert len(load_calls) == 1 and json_reads == [expected_file] and m05.quantization == "hifp8"
+        assert len(load_calls) == 1 and json_reads == [expected_file] and m05.quantization == "hif8"
 
     for call_kwargs, expected_file in (
         ({"quantization": allow_cpu_q}, QUANT_CONFIG_FILE),
@@ -513,7 +513,7 @@ def test_single_read_centralized_quant_config_across_models_policy_and_serve(mon
         json_reads.clear()
         with ops.use_ops(cpu_table):
             mn = WallOSS10Nano.from_checkpoint(nano_hf8, device="cpu", **call_kwargs)
-        assert len(load_calls) == 1 and json_reads == [expected_file] and mn.quantization == "hifp8"
+        assert len(load_calls) == 1 and json_reads == [expected_file] and mn.quantization == "hif8"
 
     tuned_seen: list[str | None] = []
     monkeypatch.setattr(
@@ -531,8 +531,8 @@ def test_single_read_centralized_quant_config_across_models_policy_and_serve(mon
         "wall-oss-1.0-nano", str(nano_hf8), device="cpu", cudagraphs=False,
         numerics="reference", quantization_config=str(ext_nano_cfg),
     ) as pol:
-        assert pol.model.quantization == "hifp8"
-    assert len(load_calls) == 1 and json_reads == [ext_nano_cfg.name] and tuned_seen == ["hifp8"]
+        assert pol.model.quantization == "hif8"
+    assert len(load_calls) == 1 and json_reads == [ext_nano_cfg.name] and tuned_seen == ["hif8"]
 
     load_calls.clear()
     json_reads.clear()
@@ -542,7 +542,7 @@ def test_single_read_centralized_quant_config_across_models_policy_and_serve(mon
         "--model-options", json.dumps({"numerics": "reference", "quantization_config": str(ext_nano_cfg)}),
         "--resolved-config", str(tmp_path / "serve_resolved.json"), "--dry-run",
     ])
-    assert len(load_calls) == 1 and json_reads == [ext_nano_cfg.name] and tuned_seen == ["hifp8"]
+    assert len(load_calls) == 1 and json_reads == [ext_nano_cfg.name] and tuned_seen == ["hif8"]
 
     load_calls.clear()
     json_reads.clear()
@@ -565,7 +565,7 @@ def test_resolve_quant_config_effective_quantization_and_conflict_matrix(tmp_pat
     assert resolve_quant_config(tmp_path, {}, QUANT_PRESETS).quantization == "bf16"
 
     r_alias = resolve_quant_config(tmp_path, "hifloat8", QUANT_PRESETS)
-    assert r_alias.quantization == "hifp8" and r_alias.config == QUANT_PRESETS["hifp8"]
+    assert r_alias.quantization == "hif8" and r_alias.config == QUANT_PRESETS["hif8"]
     assert resolve_quant_config(
         tmp_path, QuantConfig(groups={"vision": "mxfp8", "prefill": "mxfp8"}), QUANT_PRESETS
     ).quantization == "mxfp8"
@@ -588,21 +588,21 @@ def test_resolve_quant_config_effective_quantization_and_conflict_matrix(tmp_pat
         resolve_platform("cpu"), r_custom.quantization,
     )["quantization"] == "custom"
 
-    for bad_type in (123, ["hifp8"], 3.14):
+    for bad_type in (123, ["hif8"], 3.14):
         with pytest.raises(TypeError, match="quantization must be"):
             resolve_quant_config(tmp_path, bad_type, QUANT_PRESETS)
     with pytest.raises(ValueError, match="unknown quantization preset"):
         resolve_quant_config(tmp_path, "int2_unknown", QUANT_PRESETS)
 
     r_empty_hf8 = resolve_model_quant_config(
-        None, device="npu:0", quantization_config={"schema_version": 1, "quant_method": "hifp8", "groups": {}},
+        None, device="npu:0", quantization_config={"schema_version": 1, "quant_method": "hif8", "groups": {}},
     )
-    assert r_empty_hf8.quantization == "hifp8" and r_empty_hf8.config.groups == {}
+    assert r_empty_hf8.quantization == "hif8" and r_empty_hf8.config.groups == {}
 
     preq_dir = tmp_path / "preq"
     preq_dir.mkdir()
     (preq_dir / QUANT_CONFIG_FILE).write_text(
-        json.dumps({"schema_version": 1, "quant_method": "hifp8", "groups": ["vision", "prefill"]}), encoding="utf-8"
+        json.dumps({"schema_version": 1, "quant_method": "hif8", "groups": ["vision", "prefill"]}), encoding="utf-8"
     )
     for conflicting in ("bf16", "mxfp8", "nvfp4", {"default": "mxfp8"}, {"groups": {"vision": "bf16"}},
                         {"groups": {"action": "mxfp8"}}):
@@ -615,3 +615,26 @@ def test_resolve_quant_config_effective_quantization_and_conflict_matrix(tmp_pat
         )
     with pytest.raises(ValueError, match="WALL-OSS-1.0-Nano accepts only FP16"):
         WallOSS10Nano.from_checkpoint(tmp_path, device="rpu:0", quantization="int8", allow_candidate=True)
+
+
+def test_legacy_hifp8_is_rejected(tmp_path):
+    """Only 'hif8' (canonical) and 'hifloat8' (alias) are accepted; 'hifp8' is rejected everywhere."""
+    from xinfer.models.wall_oss_0_5.optimized import QUANT_PRESETS as OSS05_PRESETS
+    from xinfer.models.wallx.qwen35 import QUANT_PRESETS as NANO_PRESETS
+
+    for presets in (OSS05_PRESETS, NANO_PRESETS):
+        assert resolve_quant_config(tmp_path, "hif8", presets).quantization == "hif8"
+        assert resolve_quant_config(tmp_path, "hifloat8", presets).quantization == "hif8"
+        with pytest.raises(ValueError, match="unknown quantization preset 'hifp8'"):
+            resolve_quant_config(tmp_path, "hifp8", presets)
+        with pytest.raises(ValueError, match="unsupported checkpoint quantization_config"):
+            resolve_quant_config(
+                tmp_path,
+                None,
+                presets,
+                quantization_config={"schema_version": 1, "quant_method": "hifp8", "groups": {}},
+            )
+
+    with pytest.raises(KeyError, match="unknown quantization method 'hifp8'"):
+        make_method("hifp8")
+

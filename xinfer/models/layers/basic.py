@@ -39,26 +39,26 @@ class ParamGroup(nn.Module):
 
     def quantize(self, quant: str, ops, *names: str, allow_cpu: bool = False) -> None:
         """Replace the loaded BF16 ``[N, K]`` weights ``names`` by their ``quant`` form (``quantized``): MXFP8
-        ``(q, scales)`` (1x128 scales along K), HiFP8 ``(q, scales)`` (per-tensor ``[1]``), or NVFP4
+        ``(q, scales)`` (1x128 scales along K), HiF8 ``(q, scales)`` (per-tensor ``[1]``), or NVFP4
         ``(q, scales, global_scale)``, the global scale ``amax / (448 · 6)`` with MSE block scales
         (``"nvfp4_mse"``), else 1."""
         for name in names:
             if getattr(self, name, None) is None and hasattr(self, f"{name}_q"):
-                if quant in ("hifp8", "hifloat8"):
+                if quant in ("hif8", "hifloat8"):
                     q_dev = getattr(self, f"{name}_q").device
                     if q_dev.type != "npu" and not (q_dev.type == "cpu" and allow_cpu):
                         raise RuntimeError(
-                            f"HiFP8 quantization is Ascend-exclusive and requires an NPU device, got {q_dev}"
+                            f"HiF8 quantization is Ascend-exclusive and requires an NPU device, got {q_dev}"
                         )
                 continue
             weight = getattr(self, name)
             delattr(self, name)
             if quant == "mxfp8":
                 q, scales = ops.mxfp8_quantize(weight)
-            elif quant in ("hifp8", "hifloat8"):
+            elif quant in ("hif8", "hifloat8"):
                 if weight.device.type != "npu" and not (weight.device.type == "cpu" and allow_cpu):
                     raise RuntimeError(
-                        f"HiFP8 quantization is Ascend-exclusive and requires an NPU device, got {weight.device}"
+                        f"HiF8 quantization is Ascend-exclusive and requires an NPU device, got {weight.device}"
                     )
                 q, scales = ops.hifloat8_quantize(weight, per_tensor=True)
             else:

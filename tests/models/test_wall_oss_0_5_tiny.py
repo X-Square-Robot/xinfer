@@ -25,7 +25,7 @@ from xinfer.engine.executor import run_stage
 from xinfer.models.interface import DeviceImage, PreparedRequest
 from xinfer.platforms import resolve_platform
 
-from hifp8_checkpoint import write_prequantized_hifp8_checkpoint
+from hif8_checkpoint import write_prequantized_hif8_checkpoint
 
 DOF = {
     "follow_left_ee_cartesian_pos_relative": 3, "follow_left_ee_rotation_6D_relative": 6,
@@ -503,8 +503,8 @@ def test_hf_layout_pads_vit_mlp(tmp_path):
 
 
 @pytest.mark.parametrize("device,quant", [
-    ("cuda", "mxfp8"), ("cuda:0", "hifp8"), ("rpu", "mxfp8"), ("rpu:0", "hifp8"),
-    ("cpu", "mxfp8"), ("cpu", "hifp8"), ("cpu", "hifloat8"),
+    ("cuda", "mxfp8"), ("cuda:0", "hif8"), ("rpu", "mxfp8"), ("rpu:0", "hif8"),
+    ("cpu", "mxfp8"), ("cpu", "hif8"), ("cpu", "hifloat8"),
 ])
 def test_quantization_is_strictly_gated_to_ascend(tiny, device, quant):
     from xinfer.models.wall_oss_0_5.model import WallOSS05
@@ -692,13 +692,13 @@ def test_wall_oss_0_5_rejects_missing_mismatched_or_fallback_normalizers(tmp_pat
             processing.WallOSS05InputProcessor(tmp_path, cfg)
 
 
-def test_hifp8_quantization_config_and_prequantized_static_checkpoint(tiny, tmp_path):
+def test_hif8_quantization_config_and_prequantized_static_checkpoint(tiny, tmp_path):
     from xinfer.models.layers.quantization import QuantConfig
     from xinfer.models.wall_oss_0_5.model import WallOSS05
 
-    write_prequantized_hifp8_checkpoint(
+    write_prequantized_hif8_checkpoint(
         tiny.root, tmp_path,
-        groups={"vision.blocks": "hifp8", "vision.merger": "hifp8", "prefill": "hifp8", "action": "hifp8"},
+        groups={"vision.blocks": "hif8", "vision.merger": "hif8", "prefill": "hif8", "action": "hif8"},
         quantize_attention=False,
         exclude_substrings=("model.embed_tokens.weight", "visual.patch_embed.proj.weight", "action_preprocessor."),
         include_quantized_keys=False,
@@ -707,8 +707,8 @@ def test_hifp8_quantization_config_and_prequantized_static_checkpoint(tiny, tmp_
     platform = resolve_platform("cpu")
     table = ops.registry.build_table(platform)
     user_q = QuantConfig(
-        groups={"vision.blocks": "hifp8", "vision.merger": "hifp8", "prefill": "hifp8", "action": "hifp8"},
-        options={"hifp8": {"allow_cpu": True}},
+        groups={"vision.blocks": "hif8", "vision.merger": "hif8", "prefill": "hif8", "action": "hif8"},
+        options={"hif8": {"allow_cpu": True}},
     )
     with ops.use_ops(table):
         model = WallOSS05.from_checkpoint(
@@ -718,7 +718,7 @@ def test_hifp8_quantization_config_and_prequantized_static_checkpoint(tiny, tmp_
             quantization=user_q,
         )
     assert model.load_report.unused_keys == ()
-    assert model.quantization == "hifp8"
+    assert model.quantization == "hif8"
     assert hasattr(model.action.layers[0], "o_q") and not hasattr(model.action.layers[0], "o_t_q")
     assert hasattr(model.action.layers[0], "o_act_scale")
     out = Engine(model, platform).run(_request(tiny, delay=3, rtc_rows=15, seed=5))["predict_action"]

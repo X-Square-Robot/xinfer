@@ -281,8 +281,8 @@ _MODULES = {
     "mxfp8": "mxfp8",
     "nvfp4": "nvfp4",
     "nvfp4_mse": "nvfp4",
-    "hifp8": "hifp8",
-    "hifloat8": "hifp8",
+    "hif8": "hif8",
+    "hifloat8": "hif8",
 }
 
 

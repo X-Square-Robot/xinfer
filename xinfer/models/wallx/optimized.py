@@ -60,11 +60,11 @@ PREFILL_STAGE_OPS_HIFLOAT8 = ("zero_centered_rms_norm", "add_zero_centered_rms_n
                               "hifloat8_gemm_glu_quantize", "hifloat8_qkv_norm_rope_kvcache",
                               "hifloat8_qkv_norm_rope_prefill_hf8", "hifloat8_quant_prefill_kv",
                               "hifloat8_cube_prefill_causal")
-QUANT_METHODS = ("mxfp8", "nvfp4", "nvfp4_mse", "hifp8")  # the GEMM formats of a stage; None: BF16
+QUANT_METHODS = ("mxfp8", "nvfp4", "nvfp4_mse", "hif8")  # the GEMM formats of a stage; None: BF16
 
 
 class _FormatStage(nn.Module):
-    """A stage whose GEMMs run in one format: BF16 (``quant`` None), MXFP8, NVFP4, or HiFP8."""
+    """A stage whose GEMMs run in one format: BF16 (``quant`` None), MXFP8, NVFP4, or HiF8."""
 
     def __init__(self, quant: str | None, *, hf8_opts: dict | None = None):
         super().__init__()
@@ -76,7 +76,7 @@ class _FormatStage(nn.Module):
         self.fmt = (
             None if quant is None
             else "mxfp8" if quant == "mxfp8"
-            else "hifloat8" if quant == "hifp8"
+            else "hifloat8" if quant == "hif8"
             else "nvfp4"
         )
         opts = dict(hf8_opts or {}) if self.fmt == "hifloat8" else {}
@@ -111,7 +111,7 @@ class _FormatStage(nn.Module):
             if name == "qkv_z" and hasattr(group, "ba"):
                 return {pt_key: True}
             raise ValueError(
-                f"Calibrated Per-Tensor Static HiFP8 requires calibrated '{name}_act_scale' buffers"
+                f"Calibrated Per-Tensor Static HiF8 requires calibrated '{name}_act_scale' buffers"
             )
         return {key: scale, pt_key: True}
 
@@ -213,7 +213,7 @@ class OptimizedVision(_FormatStage):
                 x = self._gemm(hidden, block, "fc2_weight", block.fc2_bias, residual=x)
         m = self.merger
         merged = ops.layer_norm_cast(x, m.norm_weight, m.norm_bias, c.eps).reshape(-1, self.merge_width)
-        if self.fmt in ("nvfp4", "hifloat8"):  # the merger's GEMMs are NVFP4 / HiFP8, else BF16
+        if self.fmt in ("nvfp4", "hifloat8"):  # the merger's GEMMs are NVFP4 / HiF8, else BF16
             in_kw = self._scale_kw(m, "fc1_weight")
             out_kw = self._scale_kw(m, "fc2_weight", key="out_scale")
             hidden = self._op("gemm_epilogue")(
@@ -231,7 +231,7 @@ class OptimizedVision(_FormatStage):
         qkv = self._op("qkv_rope_epilogue")(normed, w, b, cos, sin, heads, d)
         return qkv.view(n, 3, heads, d).unbind(1)
 
-    def hifp8_targets(self, prefix: str = "vision") -> set[str]:
+    def hif8_targets(self, prefix: str = "vision") -> set[str]:
         if self.fmt != "hifloat8":
             return set()
         targets = {
@@ -243,7 +243,7 @@ class OptimizedVision(_FormatStage):
         return targets
 
     def quantize_weights(self) -> None:
-        """After loading: the blocks' GEMM weights to the stage's format, and in NVFP4 / HiFP8 the merger's too."""
+        """After loading: the blocks' GEMM weights to the stage's format, and in NVFP4 / HiF8 the merger's too."""
         kw = dict(allow_cpu=self.allow_cpu) if self.fmt == "hifloat8" else {}
         for block in self.blocks:
             block.quantize(self.quant, self.ops, "qkv_weight", "proj_weight", "fc1_weight", "fc2_weight", **kw)
@@ -494,7 +494,7 @@ class OptimizedPrefill(_FormatStage):
             "down",
         )
 
-    def hifp8_targets(self, prefix: str = "prefill_stack") -> set[str]:
+    def hif8_targets(self, prefix: str = "prefill_stack") -> set[str]:
         if self.fmt != "hifloat8":
             return set()
         targets: set[str] = set()

@@ -427,9 +427,9 @@ def qkv_norm_rope_kvcache(
     emit_q_gate: bool = True,
     q_gate_interleaved: bool = False,
 ):
-    """HiFP8 QKV GEMM + zero-centered Q/K RMSNorm + partial RoPE + BF16 KV-cache write (no attention).
+    """HiF8 QKV GEMM + zero-centered Q/K RMSNorm + partial RoPE + BF16 KV-cache write (no attention).
 
-    ``x`` and ``weight`` are HiFP8 ``(uint8, scale)`` pairs. Writes ``[start, start + M)`` of ``k_cache``
+    ``x`` and ``weight`` are HiF8 ``(uint8, scale)`` pairs. Writes ``[start, start + M)`` of ``k_cache``
     and ``v_cache`` (``[KV, rows, D]`` BF16) and returns ``(q[1, H, M, D], gate[M, G])`` (or ``(None, None)``
     when ``emit_q_gate`` is False).
     """
@@ -505,7 +505,7 @@ def qkv_norm_rope_kvcache_hf8(
     rotary_dim: int,
     eps: float,
 ):
-    """Reference HiFP8 Q/K/V epilogue appending quantized K/V into HiFP8 caches and emitting per-row Q."""
+    """Reference HiF8 Q/K/V epilogue appending quantized K/V into HiF8 caches and emitting per-row Q."""
     m = x[0].numel() // x[0].shape[-1]
     rot_half = int(rotary_dim) // 2
     start_int = int(start)
@@ -747,7 +747,7 @@ def qkv_norm_rope_prefill_hf8(
     rotary_dim: int,
     eps: float,
 ):
-    """Reference fused HiFP8 prefill QKV epilogue emitting per-row HiFP8 Q and writing BF16 KV cache."""
+    """Reference fused HiF8 prefill QKV epilogue emitting per-row HiF8 Q and writing BF16 KV cache."""
     q_bnsd, gate_out = qkv_norm_rope_kvcache(
         x, weight, q_norm, k_norm, cos, sin, k_bnsd, v_bnsd, 0, num_heads, kv_heads,
         head_dim, rotary_dim, eps, emit_q_gate=True, q_gate_interleaved=True,
@@ -771,7 +771,7 @@ def cube_prefill_causal(
     q_scale: torch.Tensor | float | None = None,
     p_scale: torch.Tensor | float | None = None,
 ) -> torch.Tensor:
-    """Reference HiFP8 Cube causal prefill attention contract (independently profiled operator)."""
+    """Reference HiF8 Cube causal prefill attention contract (independently profiled operator)."""
     h, s, d = q_bnsd_hf8.shape
     kv = k_bnsd_hf8.shape[0]
     dev = q_bnsd_hf8.device
@@ -815,7 +815,7 @@ def cube_action_splitkv(
     emit_hf8: bool = False,
     out_scale: torch.Tensor | float | None = None,
 ):
-    """Reference HiFP8 Cube action split-KV attention contract (independently profiled operator)."""
+    """Reference HiF8 Cube action split-KV attention contract (independently profiled operator)."""
     q4 = q_bnsd_hf8.unsqueeze(0) if q_bnsd_hf8.ndim == 3 else q_bnsd_hf8
     k4 = k_cache_hf8.unsqueeze(0) if k_cache_hf8.ndim == 3 else k_cache_hf8
     v4 = v_cache_hf8.unsqueeze(0) if v_cache_hf8.ndim == 3 else v_cache_hf8

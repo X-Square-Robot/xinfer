@@ -166,18 +166,18 @@ class WallOSS10Nano(WallXQwen35):
                 action=self.action.stage_ops,
             )
         else:
-            if self._quant_groups.get("vision") == "hifp8":
+            if self._quant_groups.get("vision") == "hif8":
                 stage_ops["vision"] = (
                     "layer_norm", "hifloat8_quantize", "hifloat8_gemm", "rotary_embedding",
                     "varlen_attention", "gelu_tanh", "gelu", "linear",
                 )
-            if self._quant_groups.get("prefill") == "hifp8":
+            if self._quant_groups.get("prefill") == "hif8":
                 stage_ops["prefill"] = (
                     "hifloat8_quantize", "hifloat8_silu_mul_quantize", "hifloat8_gemm", "hifloat8_gemm_silu_mul",
                     "hifloat8_gemm_residual", "rms_norm", "causal_conv1d", "chunk_gated_delta_rule", "gated_rms_norm",
                     "rotary_embedding", "causal_attention", "linear",
                 )
-            if self._quant_groups.get("action") == "hifp8":
+            if self._quant_groups.get("action") == "hif8":
                 stage_ops["action"] = (
                     "hifloat8_quantize", "hifloat8_silu_mul_quantize", "hifloat8_gemm", "hifloat8_gemm_silu_mul",
                     "hifloat8_gemm_residual", "ada_rms_norm", "rms_norm", "rotary_embedding", "masked_joint_attention",

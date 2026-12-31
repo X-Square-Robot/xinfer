@@ -40,7 +40,7 @@ OPTIMIZED_STAGE_OPS = {
                "modulated_rms_norm", "gated_residual_modulated_rms_norm", "identity_layer_norms_", "flow_input_embed",
                "flow_velocity_euler"),
 }
-ACTION_STAGE_OPS_HIFP8 = (
+ACTION_STAGE_OPS_HIF8 = (
     "hifloat8_quantize", "hifloat8_gemm_epilogue", "hifloat8_gemm_glu_quantize",
     "hifloat8_qkv_norm_rope_kvcache", "hifloat8_quant_prompt_kv",
     "hifloat8_qkv_norm_rope_kvcache_hf8", "hifloat8_cube_action_splitkv",
@@ -70,14 +70,14 @@ class OptimizedAction(nn.Module):
         super().__init__()
         if quant is not None:
             quant = canonical_method_name(quant)
-        if quant not in (None, "hifp8"):
-            raise ValueError(f"OptimizedAction: quant must be None or 'hifp8', got {quant!r}")
+        if quant not in (None, "hif8"):
+            raise ValueError(f"OptimizedAction: quant must be None or 'hif8', got {quant!r}")
         self.quant = quant
-        opts = dict(hf8_opts or {}) if self.quant == "hifp8" else {}
+        opts = dict(hf8_opts or {}) if self.quant == "hif8" else {}
         self.quantize_attention = bool(opts.get("quantize_attention", False))
         self.allow_cpu = bool(opts.get("allow_cpu", False))
-        if self.quant == "hifp8":
-            stage_ops = ACTION_STAGE_OPS_HIFP8
+        if self.quant == "hif8":
+            stage_ops = ACTION_STAGE_OPS_HIF8
             if self.quantize_attention:
                 stage_ops = tuple(
                     "hifloat8_gated_kvcache_attention" if op == "gated_kvcache_attention" else op
@@ -92,7 +92,7 @@ class OptimizedAction(nn.Module):
         heads, kv, d = m.num_attention_heads, m.num_key_value_heads, m.head_dim
         self.layers = nn.ModuleList()
         for kind in m.layer_types:
-            if self.quant == "hifp8":
+            if self.quant == "hif8":
                 shapes = dict(gate_up=(2 * i, a), down=(a, i))
                 if kind == "full_attention":  # qkv rows [q | k | v | gate]
                     shapes.update(qkv=((2 * heads + 2 * kv) * d, a), q_norm=(d,), k_norm=(d,), o=(a, heads * d))
@@ -109,17 +109,17 @@ class OptimizedAction(nn.Module):
         self.host_steps: list[float] = []
 
     def _scale_kw(self, group: nn.Module, name: str) -> dict:
-        if self.quant != "hifp8":
+        if self.quant != "hif8":
             return {}
         scale = getattr(group, f"{name}_act_scale", None)
         if scale is None:
             raise ValueError(
-                f"Calibrated Per-Tensor Static HiFP8 requires calibrated '{name}_act_scale' buffers"
+                f"Calibrated Per-Tensor Static HiF8 requires calibrated '{name}_act_scale' buffers"
             )
         return {"scale": scale, "per_tensor": True}
 
-    def hifp8_targets(self, prefix: str = "action") -> set[str]:
-        if self.quant != "hifp8":
+    def hif8_targets(self, prefix: str = "action") -> set[str]:
+        if self.quant != "hif8":
             return set()
         targets: set[str] = set()
         for i, kind in enumerate(self.config.model.layer_types):
@@ -128,8 +128,8 @@ class OptimizedAction(nn.Module):
         return targets
 
     def quantize_weights(self) -> None:
-        """After loading, quantize action weights to per-tensor HiFP8."""
-        if self.quant != "hifp8":
+        """After loading, quantize action weights to per-tensor HiF8."""
+        if self.quant != "hif8":
             return
         for kind, layer in zip(self.config.model.layer_types, self.layers):
             names = ("qkv", "o", "gate_up", "down") if kind == "full_attention" else ("gate_up", "down")
@@ -172,7 +172,7 @@ class OptimizedAction(nn.Module):
             z = torch.where((torch.arange(rows, device=noise.device) < pinned)[None, :, None], prefix, noise)
         full = m.full_attention_layers
         use_hf8_kvcache = (
-            self.quant == "hifp8"
+            self.quant == "hif8"
             and self.quantize_attention
             and heads == 8 and kv_heads == 2 and d == 256 and m.rotary_dim == 64
             and 0 < rows and p + rows <= 4096
@@ -216,7 +216,7 @@ class OptimizedAction(nn.Module):
             for i, layer in enumerate(self.layers):
                 if i in full:
                     slot = full.index(i)
-                    if self.quant == "hifp8":
+                    if self.quant == "hif8":
                         qkv_w = layer.quantized("qkv")
                         qkv_kw = self._scale_kw(layer, "qkv")
                         if branch is None:
@@ -278,7 +278,7 @@ class OptimizedAction(nn.Module):
                                                             packed[None, :, heads * d:], flash_mask=flash_mask,
                                                             scale=d ** -0.5)
                         mixed = ops.gemm_epilogue(o[0], layer.o_t.t())[None]
-                    if self.quant == "hifp8":
+                    if self.quant == "hif8":
                         nq, gate, h = ops.hifloat8_gated_residual_modulated_rms_norm_quantize(
                             h, mixed, gate_in, eps=eps, **mod(mods, 2 * i + 1), **self._scale_kw(layer, "gate_up")
                         )
@@ -287,7 +287,7 @@ class OptimizedAction(nn.Module):
                                                                                **mod(mods, 2 * i + 1))
                 elif branch is None:
                     normed, gate_in = ops.modulated_rms_norm(h, eps=eps, **mod(mods, 2 * i))
-                    if self.quant == "hifp8":
+                    if self.quant == "hif8":
                         nq, gate, h = ops.hifloat8_gated_residual_modulated_rms_norm_quantize(
                             h, normed, gate_in, eps=eps, **mod(mods, 2 * i + 1), **self._scale_kw(layer, "gate_up")
                         )
@@ -295,7 +295,7 @@ class OptimizedAction(nn.Module):
                         normed, gate, h = ops.gated_residual_modulated_rms_norm(h, normed, gate_in, eps=eps,
                                                                                **mod(mods, 2 * i + 1))
                 else:
-                    if self.quant == "hifp8":
+                    if self.quant == "hif8":
                         gate, nq = ops.hifloat8_identity_layer_norms_quantize(
                             h, branch, gate, eps=eps,
                             **{**mod(mods, 2 * i, "input_modulation"),
@@ -307,7 +307,7 @@ class OptimizedAction(nn.Module):
                                                          **{**mod(mods, 2 * i, "input_modulation"),
                                                             **mod(mods, 2 * i + 1, "post_modulation")})
                         normed = branch
-                if self.quant == "hifp8":
+                if self.quant == "hif8":
                     hidden = ops.hifloat8_gemm_glu_quantize(
                         nq, layer.quantized("gate_up"), **self._scale_kw(layer, "down")
                     )
@@ -335,10 +335,10 @@ def optimized_weight_mapping(model) -> dict[str, Source]:
     mapping.update(
         vision_prompt_weight_mapping(
             m.vision.depth, m.layer_types, len(model.prefill_stack.layers),
-            split_gdn_qkv_z=(model.prefill_stack.quant == "hifp8"),
+            split_gdn_qkv_z=(model.prefill_stack.quant == "hif8"),
         )
     )
-    action_hf8 = model.action.quant == "hifp8"
+    action_hf8 = model.action.quant == "hif8"
     norms = []
     for i, kind in enumerate(m.layer_types):
         source, action = f"{lm}.layers.{i}", f"action.layers.{i}"

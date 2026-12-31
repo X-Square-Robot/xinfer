@@ -75,7 +75,7 @@ _DIRECTORIES = {
         "swiglu_mx_quant_bf16", "zc_rmsnorm_mx_quant",
     ),
     "bf16": (        "gdn_beta_decay", "gdn_gated_rmsnorm", "gdn_silu_qkv_norm",    ),
-    "hifp8": ("hf8_action_splitkv_reduce_gate_d256", "hf8_add_rmsnorm_keep_quant",
+    "hif8": ("hf8_action_splitkv_reduce_gate_d256", "hf8_add_rmsnorm_keep_quant",
         "hf8_cube_causal_prefill_d256",
         "hf8_cube_gated_kvcache_action_scan64_d256", "hf8_double_adarmsnorm_gated_residual_quant",
         "hf8_gated_residual_modulated_rmsnorm_quant", "hf8_gdr_gate_rmsnorm_quant",

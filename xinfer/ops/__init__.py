@@ -335,7 +335,7 @@ CUDA_FUSED_OPS = frozenset(spec.name for spec in _cuda_kernel_specs)
 for _spec in _cuda_kernel_specs:
     registry.define(_spec)
 
-# Ascend-exclusive HiFloat8 (Calibrated Per-Tensor Static HiFP8) operators (xinfer/ops/reference/hifloat8.py):
+# Ascend-exclusive HiFloat8 (Calibrated Per-Tensor Static HiF8) operators (xinfer/ops/reference/hifloat8.py):
 # uint8 weights [N, K] and activations with per-tensor FP32 scalar scales [1].
 _hifloat8_kernel_specs = (
     OpSpec(

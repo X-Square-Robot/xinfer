@@ -1,7 +1,7 @@
 """Common checkpoint quantization configuration loading, dispatch, and platform validation.
 
 Concrete quantization methods live in their own modules (``mxfp8.py``, ``nvfp4.py``,
-``hifp8.py``, ...) registered in ``base._MODULES`` and are imported strictly on demand when a
+``hif8.py``, ...) registered in ``base._MODULES`` and are imported strictly on demand when a
 checkpoint or user configuration selects them.
 """
 
@@ -183,7 +183,7 @@ class ResolvedQuantConfig:
         config: Normalized, conflict-checked ``QuantConfig`` for model construction.
         quantization: Effective quantization exposed on ``model.quantization``:
             canonical preset or method name ``str`` (e.g. ``"bf16"``, ``"mxfp8"``,
-            ``"nvfp4"``, ``"hifp8"``), or ``config`` for custom partial-group configs.
+            ``"nvfp4"``, ``"hif8"``), or ``config`` for custom partial-group configs.
         prequant_cfg: Loaded checkpoint ``quantization_config`` mapping when the
             checkpoint is pre-quantized, else ``None``.
     """

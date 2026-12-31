@@ -220,10 +220,10 @@ def test_public_nano_entrypoint_admits_rpu_fp16_profile(tmp_path, monkeypatch, d
     "bf16",
     "mxfp8",
     "nvfp4",
-    "hifp8",
+    "hif8",
     "hifloat8",
-    {"groups": {"vision": "hifp8", "prefill": "hifp8", "action": "hifp8"}},
-    {"options": {"hifp8": {"allow_cpu": True}}},
+    {"groups": {"vision": "hif8", "prefill": "hif8", "action": "hif8"}},
+    {"options": {"hif8": {"allow_cpu": True}}},
 ])
 def test_public_nano_entrypoint_delegates_rpu_quantization_rejection(tmp_path, monkeypatch, device, bad_quant):
     """Unsupported RPU precisions fail through WallOSS10NanoRPU's FP16 check before checkpoint reads."""
@@ -236,14 +236,14 @@ def test_public_nano_entrypoint_delegates_rpu_quantization_rejection(tmp_path, m
         raise AssertionError("invalid RPU quantization reached checkpoint loading")
 
     monkeypatch.setattr("xinfer.models.wall_oss_1_0_nano.rpu.model.preflight_checkpoint", unexpected)
-    for candidate in (bad_quant, QuantConfig(default="hifp8")) if bad_quant == "hifp8" else (bad_quant,):
+    for candidate in (bad_quant, QuantConfig(default="hif8")) if bad_quant == "hif8" else (bad_quant,):
         with pytest.raises(ValueError, match="WALL-OSS-1.0-Nano accepts only FP16"):
             WallOSS10Nano.from_checkpoint(tmp_path, device=device, quantization=candidate, allow_candidate=True)
 
 
 @pytest.mark.parametrize("options,match", [
     ({"device": "rpu:1", "quantization": "fp16", "allow_candidate": True}, "requires device rpu:0"),
-    ({"device": "rpu:0", "quantization": "fp16", "quantization_config": {"quant_method": "hifp8"},
+    ({"device": "rpu:0", "quantization": "fp16", "quantization_config": {"quant_method": "hif8"},
       "allow_candidate": True}, "unsupported wall_oss_1_0_nano execution options"),
     ({"device": "rpu:0", "quantization": "fp16"}, "allow_candidate=True"),
 ])
@@ -288,7 +288,7 @@ def test_policy_admits_wall_oss_1_0_nano_rpu_fp16(monkeypatch, device, extra_opt
 @pytest.mark.parametrize("bad_quant,match", [
     ("bf16", "WALL-OSS-1.0-Nano accepts only FP16"),
     ("mxfp8", "WALL-OSS-1.0-Nano accepts only FP16"),
-    ("hifp8", "Ascend-exclusive|WALL-OSS-1.0-Nano accepts only FP16"),
+    ("hif8", "Ascend-exclusive|WALL-OSS-1.0-Nano accepts only FP16"),
 ])
 def test_policy_rejects_unsupported_rpu_quantization(monkeypatch, bad_quant, match):
     """Policy rejects non-FP16 precisions on RPU without opening an RPU execution context."""

@@ -17,7 +17,7 @@ from xinfer import ops
 from xinfer.models.interface import PreparedRequest, StageBatch
 from xinfer.platforms import resolve_platform
 
-from hifp8_checkpoint import write_prequantized_hifp8_checkpoint
+from hif8_checkpoint import write_prequantized_hif8_checkpoint
 from wall_oss_1_0_nano_checkpoint import D, H, write_checkpoint
 
 ROWS, P = 300, 20
@@ -414,23 +414,23 @@ def test_prefill_with_as_many_tokens_as_kv_heads():
 
 
 @pytest.mark.parametrize("device_arg,quant,match", [
-    ("cpu", "hifp8", "Ascend-exclusive"),
-    ("cuda", "hifp8", "Ascend-exclusive"),
-    ("rpu", "hifp8", "WALL-OSS-1.0-Nano accepts only FP16"),
-    ("rpu:0", "hifp8", "WALL-OSS-1.0-Nano accepts only FP16"),
+    ("cpu", "hif8", "Ascend-exclusive"),
+    ("cuda", "hif8", "Ascend-exclusive"),
+    ("rpu", "hif8", "WALL-OSS-1.0-Nano accepts only FP16"),
+    ("rpu:0", "hif8", "WALL-OSS-1.0-Nano accepts only FP16"),
     ("cpu", "hifloat8", "Ascend-exclusive"),
-    ("cpu", {"groups": {"vision": "hifp8", "prefill": "hifp8", "action": "hifp8"}}, "Ascend-exclusive"),
+    ("cpu", {"groups": {"vision": "hif8", "prefill": "hif8", "action": "hif8"}}, "Ascend-exclusive"),
 ])
-def test_hifp8_non_npu_rejected(tiny, device_arg, quant, match):
+def test_hif8_non_npu_rejected(tiny, device_arg, quant, match):
     with pytest.raises(ValueError, match=match):
         type(tiny).from_checkpoint(tiny.checkpoint, device=device_arg, quantization=quant)
 
 
-def test_hifp8_export_shares_fused_projection_scales(tiny, tmp_path, monkeypatch):
+def test_hif8_export_shares_fused_projection_scales(tiny, tmp_path, monkeypatch):
     from xinfer.loader import SafetensorsCheckpoint
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "tools"))
-    from quantize_hifp8 import calibrate_and_export
+    from quantize_hif8 import calibrate_and_export
 
     # The tiny fixture already supplies preprocessed inputs.
     monkeypatch.setattr(type(tiny), "input_processor", lambda self: PreparedRequest)
@@ -447,14 +447,14 @@ def test_hifp8_export_shares_fused_projection_scales(tiny, tmp_path, monkeypatch
         assert torch.equal(q_scale, exported.get(f"{attn}.v_proj.weight.{suffix}"))
 
 
-def test_hifp8_static_prequantized_both_numerics_and_exclusions(tmp_path, tiny):
-    """Calibrated per-tensor static HiFP8 preserves BF16 in_a/in_b & action head in both numerics."""
+def test_hif8_static_prequantized_both_numerics_and_exclusions(tmp_path, tiny):
+    """Calibrated per-tensor static HiF8 preserves BF16 in_a/in_b & action head in both numerics."""
     from xinfer.models.wall_oss_1_0_nano.model import WallOSS10Nano
     from xinfer.observability.op_profile import ReferenceRecorder
 
-    ckpt_dir = write_prequantized_hifp8_checkpoint(
-        Path(tiny.checkpoint), tmp_path / "static_hifp8",
-        groups={"vision": "hifp8", "prefill": "hifp8", "action": "hifp8"},
+    ckpt_dir = write_prequantized_hif8_checkpoint(
+        Path(tiny.checkpoint), tmp_path / "static_hif8",
+        groups={"vision": "hif8", "prefill": "hif8", "action": "hif8"},
         quantize_attention=True,
         exclude_substrings=(
             "embed_tokens", "pos_embed", "patch_embed", "layernorm_action", "norm_action",
@@ -467,11 +467,11 @@ def test_hifp8_static_prequantized_both_numerics_and_exclusions(tmp_path, tiny):
         with ops.use_ops(table):
             m = WallOSS10Nano.from_checkpoint(
                 ckpt_dir, device="cpu", numerics=numerics,
-                quantization={"options": {"hifp8": {"allow_cpu": True}}},
+                quantization={"options": {"hif8": {"allow_cpu": True}}},
             )
-            assert m.quantization == "hifp8"
+            assert m.quantization == "hif8"
             assert m.load_report.unused_keys == ()
-            assert m.quant_config.options["hifp8"]["quantize_attention"] is True
+            assert m.quant_config.options["hif8"]["quantize_attention"] is True
             if numerics == "reference":
                 assert m.get_submodule("prefill_layers.0.mixer.in_a").quant.name == "bf16"
                 assert m.get_submodule("prefill_layers.0.mixer.in_b").quant.name == "bf16"
@@ -487,7 +487,7 @@ def test_hifp8_static_prequantized_both_numerics_and_exclusions(tmp_path, tiny):
     with ops.use_ops(table):
         m_bf16_attn = WallOSS10Nano.from_checkpoint(
             ckpt_dir, device="cpu", numerics="optimized",
-            quantization={"options": {"hifp8": {"allow_cpu": True, "quantize_attention": False}}},
+            quantization={"options": {"hif8": {"allow_cpu": True, "quantize_attention": False}}},
         )
         assert m_bf16_attn.prefill_stack.quantize_attention is False
         assert m_bf16_attn.action.quantize_attention is False
@@ -496,13 +496,13 @@ def test_hifp8_static_prequantized_both_numerics_and_exclusions(tmp_path, tiny):
     assert out.shape == (1, H, D) and torch.isfinite(out).all()
 
 
-def test_hifp8_requires_calibrated_act_scales(tiny):
+def test_hif8_requires_calibrated_act_scales(tiny):
     from xinfer.models.wall_oss_1_0_nano.model import WallOSS10Nano
 
     table = ops.registry.build_table(resolve_platform("cpu"))
     with ops.use_ops(table), pytest.raises(ValueError, match="act_scale"):
         WallOSS10Nano.from_checkpoint(
             tiny.checkpoint, device="cpu", numerics="optimized",
-            quantization={"groups": {"vision": "hifp8", "prefill": "hifp8", "action": "hifp8"},
-                          "options": {"hifp8": {"allow_cpu": True}}},
+            quantization={"groups": {"vision": "hif8", "prefill": "hif8", "action": "hif8"},
+                          "options": {"hif8": {"allow_cpu": True}}},
         )

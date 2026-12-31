@@ -273,8 +273,8 @@ class WallOSS05(VLAModel, nn.Module):
                 ``xinfer.ops.use_ops`` when the model is built, so callers build inside that context.
             processing: ``ProcessingConfig``, dict or ``None`` for the input processor.
             norm_key: Key suffix of the action statistics (``min.<key>``, ``delta.<key>``).
-            quantization: ``None`` or ``"bf16"`` (or ``"mxfp8"`` / ``"hifp8"`` / ``QuantConfig`` on Ascend NPU).
-            quantization_config: Optional path or mapping for calibrated static HiFP8 checkpoints (auto-discovered
+            quantization: ``None`` or ``"bf16"`` (or ``"mxfp8"`` / ``"hif8"`` / ``QuantConfig`` on Ascend NPU).
+            quantization_config: Optional path or mapping for calibrated static HiF8 checkpoints (auto-discovered
                 from ``quantization_config.json`` when present).
             numerics: ``"optimized"`` or ``"reference"``.
 
@@ -294,10 +294,10 @@ class WallOSS05(VLAModel, nn.Module):
         )
         quant = resolved_quant.config
         prequant_cfg = resolved_quant.prequant_cfg
-        uses_hf8 = "hifp8" in {quant.default, *quant.groups.values()} or (
-            prequant_cfg is not None and prequant_cfg.get("quant_method") == "hifp8"
+        uses_hf8 = "hif8" in {quant.default, *quant.groups.values()} or (
+            prequant_cfg is not None and prequant_cfg.get("quant_method") == "hif8"
         )
-        hf8_opts = quant.options.get("hifp8", {}) if uses_hf8 else {}
+        hf8_opts = quant.options.get("hif8", {}) if uses_hf8 else {}
         config = WallOSS05Config.load(path)
         checkpoint = SafetensorsCheckpoint(path)
         embed_key = "model.embed_tokens.weight"
@@ -309,13 +309,13 @@ class WallOSS05(VLAModel, nn.Module):
         model = cls(config, Path(path), embedding_rows=rows, processing=processing, numerics=numerics, quant=quant)
         model.quantization = resolved_quant.quantization
         mapping = (optimized_weight_mapping if numerics == "optimized" else weight_mapping)(model)
-        if prequant_cfg is not None and prequant_cfg.get("quant_method") == "hifp8":
-            from xinfer.loader.hifp8 import prepare_prequantized_targets
+        if prequant_cfg is not None and prequant_cfg.get("quant_method") == "hif8":
+            from xinfer.loader.hif8 import prepare_prequantized_targets
 
             quantized_targets = (
-                model.vision.hifp8_targets()
-                | model.prefill_stack.hifp8_targets()
-                | model.action.hifp8_targets()
+                model.vision.hif8_targets()
+                | model.prefill_stack.hif8_targets()
+                | model.action.hif8_targets()
             )
             mapping = prepare_prequantized_targets(
                 model, mapping, checkpoint, prequant_cfg, quantized_targets=quantized_targets
@@ -340,8 +340,8 @@ class WallOSS05(VLAModel, nn.Module):
                         for name, _ in stage.named_buffers()
                     ):
                         raise ValueError(
-                            "Calibrated Per-Tensor Static HiFP8 requires calibrated 'act_scale' buffers; "
-                            "export a calibrated checkpoint with tools/quantize_hifp8.py"
+                            "Calibrated Per-Tensor Static HiF8 requires calibrated 'act_scale' buffers; "
+                            "export a calibrated checkpoint with tools/quantize_hif8.py"
                         )
             with use_ops(model._op_table):
                 for stage in (model.vision, model.prefill_stack, model.action):
