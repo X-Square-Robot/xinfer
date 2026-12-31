@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 
@@ -444,8 +446,21 @@ def test_calibrate_and_export_runs_all_three_stages_via_run_stage(monkeypatch, t
         update_inference_modes.append(torch.is_inference_mode_enabled())
         return orig_update(self, x)
 
+    proj_w = ref_model.get_submodule("vision.blocks.0.proj").weight.data.cpu().float()
+    expected_proj_bias = ref_model.get_submodule("vision.blocks.0.proj").bias.data.cpu().float()
+    orig_solve_layer = quantize_hif8.solve_layer
+    proj_bias_calls: list[tuple[torch.dtype | None, torch.Tensor | None]] = []
+
+    def spy_solve_layer(w, samples, act_amax, *, y_ref=None, bias=None):
+        if torch.equal(w.detach().cpu().float(), proj_w):
+            proj_bias_calls.append(
+                (None if bias is None else bias.dtype, None if bias is None else bias.detach().cpu())
+            )
+        return orig_solve_layer(w, samples, act_amax, y_ref=y_ref, bias=bias)
+
     monkeypatch.setattr(quantize_hif8, "run_stage", spy_run_stage)
     monkeypatch.setattr(LayerStats, "update", spy_update)
+    monkeypatch.setattr(quantize_hif8, "solve_layer", spy_solve_layer)
 
     out_dir = tmp_path / "out"
     summary = quantize_hif8.calibrate_and_export(
@@ -457,11 +472,229 @@ def test_calibrate_and_export_runs_all_three_stages_via_run_stage(monkeypatch, t
         ("vision", False, False, 1), ("prefill", True, False, 1), ("action", True, True, 1),
     ]
     assert update_inference_modes and all(update_inference_modes)
+    assert len(proj_bias_calls) == 1
+    proj_bias_dtype, proj_bias_val = proj_bias_calls[0]
+    assert proj_bias_dtype == torch.float32 and proj_bias_val is not None
+    assert torch.equal(proj_bias_val, expected_proj_bias)
 
     exported = SafetensorsCheckpoint(out_dir)
-    qkeys = summary["quantization_config"]["quantized_keys"]
-    act_scales = [float(exported.get(f"{k}.act_scale").item()) for k in qkeys]
-    assert all(v > 0.0 for v in act_scales) and any(abs(v - 1.0) > 1e-6 for v in act_scales)
+    try:
+        qkeys = summary["quantization_config"]["quantized_keys"]
+        act_scales = [float(exported.get(f"{k}.act_scale").item()) for k in qkeys]
+        assert all(v > 0.0 for v in act_scales) and any(abs(v - 1.0) > 1e-6 for v in act_scales)
+    finally:
+        exported._handles.clear()
+
+
+def test_placeholder_scale_detection_rejects_fp32_0_1():
+    def count_non_placeholder(values: list[float], placeholder: float = 0.1) -> int:
+        return sum(not np.isclose(v, placeholder, rtol=1e-6, atol=1e-7) for v in values)
+
+    fp32_placeholders = [float(torch.tensor([0.1], dtype=torch.float32).item())] * 8
+    # Raw `v != 0.1` falsely passes because float(np.float32(0.1)) == 0.10000000149011612.
+    assert sum(v != 0.1 for v in fp32_placeholders) == len(fp32_placeholders)
+    assert count_non_placeholder(fp32_placeholders) == 0
+
+    calibrated = fp32_placeholders[:2] + [0.04, 0.25, 0.5, 1.25]
+    assert count_non_placeholder(calibrated) == 4
+    assert count_non_placeholder(calibrated) >= max(1, len(calibrated) // 2)
+
+
+def test_calibrate_and_export_rejects_conflicting_output_dir_before_calibration(monkeypatch, tmp_path):
+    src = tmp_path / "src_ckpt"
+    src.mkdir()
+
+    def _fail(*args, **kwargs):
+        raise AssertionError("calibration should not start when output_dir validation fails")
+
+    monkeypatch.setattr(quantize_hif8, "get_model_class", _fail)
+    monkeypatch.setattr(quantize_hif8, "run_stage", _fail)
+
+    with pytest.raises(ValueError, match="must differ"):
+        quantize_hif8.calibrate_and_export(
+            model_name="wall-oss-1.0-nano", checkpoint=src, output_dir=src,
+            requests=[], device_str="cpu", quantize_attention=True,
+        )
+
+    non_dir = tmp_path / "not_a_dir"
+    non_dir.write_text("file", encoding="utf-8")
+    with pytest.raises(ValueError, match="not a directory"):
+        quantize_hif8.calibrate_and_export(
+            model_name="wall-oss-1.0-nano", checkpoint=src, output_dir=non_dir,
+            requests=[], device_str="cpu", quantize_attention=True,
+        )
+
+    for conflict_name in (
+        "model.safetensors.index.json",
+        "model.safetensors",
+        "model-00001-of-00002.safetensors",
+        "quantization_config.json",
+    ):
+        out_dir = tmp_path / f"conflict_{conflict_name.replace('.', '_')}"
+        out_dir.mkdir()
+        (out_dir / conflict_name).write_text("{}", encoding="utf-8")
+        with pytest.raises(FileExistsError, match=conflict_name):
+            quantize_hif8.calibrate_and_export(
+                model_name="wall-oss-1.0-nano", checkpoint=src, output_dir=out_dir,
+                requests=[], device_str="cpu", quantize_attention=True,
+            )
+
+
+def test_calibrate_and_export_from_sharded_source_reopens_as_single_file(monkeypatch, tmp_path):
+    from safetensors.torch import save_file
+
+    from xinfer import ops
+    from xinfer.loader import SafetensorsCheckpoint
+    from xinfer.models.interface import PreparedRequest
+    from xinfer.models.wall_oss_1_0_nano.config import WallOSS10NanoConfig
+    from xinfer.models.wall_oss_1_0_nano.model import WallOSS10Nano, weight_mapping
+    from xinfer.platforms import resolve_platform
+
+    repo_root = Path(__file__).resolve().parents[2]
+    monkeypatch.syspath_prepend(str(repo_root / "tests" / "models"))
+    from test_wall_oss_1_0_nano_tiny import _inputs
+    from wall_oss_1_0_nano_checkpoint import write_checkpoint
+
+    src = tmp_path / "sharded_bf16"
+    src.mkdir()
+    write_checkpoint(src)
+    torch.manual_seed(0)
+    table = ops.registry.build_table(resolve_platform("cpu"))
+    with ops.use_ops(table):
+        shell = WallOSS10Nano(WallOSS10NanoConfig.load(src), embedding_rows=300, numerics="reference")
+    named = dict(shell.named_parameters())
+    tensors = {}
+    for target, source in weight_mapping(shell).items():
+        shape = named[target].shape
+        for name in source.keys:
+            tensors.setdefault(name, torch.randn(shape) * 0.02)
+    keys = sorted(tensors)
+    mid = len(keys) // 2
+    shard1 = "model-00001-of-00002.safetensors"
+    shard2 = "model-00002-of-00002.safetensors"
+    save_file({k: tensors[k] for k in keys[:mid]}, str(src / shard1))
+    save_file({k: tensors[k] for k in keys[mid:]}, str(src / shard2))
+    weight_map = {k: (shard1 if i < mid else shard2) for i, k in enumerate(keys)}
+    (src / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": weight_map}), encoding="utf-8"
+    )
+
+    with ops.use_ops(table):
+        ref_model = WallOSS10Nano.from_checkpoint(src, device="cpu", numerics="reference")
+    reqs = [_inputs(ref_model, seed=3)]
+    monkeypatch.setattr(WallOSS10Nano, "input_processor", lambda self: lambda req: PreparedRequest(req))
+
+    out_dir = tmp_path / "exported_clean"
+    summary = quantize_hif8.calibrate_and_export(
+        model_name="wall-oss-1.0-nano", checkpoint=src, output_dir=out_dir,
+        requests=reqs, device_str="cpu", quantize_attention=True,
+    )
+    assert not (out_dir / "model.safetensors.index.json").exists()
+    assert (out_dir / "model.safetensors").exists()
+
+    reopened = SafetensorsCheckpoint(out_dir)
+    try:
+        assert reopened._files is None
+        for k in summary["quantization_config"]["quantized_keys"]:
+            wq = reopened.get(f"{k}.weight_q")
+            assert wq.dtype == torch.uint8 and wq.numel() > 0
+            assert reopened.get(f"{k}.weight_scale").shape == (1,)
+            assert reopened.get(f"{k}.act_scale").shape == (1,)
+    finally:
+        reopened._handles.clear()
+
+
+def test_biased_standalone_projection_exports_bias_aware_act_scale(monkeypatch, tmp_path):
+    from safetensors.torch import save_file
+
+    from xinfer import ops
+    from xinfer.loader import SafetensorsCheckpoint
+    from xinfer.models.interface import PreparedRequest
+    from xinfer.models.wall_oss_1_0_nano.config import WallOSS10NanoConfig
+    from xinfer.models.wall_oss_1_0_nano.model import WallOSS10Nano, weight_mapping
+    from xinfer.platforms import resolve_platform
+
+    # 1. Direct solve_layer check: large bias equalizes row_e across bulk/outlier tokens and shifts act_scale.
+    torch.manual_seed(0)
+    w = torch.randn(32, 32, dtype=torch.bfloat16) * 0.1
+    samples = torch.randn(64, 32, dtype=torch.bfloat16) * 0.1
+    samples[:2] *= 500.0
+    bias = torch.full((32,), 20.0, dtype=torch.bfloat16)
+    amax = float(samples.abs().amax().item())
+    s_with_bias = solve_layer(w, samples, amax, bias=bias)["act_scale"]
+    s_without_bias = solve_layer(w, samples, amax, bias=None)["act_scale"]
+    assert not torch.equal(s_with_bias, s_without_bias)
+
+    # 2. End-to-end calibrate_and_export check on biased standalone projection vision.blocks.0.fc2.
+    repo_root = Path(__file__).resolve().parents[2]
+    monkeypatch.syspath_prepend(str(repo_root / "tests" / "models"))
+    from test_wall_oss_1_0_nano_tiny import _inputs
+    from wall_oss_1_0_nano_checkpoint import write_checkpoint
+
+    src = tmp_path / "bf16_biased"
+    src.mkdir()
+    write_checkpoint(src)
+    torch.manual_seed(0)
+    table = ops.registry.build_table(resolve_platform("cpu"))
+    with ops.use_ops(table):
+        shell = WallOSS10Nano(WallOSS10NanoConfig.load(src), embedding_rows=300, numerics="reference")
+    named = dict(shell.named_parameters())
+    tensors = {}
+    for target, source in weight_mapping(shell).items():
+        shape = named[target].shape
+        for name in source.keys:
+            tensors.setdefault(name, torch.randn(shape) * 0.02)
+
+    tensors["model.visual.blocks.0.norm2.weight"] = torch.ones_like(tensors["model.visual.blocks.0.norm2.weight"])
+    fc1_w = tensors["model.visual.blocks.0.mlp.linear_fc1.weight"]
+    fc1_w[1:] = 0.005 * torch.randn_like(fc1_w[1:])
+    fc1_w[0] *= 200.0
+    tensors["model.visual.blocks.0.mlp.linear_fc1.bias"] = torch.zeros_like(
+        tensors["model.visual.blocks.0.mlp.linear_fc1.bias"]
+    )
+    tensors["model.visual.blocks.0.mlp.linear_fc1.bias"][0] = -18.0
+
+    fc2_w_key = "model.visual.blocks.0.mlp.linear_fc2.weight"
+    fc2_b_key = "model.visual.blocks.0.mlp.linear_fc2.bias"
+    tensors[fc2_b_key] = torch.full_like(tensors[fc2_b_key], 20.0)
+    save_file(tensors, str(src / "model.safetensors"))
+
+    with ops.use_ops(table):
+        ref_model = WallOSS10Nano.from_checkpoint(src, device="cpu", numerics="reference")
+    reqs = [_inputs(ref_model, seed=3)]
+    monkeypatch.setattr(WallOSS10Nano, "input_processor", lambda self: lambda req: PreparedRequest(req))
+
+    fc2_w_ref = ref_model.get_submodule("vision.blocks.0.fc2").weight.data.cpu().float()
+    fc2_b_ref = ref_model.get_submodule("vision.blocks.0.fc2").bias.data.cpu().float()
+    orig_solve_layer = quantize_hif8.solve_layer
+    recorded: dict[str, torch.Tensor] = {}
+
+    def spy_solve_layer(w_arg, samples_arg, act_amax_arg, *, y_ref=None, bias=None):
+        res = orig_solve_layer(w_arg, samples_arg, act_amax_arg, y_ref=y_ref, bias=bias)
+        if torch.equal(w_arg.detach().cpu().float(), fc2_w_ref):
+            assert bias is not None and bias.dtype == torch.float32
+            assert torch.equal(bias.detach().cpu(), fc2_b_ref)
+            recorded["with_bias"] = res["act_scale"].detach().cpu()
+            recorded["without_bias"] = orig_solve_layer(
+                w_arg, samples_arg, act_amax_arg, y_ref=y_ref, bias=None
+            )["act_scale"].detach().cpu()
+        return res
+
+    monkeypatch.setattr(quantize_hif8, "solve_layer", spy_solve_layer)
+
+    out_dir = tmp_path / "out_biased"
+    quantize_hif8.calibrate_and_export(
+        model_name="wall-oss-1.0-nano", checkpoint=src, output_dir=out_dir,
+        requests=reqs, device_str="cpu", quantize_attention=True,
+    )
+    assert "with_bias" in recorded
+    assert not torch.equal(recorded["with_bias"], recorded["without_bias"])
+
+    exported = SafetensorsCheckpoint(out_dir)
+    try:
+        assert torch.equal(exported.get(f"{fc2_w_key}.act_scale"), recorded["with_bias"])
+    finally:
+        exported._handles.clear()
 
 
 

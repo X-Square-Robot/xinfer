@@ -188,6 +188,10 @@ def _nano_wire_observation(seed: int, *, horizon: int, dim: int) -> dict:
     }
 
 
+def _count_non_placeholder_scales(values: list[float], placeholder: float = 0.1) -> int:
+    return sum(not np.isclose(v, placeholder, rtol=1e-6, atol=1e-7) for v in values)
+
+
 def test_real_exporter_prequantized_checkpoint_end_to_end(tmp_path, monkeypatch):
     """Export via tools/quantize_hif8.py main and load through WallOSS10Nano.from_checkpoint on NPU."""
     from wall_oss_1_0_nano_checkpoint import write_checkpoint
@@ -244,7 +248,9 @@ def test_real_exporter_prequantized_checkpoint_end_to_end(tmp_path, monkeypatch)
     act_values = [float(exported.get(f"{k}.act_scale").item()) for k in qkeys]
     assert all(np.isfinite(act_values)) and all(v > 0.0 for v in act_values)
     # Real calibrated scales come from activation statistics, not the synthetic fixtures' fixed 0.1 scale.
-    assert sum(v != 0.1 for v in act_values) >= max(1, len(act_values) // 2)
+    assert _count_non_placeholder_scales(act_values) >= max(1, len(act_values) // 2)
+    all_placeholders = [float(torch.tensor([0.1], dtype=torch.float32).item())] * len(act_values)
+    assert _count_non_placeholder_scales(all_placeholders) == 0
 
     table = ops.registry.build_table(resolve_platform("npu:0"))
     with ops.use_ops(table):

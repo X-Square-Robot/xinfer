@@ -169,6 +169,7 @@ def solve_layer(
 ) -> dict[str, Any]:
     """Solve calibrated per-tensor static HiF8 ``(weight_q, weight_scale, act_scale)`` for one linear layer."""
     w32 = w.detach().to(torch.float32)
+    bias32 = None if bias is None else bias.detach().to(device=w32.device, dtype=torch.float32)
     w_q, w_scale = hf8_ref.quantize_weight(w32, mode="mse")
     w_deq = hf8_ref.dequantize(w_q, w_scale)
     a_val = max(act_amax / hf8_ref.HIFLOAT8_DYN_MAX, MIN_SCALE) if act_amax > 0 else 1.0
@@ -176,7 +177,7 @@ def solve_layer(
     a_deq = None
     if samples is not None and samples.numel() > 0 and act_amax > 0.0:
         x32 = samples.to(device=w32.device, dtype=torch.float32)
-        a_scale = _solve_output_mse_act_scale(x32, w32, w_deq, act_amax, y_ref=y_ref, bias=bias)
+        a_scale = _solve_output_mse_act_scale(x32, w32, w_deq, act_amax, y_ref=y_ref, bias=bias32)
         a_deq = hf8_ref.dequantize(_quantize_tensor(x32, a_scale), a_scale)
     return {
         "weight_q": w_q,
@@ -486,11 +487,31 @@ def _collect_fused_groups(model, model_name: str, ckpt_keys: dict[str, str]) -> 
     return groups
 
 
+def _validate_output_dir(checkpoint: Path, output_dir: Path) -> None:
+    if output_dir.resolve() == checkpoint.resolve():
+        raise ValueError(f"output directory must differ from source checkpoint: {output_dir}")
+    if output_dir.exists():
+        if not output_dir.is_dir():
+            raise ValueError(f"output path exists and is not a directory: {output_dir}")
+        conflicts: list[str] = []
+        if (output_dir / "model.safetensors.index.json").exists():
+            conflicts.append("model.safetensors.index.json")
+        if (output_dir / QUANT_CONFIG_FILE).exists():
+            conflicts.append(QUANT_CONFIG_FILE)
+        conflicts.extend(sorted(p.name for p in output_dir.glob("*.safetensors")))
+        if conflicts:
+            raise FileExistsError(
+                f"output directory {output_dir} contains conflicting checkpoint files: {', '.join(conflicts)}; "
+                "export to a clean directory"
+            )
+
+
 def calibrate_and_export(
     *, model_name: str, checkpoint: Path, output_dir: Path, requests: list[dict[str, Any]],
     device_str: str, quantize_attention: bool, max_tokens: int = 2048,
 ) -> dict[str, Any]:
     """Run reference activation calibration, joint fused-group scaling, closed-loop SwiGLU balancing, and export."""
+    _validate_output_dir(checkpoint, output_dir)
     plat = resolve_platform(device_str)
     device = torch.device(plat.device)
     table = ops.registry.build_table(plat, reference_only=True)
@@ -543,7 +564,20 @@ def calibrate_and_export(
                 solved[key] = pre_solved[name]
             else:
                 w_t = overrides[name][0] if name in overrides else mod.weight.data
-                solved[key] = _strip_solved(solve_layer(w_t, stats[name].stacked(), stats[name].act_amax))
+                raw_bias = getattr(mod, "bias", None)
+                eff_bias = (
+                    raw_bias.data.detach().to(device=w_t.device, dtype=torch.float32)
+                    if raw_bias is not None
+                    else None
+                )
+                if eff_bias is not None and name in overrides and overrides[name][1] == "gate_up":
+                    s_vec = overrides[name][2].to(device=w_t.device, dtype=torch.float32)
+                    half = eff_bias.shape[0] // 2
+                    eff_bias = eff_bias.clone()
+                    eff_bias[half:] = eff_bias[half:] / s_vec[:half]
+                solved[key] = _strip_solved(
+                    solve_layer(w_t, stats[name].stacked(), stats[name].act_amax, bias=eff_bias)
+                )
         if name in overrides and overrides[name][1] == "gate_up" and key.endswith(".weight"):
             bias_rescales[f"{key[:-7]}.bias"] = overrides[name][2].cpu()
 
@@ -574,21 +608,36 @@ def calibrate_and_export(
 
     src_ckpt = SafetensorsCheckpoint(checkpoint)
     tensors_out: dict[str, torch.Tensor] = {}
-    for key in src_ckpt.keys():
-        if key in solved:
-            e = solved[key]
-            tensors_out[f"{key}.weight_q"] = e["weight_q"].detach().cpu().contiguous()
-            tensors_out[f"{key}.weight_scale"] = e["weight_scale"].detach().cpu().contiguous()
-            tensors_out[f"{key}.act_scale"] = e["act_scale"].detach().cpu().contiguous()
-        elif key in bias_rescales:
-            raw_b, s_cpu = src_ckpt.get(key), bias_rescales[key]
-            half = raw_b.shape[0] // 2
-            b32 = raw_b.to(torch.float32).clone()
-            b32[half:] = b32[half:] / s_cpu[:half].to(torch.float32)
-            tensors_out[key] = b32.to(raw_b.dtype).contiguous()
-        else:
-            tensors_out[key] = src_ckpt.get(key)
+    try:
+        for key in src_ckpt.keys():
+            if key in solved:
+                e = solved[key]
+                tensors_out[f"{key}.weight_q"] = e["weight_q"].detach().cpu().contiguous()
+                tensors_out[f"{key}.weight_scale"] = e["weight_scale"].detach().cpu().contiguous()
+                tensors_out[f"{key}.act_scale"] = e["act_scale"].detach().cpu().contiguous()
+            elif key in bias_rescales:
+                raw_b, s_cpu = src_ckpt.get(key), bias_rescales[key]
+                half = raw_b.shape[0] // 2
+                b32 = raw_b.to(torch.float32).clone()
+                b32[half:] = b32[half:] / s_cpu[:half].to(torch.float32)
+                tensors_out[key] = b32.to(raw_b.dtype).contiguous()
+            else:
+                tensors_out[key] = src_ckpt.get(key)
+    finally:
+        src_ckpt._handles.clear()
     save_file(tensors_out, str(output_dir / "model.safetensors"))
+    reopened = SafetensorsCheckpoint(output_dir)
+    try:
+        if reopened._files is not None:
+            raise RuntimeError(f"exported checkpoint {output_dir} unexpectedly resolved as sharded")
+        if set(reopened.keys()) != set(tensors_out):
+            raise RuntimeError(f"exported checkpoint {output_dir} keys do not match written tensors")
+        for k in q_cfg["quantized_keys"]:
+            for suffix in ("weight_q", "weight_scale", "act_scale"):
+                if f"{k}.{suffix}" not in reopened:
+                    raise RuntimeError(f"exported checkpoint {output_dir} missing expected tensor {k}.{suffix}")
+    finally:
+        reopened._handles.clear()
     return {"model": model_name, "num_quantized_layers": len(solved), "num_swiglu_rescaled": len(overrides) // 2,
             "quantization_config": q_cfg}
 
