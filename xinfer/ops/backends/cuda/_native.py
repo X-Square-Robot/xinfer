@@ -16,11 +16,11 @@ import hashlib
 import logging
 import os
 import types
-import weakref
 from pathlib import Path
 
 import torch
 
+from xinfer.ops.backends._runtime import Carver as Carver, RuntimeState
 from xinfer.ops.layout import mxfp8 as mxfp8_layout
 
 logger = logging.getLogger(__name__)
@@ -99,16 +99,16 @@ def empty_mxfp8(rows, columns, device):
             torch.empty(mxfp8_layout.scale_elements(rows, columns), dtype=torch.uint8, device=device))
 
 
-_scratch = {}  # (name, device index, stream) -> uint8 tensor
-_retired = []  # outgrown buffers a captured graph may still point at
+_STATE = RuntimeState("cuda")
+_scratch = _STATE.scratch_cache  # (name, device index, stream) -> uint8 tensor
+_retired = _STATE.retired  # outgrown buffers a captured graph may still point at
+_derived = _STATE.derived_cache  # weight identity and layout -> (weak owner, derived tensor)
+_derived_lock = _STATE._derived_lock
 
 
 def capturing(device) -> bool:
     """Whether the current stream of ``device`` is capturing a CUDA graph."""
-    if device.index is None or device.index == torch.cuda.current_device():
-        return torch.cuda.is_current_stream_capturing()
-    with torch.cuda.device(device):
-        return torch.cuda.is_current_stream_capturing()
+    return _STATE.capturing(device)
 
 
 def scratch(name, nbytes, device, zeroed=False):
@@ -116,59 +116,10 @@ def scratch(name, nbytes, device, zeroed=False):
 
     ``zeroed``: cleared when allocated, for kernels that leave their flags zeroed.
     """
-    if nbytes == 0:
-        return None
-    key = (name, device.index, torch.cuda.current_stream(device).cuda_stream)
-    buf = _scratch.get(key)
-    if buf is None or buf.numel() < nbytes:
-        if capturing(device):
-            raise RuntimeError(f"{name} needs {nbytes} scratch bytes on a stream that is capturing a CUDA graph; run "
-                               "each shape once before capture")
-        if buf is not None and getattr(buf, "_in_graph", False):
-            _retired.append(buf)
-        buf = (torch.zeros if zeroed else torch.empty)(max(int(nbytes), 4096), dtype=torch.uint8, device=device)
-        _scratch[key] = buf
-    if not getattr(buf, "_in_graph", False) and capturing(device):
-        buf._in_graph = True
-    return buf
-
-
-class Carver:
-    """Hands out 256-byte aligned slices of one scratch buffer in order."""
-
-    ALIGN = 256
-
-    def __init__(self, buf):
-        self.buf, self.off = buf, 0
-
-    @classmethod
-    def size(cls, *nbytes):
-        return sum((b + cls.ALIGN - 1) // cls.ALIGN * cls.ALIGN for b in nbytes)
-
-    def take(self, nbytes):
-        piece = self.buf[self.off : self.off + nbytes]
-        self.off += self.size(nbytes)
-        return piece
-
-    def tensor(self, shape, dtype):
-        count = 1
-        for dim in shape:
-            count *= dim
-        return self.take(count * torch.empty((), dtype=dtype).element_size()).view(dtype).view(shape)
-
-
-_derived = {}  # (what, data pointer, shape, strides) -> tensor derived from a weight
+    return _STATE.scratch(name, nbytes, device, zeroed=zeroed, cache=_scratch, retired=_retired, capturing_fn=capturing)
 
 
 def derived(what, weight, make):
     """``make()``, computed once per weight and dropped when the tensor that owns the weight's memory is freed
     (a later tensor at the same address never gets another weight's result)."""
-    key = (what, weight.data_ptr(), tuple(weight.shape), tuple(weight.stride()))
-    if key not in _derived:
-        if capturing(weight.device):
-            raise RuntimeError(f"the {what} form of a weight is built on its first call, which must not be inside a "
-                               "CUDA graph capture")
-        _derived[key] = make()
-        owner = weight if weight._base is None else weight._base
-        weakref.finalize(owner, _derived.pop, key, None)
-    return _derived[key]
+    return _STATE.derived(what, weight, make, cache=_derived, capturing_fn=capturing)

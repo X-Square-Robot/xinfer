@@ -40,22 +40,31 @@ logger = logging.getLogger(__name__)
 
 # The operators whose references compose torch code in place of a backend kernel (the fused families of
 # xinfer/ops/reference/); ``warn_slow_fallbacks`` reports these when they run on the reference.
-FUSED_OPS = frozenset({"gemm_epilogue", "gemm_split", "gemm_glu_epilogue", "qkv_rope_epilogue",
-                      "qkv_rope_split", "qkv_rope_kvcache", "prefix_kvcache_attention", "add_rms_norm",
-                      "gemm_add_rms_norm", "mlp_add_rms_norm", "flow_velocity_euler",
-                      "mxfp8_gemm_epilogue", "mxfp8_gemm_glu_quantize", "mxfp8_qkv_rope_epilogue",
-                      "mxfp8_qkv_rope_split", "mxfp8_qkv_rope_kvcache", "hifloat8_add_rms_norm_quantize",
-                      "hifloat8_add_zero_centered_rms_norm_quantize",
-                      "hifloat8_modulated_rms_norm_quantize",
-                      "hifloat8_gated_residual_modulated_rms_norm_quantize",
-                      "hifloat8_identity_layer_norms_quantize", "hifloat8_gemm_epilogue",
-                      "hifloat8_gemm_glu_quantize", "hifloat8_qkv_rope_epilogue", "hifloat8_qkv_rope_split",
-                      "hifloat8_qkv_rope_kvcache", "hifloat8_gemm_rope",
-                      "hifloat8_qkv_norm_rope_kvcache", "hifloat8_qkv_norm_rope_kvcache_hf8",
-                      "hifloat8_cube_action_splitkv", "hifloat8_qkv_norm_rope_prefill_hf8",
-                      "hifloat8_cube_prefill_causal",
-                      "hifloat8_gemm_silu_mul", "hifloat8_gemm_residual",
-                      "hifloat8_gated_causal_attention", "hifloat8_gated_kvcache_attention"})
+FUSED_OPS = frozenset({
+    "gemm_epilogue", "gemm_split", "gemm_glu_epilogue", "qkv_rope_epilogue",
+    "qkv_rope_split", "qkv_rope_kvcache", "prefix_kvcache_attention", "add_rms_norm",
+    "gemm_add_rms_norm", "mlp_add_rms_norm", "flow_velocity_euler",
+    "layer_norm_cast", "zero_centered_rms_norm", "add_zero_centered_rms_norm",
+    "gated_delta_net", "rope_full", "qkv_norm_split",
+    "segment_attention", "gated_causal_attention", "gated_kvcache_attention",
+    "flow_input_embed", "modulated_rms_norm",
+    "gated_residual_modulated_rms_norm", "identity_layer_norms_", "qkv_norm_rope_kvcache",
+    "mxfp8_rmsnorm_quantize", "mxfp8_silu_mul_quantize", "mxfp8_layer_norm_quantize",
+    "mxfp8_zero_centered_rms_norm_quantize", "mxfp8_add_zero_centered_rms_norm_quantize",
+    "mxfp8_gemm_epilogue", "mxfp8_gemm_glu_quantize", "mxfp8_qkv_rope_epilogue",
+    "mxfp8_qkv_rope_split", "mxfp8_qkv_rope_kvcache",
+    "hifloat8_layer_norm_quantize", "hifloat8_rms_norm_quantize",
+    "hifloat8_zero_centered_rms_norm_quantize", "hifloat8_add_rms_norm_quantize",
+    "hifloat8_add_zero_centered_rms_norm_quantize", "hifloat8_modulated_rms_norm_quantize",
+    "hifloat8_gated_residual_modulated_rms_norm_quantize", "hifloat8_identity_layer_norms_quantize",
+    "hifloat8_gemm_epilogue", "hifloat8_gemm_glu_quantize", "hifloat8_qkv_rope_epilogue",
+    "hifloat8_qkv_rope_split", "hifloat8_qkv_rope_kvcache", "hifloat8_gemm_rope",
+    "hifloat8_qkv_norm_rope_kvcache", "hifloat8_qkv_norm_rope_kvcache_hf8",
+    "hifloat8_cube_action_splitkv", "hifloat8_qkv_norm_rope_prefill_hf8",
+    "hifloat8_cube_prefill_causal",
+    "hifloat8_gemm_silu_mul", "hifloat8_gemm_residual",
+    "hifloat8_gated_causal_attention", "hifloat8_gated_kvcache_attention",
+})
 
 for _spec in (
     OpSpec("linear", "linear(x, weight, bias=None) -> Tensor", reference.linear),

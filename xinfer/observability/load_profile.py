@@ -30,18 +30,30 @@ import numpy as np
 import torch
 
 
+from xinfer.platforms.devices import device_module_for
+
+
 class SpanRecorder:
     """Span sink keeping the engine's ``admit``, ``stage::`` and ``wait`` spans; other spans are ignored.
 
     Attributes:
         admits: ``{request id: (robot, start, end)}``, host times of the upload at admission.
         dispatches: one dict per stage dispatch: ``stage``, ``lane``, ``batch_size``, ``requests`` (ids), host
-            ``start`` and ``end``, and on CUDA the events ``began`` (before the lane's waits), ``waited`` (after
-            them) and ``ended`` (after the stage and its handoff copies); None on the CPU.
+            ``start`` and ``end``, and on CUDA or NPU the events ``began`` (before the lane's waits), ``waited``
+            (after them) and ``ended`` (after the stage and its handoff copies); None on the CPU.
     """
 
-    def __init__(self, cuda: bool):
-        self.cuda = cuda
+    def __init__(self, device=None, *, cuda: bool | None = None):
+        if cuda is not None:
+            self._device_module = torch.cuda if cuda else None
+        elif isinstance(device, bool):
+            self._device_module = torch.cuda if device else None
+        elif device is None:
+            self._device_module = None
+        else:
+            self._device_module = device_module_for(device)
+        self.cuda = self._device_module is torch.cuda
+        self.device = device
         self.admits: dict[int, tuple] = {}
         self.dispatches: list[dict] = []
         self._current = threading.local()
@@ -57,9 +69,9 @@ class SpanRecorder:
 
     def _event(self):
         """A timing event on the current stream (the lane's, inside a dispatch), or None on the CPU."""
-        if not self.cuda:
+        if self._device_module is None:
             return None
-        event = torch.cuda.Event(enable_timing=True)
+        event = self._device_module.Event(enable_timing=True)
         event.record()
         return event
 
