@@ -2,7 +2,7 @@
 
 English | [简体中文](hif8.zh-CN.md)
 
-XInfer supports **Calibrated Per-Tensor Static HiF8** (`quantization="hif8"`) on Huawei Ascend 950DT (`ascend950dt9582`, CANN 9.3.0) for **WALL-OSS-0.5** and **WALL-OSS-1.0-Nano**, with zero changes to CUDA/NV, platform, or RPU code paths. For full numeric analysis, kernel design, and empirical benchmark breakdowns, see the [Ascend 950DT HiF8 Technical Report](ascend950dt_hif8_report.md).
+XInfer supports **Calibrated Per-Tensor Static HiF8** (`quantization="hif8"`) on Huawei Ascend 950DT (`ascend950dt9582`, CANN 9.3.0) for **WALL-OSS-0.5** and **WALL-OSS-1.0-Nano**, with zero changes to CUDA/NV, platform, or RPU code paths. For full numeric analysis, kernel design, coupled `__mix__(1, 2)` `L0C -> UB` SuperKernel pipelines, and empirical benchmark breakdowns, see the [Ascend 950DT HiF8 Technical Report](ascend950dt_hif8_report.md) and the [Ascend 950DT Dataflow Report](ascend950dt_dataflow.md).
 
 ## Overview
 
@@ -15,7 +15,7 @@ Ascend 950DT (`arch35`) provides native silicon support for **HiFloat8 (`HiF8`)*
 | High-precision retained layers | `vision.patch_embed`, `embed_tokens`, `action_head`, norms | `vision.patch_embed`, `embed_tokens`, GDN `in_a`/`in_b` & recurrence, AdaRMS `dense`, `flow_head`, norms |
 | Runtime-fused shared-scale groups | All QKV projections pre-fused in safetensors (`0` load-time re-quantizations) | 24 groups / 72 keys (18 GDN `qkv_z` + 6 Prefill QKV + 6 Action QKV; direct `uint8` loader permutation) |
 | Closed-loop SwiGLU balancing | 35 `(gate_up, down)` pairs (70 balanced projections) | 19 `(gate_up, down)` pairs (38 balanced projections) |
-| Custom Ascend 950DT kernels | 21 fused kernels in `src/hif8/` (7 TileLang `.py` + 10 vector `.asc` + 4 Cube `.asc`) | Same `xinfer_kernels_ascend.so` build (plus shared `mx_qkv_bias_rope_kvcache`) |
+| Custom Ascend 950DT kernels | 24 fused kernels in `src/hif8/` (7 TileLang `.py` + 10 vector `.asc` + 4 Cube `.asc` + 3 coupled `__mix__(1, 2)` `L0C -> UB` SuperKernels `.asc`) | Same `xinfer_kernels_ascend.so` build (plus shared `mx_qkv_bias_rope_kvcache`) |
 
 ## Calibration and Export
 

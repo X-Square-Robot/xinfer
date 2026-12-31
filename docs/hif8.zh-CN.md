@@ -2,7 +2,7 @@
 
 [English](hif8.md) | 简体中文
 
-XInfer 在华为昇腾 950DT（`ascend950dt9582`，CANN 9.3.0）上为 **WALL-OSS-0.5** 和 **WALL-OSS-1.0-Nano** 提供 **带校准的逐张量静态 HiF8（Calibrated Per-Tensor Static HiF8）** 推理支持（`quantization="hif8"`），对 CUDA/NV、平台公共层与 RPU 代码路径零侵入。完整的数值机理分析、算子融合设计与实测数据详见 [昇腾 950DT HiF8 技术研究报告](ascend950dt_hif8_report.zh-CN.md)。
+XInfer 在华为昇腾 950DT（`ascend950dt9582`，CANN 9.3.0）上为 **WALL-OSS-0.5** 和 **WALL-OSS-1.0-Nano** 提供 **带校准的逐张量静态 HiF8（Calibrated Per-Tensor Static HiF8）** 推理支持（`quantization="hif8"`），对 CUDA/NV、平台公共层与 RPU 代码路径零侵入。完整的数值机理分析、算子融合设计、耦合 `__mix__(1, 2)` `L0C -> UB` SuperKernel 管线与实测数据详见 [昇腾 950DT HiF8 技术研究报告](ascend950dt_hif8_report.zh-CN.md) 与 [昇腾 950DT 数据流报告](ascend950dt_dataflow.zh-CN.md)。
 
 ## 概述
 
@@ -15,7 +15,7 @@ XInfer 在华为昇腾 950DT（`ascend950dt9582`，CANN 9.3.0）上为 **WALL-OS
 | 保留高精度层 | `vision.patch_embed`、`embed_tokens`、`action_head`、归一化层 | `vision.patch_embed`、`embed_tokens`、GDN `in_a`/`in_b` 与递推扫描、AdaRMS `dense`、`flow_head`、归一化层 |
 | 运行时融合共享缩放组 | 所有 QKV 投影在 safetensors 中已预融合（加载期 `0` 次二次量化） | 24 组 / 72 键（18 组 GDN `qkv_z` + 6 组 Prefill QKV + 6 组 Action QKV；Loader `uint8` 直拼重排） |
 | 全 MLP 闭环 SwiGLU 均衡 | 35 对 `(gate_up, down)`（共 70 个均衡投影层） | 19 对 `(gate_up, down)`（共 38 个均衡投影层） |
-| 昇腾 950DT 定制核 | `src/hif8/` 下 21 个融合核（7 个 TileLang `.py` + 10 个 Vector `.asc` + 4 个 Cube `.asc`） | 共用同一 `xinfer_kernels_ascend.so` 构建产物（并复用 `mx_qkv_bias_rope_kvcache`） |
+| 昇腾 950DT 定制核 | `src/hif8/` 下 24 个融合核（7 个 TileLang `.py` + 10 个 Vector `.asc` + 4 个 Cube `.asc` + 3 个耦合 `__mix__(1, 2)` `L0C -> UB` SuperKernel `.asc`） | 共用同一 `xinfer_kernels_ascend.so` 构建产物（并复用 `mx_qkv_bias_rope_kvcache`） |
 
 ## 校准与权重导出
 

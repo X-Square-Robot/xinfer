@@ -91,7 +91,7 @@ cost = op_cost("linear", args, kwargs, outputs)  # OpCost(flops, read_bytes, wri
 - **read_bytes**, **write_bytes**: each tensor once, as stored: BF16 or FP32; E4M3 elements and E8M0 scales (MXFP8);
   packed E2M1 elements and E4M3 scales (NVFP4); scales in the swizzled layout with its padding. Of a cache, only the
   rows read or written count. Intermediates are not counted.
-- **pipe**: `bf16`, `fp16` or `fp32` by input dtype, `mxfp8`, `nvfp4`, or `memory` for data movement only.
+- **pipe**: `bf16`, `fp16` or `fp32` by input dtype, `mxfp8`, `hif8`, `nvfp4`, or `memory` for data movement only.
 
 The operators that do matrix products have explicit formulas (`FORMULAS`), which take the operator's arguments under
 the reference implementation's parameter names:
@@ -112,6 +112,7 @@ the reference implementation's parameter names:
 | `kvcache_attention` | 4·D·B·H·L·S | input dtype | padded; reads the S − L cache columns, writes the own keys and values into both caches |
 | `prefix_kvcache_attention` | 4·D·B·H·M·(new_pos + M) | input dtype | padded: prefix lengths and `flash_mask` are device data; reads cache rows [0, new_pos + M) |
 | `chunk_gated_delta_rule` | per chunk of C = 64 and head: 2C²(3Dk + 2Dv) + 6C·Dk·Dv + (C−1)C(2C−1)/3 | input dtype | the chunked form over the length padded to C |
+| `identity_mlp_chain`, `post_attn_mlp_norm`, `gated_post_attn_mlp`, `hifloat8_*` macro blocks | 2·M·Σ(N·K) across fused projections | input dtype or `hif8` | reads weights, scales, norms and modulations; on-chip `L0C -> UB` / L2 intermediates are not counted |
 
 Every other operator (norms, elementwise operators, rotary embeddings, the depthwise `causal_conv1d`, the quantizers) has the generic cost: 0 FLOPs on the `memory` pipe,
 every tensor argument read once and every output tensor written once. Costs read only shapes, dtypes and host-side
@@ -154,6 +155,8 @@ limit with the SM clock at 2617–2632 MHz (maximum 3090 MHz).
   16 rows or at least 8192 outputs, which can run faster than this peak.
 - NVFP4: `torch._scaled_mm` of NVFP4 operands with E4M3 scales per 16 elements, 8192³.
 - DRAM: `copy_` of 1 GiB, bytes read and written / time.
+
+`PEAKS` also includes `Ascend950DT_9582` (`bf16: 428.8 TFLOP/s`, `mxfp8: 785.5 TFLOP/s`, `hif8: 845.8 TFLOP/s`, `dram: 3299 GB/s`), measured at steady state on CANN 9.3.0 with `8192³` `FRACTAL_NZ` GEMMs and `1 GiB` `copy_` (see the [Ascend 950DT dataflow report](ascend950dt_dataflow.md#11-silicon-microarchitecture-and-measured-steady-state-roofline-ridges)).
 
 Short bursts can run at higher clocks than this steady state, so a call can also beat its bound that way.
 
@@ -218,9 +221,9 @@ since it runs one request at a time.
    stay in step while the responses come within the period, the worst case for the queues. The times depend on
    this arrival pattern: `benchmarks/robot_load.py` against `xinfer-serve` lies between the two.
 3. **Record.** A span sink (`load_profile.SpanRecorder`) keeps the engine's `admit`, `stage::` and `wait` spans:
-   host times and, on CUDA, timing events on the lane's stream at their ends, read after the load, so nothing
+   host times and, on CUDA or Ascend NPU, timing events on the lane's stream at their ends, read after the load, so nothing
    synchronizes while it runs. A dispatch's first event runs on its free lane at about the dispatch's host time,
-   which places the GPU times on the host clock.
+   which places the accelerator times on the host clock.
 
 Segments per request (ms):
 
