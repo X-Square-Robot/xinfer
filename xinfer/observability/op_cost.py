@@ -38,7 +38,7 @@ class OpCost:
         read_bytes: bytes read: weights and their scales, activations, caches, tables.
         write_bytes: bytes written.
         pipe: the compute pipe ``flops`` run on: ``"bf16"``, ``"fp16"`` or ``"fp32"`` (by input dtype), ``"mxfp8"``,
-            ``"nvfp4"``, or ``"memory"`` for data movement only.
+            ``"hif8"``, ``"nvfp4"``, or ``"memory"`` for data movement only.
     """
 
     flops: int
@@ -287,6 +287,97 @@ def flow_velocity_euler(x, h, weight, dt, dof_mask=None, padding_velocity=None, 
     return OpCost(2 * h.numel() * weight.shape[0], read, _bytes(x), _PIPES[torch.promote_types(h.dtype, weight.dtype)])
 
 
+# ------------------------------------------------------------ macro dataflow blocks (BF16 & HiFloat8)
+def identity_mlp_chain(h, branch, gate, gate_up_weights, down_weights, modulations, eps, *,
+                       pinned_modulations=None, pinned_rows=None, down_transposed=True) -> OpCost:
+    """Chain of ``L`` Identity-Mixer + SwiGLU MLP blocks on the pipe of ``h.dtype``; intermediates stay on chip."""
+    m = h.numel() // h.shape[-1]
+    flops = sum(
+        2 * m * (gu.shape[0] * gu.shape[1] + dw.shape[0] * dw.shape[1])
+        for gu, dw in zip(gate_up_weights, down_weights)
+    )
+    read = _bytes(h, branch, gate, gate_up_weights, down_weights, modulations, pinned_modulations, pinned_rows)
+    gate_bytes = _bytes(h) if pinned_rows is not None else _bytes(h) // h.shape[-2]
+    return OpCost(flops, read, 2 * _bytes(h) + gate_bytes, _PIPES[h.dtype])
+
+
+def post_attn_mlp_norm(attn_out, residual, o_weight, post_norm, gate_up, down_weight, next_norm, eps, *,
+                       o_transposed=False, down_transposed=False) -> OpCost:
+    """Fused ``o_proj -> add_rms_norm -> SwiGLU MLP -> add_rms_norm`` on the pipe of ``attn_out.dtype``."""
+    m = attn_out.numel() // attn_out.shape[-1]
+    flops = 2 * m * (
+        o_weight.shape[0] * o_weight.shape[1]
+        + gate_up.shape[0] * gate_up.shape[1]
+        + down_weight.shape[0] * down_weight.shape[1]
+    )
+    read = _bytes(attn_out, residual, o_weight, post_norm, gate_up, down_weight, next_norm)
+    return OpCost(flops, read, 2 * _bytes(residual), _PIPES[attn_out.dtype])
+
+
+def gated_post_attn_mlp(attn_out, residual, branch_gate, o_weight, post_mod, gate_up, down_weight, eps, *,
+                        pinned_post_mod=None, pinned_rows=None, o_transposed=True, down_transposed=True) -> OpCost:
+    """Fused ``o_proj -> gated_residual_modulated_rms_norm -> SwiGLU MLP`` on the pipe of ``attn_out.dtype``."""
+    m = attn_out.numel() // attn_out.shape[-1]
+    flops = 2 * m * (
+        o_weight.shape[0] * o_weight.shape[1]
+        + gate_up.shape[0] * gate_up.shape[1]
+        + down_weight.shape[0] * down_weight.shape[1]
+    )
+    read = _bytes(attn_out, residual, branch_gate, o_weight, post_mod, gate_up, down_weight,
+                  pinned_post_mod, pinned_rows)
+    gate_bytes = _bytes(residual) if pinned_rows is not None else _bytes(residual) // residual.shape[-2]
+    return OpCost(flops, read, 2 * _bytes(residual) + gate_bytes, _PIPES[attn_out.dtype])
+
+
+def hifloat8_identity_mlp_chain(h, branch, gate, gate_up_weights, down_weights, gate_up_act_scales,
+                                down_act_scales, modulations, eps, *, pinned_modulations=None,
+                                pinned_rows=None) -> OpCost:
+    """Chain of ``L`` static HiFloat8 Identity-Mixer + SwiGLU MLP blocks on ``"hif8"``."""
+    m = h.numel() // h.shape[-1]
+    flops = sum(
+        2 * m * (gu[0].shape[0] * gu[0].shape[1] + dw[0].shape[0] * dw[0].shape[1])
+        for gu, dw in zip(gate_up_weights, down_weights)
+    )
+    read = _bytes(h, branch, gate, gate_up_weights, down_weights, gate_up_act_scales, down_act_scales,
+                  modulations, pinned_modulations, pinned_rows)
+    gate_bytes = _bytes(h) if pinned_rows is not None else _bytes(h) // h.shape[-2]
+    return OpCost(flops, read, 2 * _bytes(h) + gate_bytes, "hif8")
+
+
+def hifloat8_post_attn_mlp_norm(attn_in, residual, o_weight, post_norm, gate_up_weight, down_weight,
+                                next_norm, eps, *, gate_up_act_scale, down_act_scale, o_act_scale=None,
+                                next_act_scale=None) -> OpCost:
+    """Fused static HiFloat8 ``o_proj -> add_rms_norm_quantize -> SwiGLU MLP -> add_rms_norm(_quantize)``."""
+    a_t = attn_in[0] if isinstance(attn_in, (tuple, list)) else attn_in
+    m = a_t.numel() // a_t.shape[-1]
+    flops = 2 * m * (
+        o_weight[0].shape[0] * o_weight[0].shape[1]
+        + gate_up_weight[0].shape[0] * gate_up_weight[0].shape[1]
+        + down_weight[0].shape[0] * down_weight[0].shape[1]
+    )
+    read = _bytes(attn_in, residual, o_weight, post_norm, gate_up_weight, down_weight, next_norm,
+                  gate_up_act_scale, down_act_scale, o_act_scale, next_act_scale)
+    write = _bytes(residual) + (residual.numel() + 4 if next_act_scale is not None else _bytes(residual))
+    return OpCost(flops, read, write, "hif8")
+
+
+def hifloat8_gated_post_attn_mlp(attn_in, residual, branch_gate, o_weight, post_mod, gate_up_weight,
+                                 down_weight, eps, *, gate_up_act_scale, down_act_scale, o_act_scale=None,
+                                 pinned_post_mod=None, pinned_rows=None) -> OpCost:
+    """Fused static HiFloat8 ``o_proj -> gated_residual_modulated_rms_norm_quantize -> SwiGLU MLP``."""
+    a_t = attn_in[0] if isinstance(attn_in, (tuple, list)) else attn_in
+    m = a_t.numel() // a_t.shape[-1]
+    flops = 2 * m * (
+        o_weight[0].shape[0] * o_weight[0].shape[1]
+        + gate_up_weight[0].shape[0] * gate_up_weight[0].shape[1]
+        + down_weight[0].shape[0] * down_weight[0].shape[1]
+    )
+    read = _bytes(attn_in, residual, branch_gate, o_weight, post_mod, gate_up_weight, down_weight,
+                  gate_up_act_scale, down_act_scale, o_act_scale, pinned_post_mod, pinned_rows)
+    gate_bytes = _bytes(residual) if pinned_rows is not None else _bytes(residual) // residual.shape[-2]
+    return OpCost(flops, read, 2 * _bytes(residual) + gate_bytes, "hif8")
+
+
 # Operator name -> formula, for the operators that do matrix products.
 FORMULAS: dict[str, Callable[..., OpCost]] = {formula.__name__: formula for formula in (
     linear, conv2d, chunk_gated_delta_rule, causal_attention, action_attention, masked_joint_attention,
@@ -295,7 +386,9 @@ FORMULAS: dict[str, Callable[..., OpCost]] = {formula.__name__: formula for form
     mxfp8_qkv_rope_kvcache,
     nvfp4_gemm, nvfp4_gemm_epilogue, nvfp4_gemm_glu_quantize, nvfp4_qkv_rope_epilogue, gemm_epilogue, gemm_split,
     gemm_glu_epilogue, gemm_add_rms_norm, mlp_add_rms_norm, qkv_rope_epilogue, qkv_rope_kvcache,
-    prefix_kvcache_attention, flow_velocity_euler)}
+    prefix_kvcache_attention, flow_velocity_euler, identity_mlp_chain, post_attn_mlp_norm,
+    gated_post_attn_mlp, hifloat8_identity_mlp_chain, hifloat8_post_attn_mlp_norm,
+    hifloat8_gated_post_attn_mlp)}
 FORMULAS["mxfp8_qkv_rope_split"] = mxfp8_qkv_rope_epilogue
 FORMULAS["qkv_rope_split"] = qkv_rope_epilogue
 _SIGNATURES = {name: inspect.signature(fn) for name, fn in FORMULAS.items()}

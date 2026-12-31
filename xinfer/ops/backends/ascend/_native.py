@@ -17,11 +17,11 @@ import logging
 import os
 import re
 import types
-import weakref
 from pathlib import Path
-from threading import Lock
 
 import torch
+
+from xinfer.ops.backends._runtime import Carver as Carver, RuntimeState
 
 try:  # the NPU stream and device APIs live on the TorchNPU extension, as the other Ascend modules import it
     import torch_npu  # noqa: F401 - registers the npu device and torch.npu
@@ -173,16 +173,16 @@ def launch_kernel(name, tensors, scalars=()):
     return True
 
 
-_scratch = {}  # (name, device index, stream) -> uint8 tensor
-_retired = []  # outgrown buffers a captured NPU graph may still point at
+_STATE = RuntimeState("npu")
+_scratch = _STATE.scratch_cache  # (name, device index, stream) -> uint8 tensor
+_retired = _STATE.retired  # outgrown buffers a captured NPU graph may still point at
+_derived = _STATE.derived_cache  # weight identity and layout -> (weak owner, derived tensor)
+_derived_lock = _STATE._derived_lock
 
 
 def capturing(device) -> bool:
     """Whether the current stream of ``device`` is capturing an NPU graph."""
-    if device.index is None or device.index == torch.npu.current_device():
-        return torch.npu.is_current_stream_capturing()
-    with torch.npu.device(device):
-        return torch.npu.is_current_stream_capturing()
+    return _STATE.capturing(device)
 
 
 def scratch(name, nbytes, device, zeroed=False):
@@ -192,49 +192,7 @@ def scratch(name, nbytes, device, zeroed=False):
     concurrent streams reading one buffer corrupted results before. ``zeroed``: cleared when allocated, for
     kernels that leave their flags zeroed.
     """
-    if nbytes == 0:
-        return None
-    key = (name, device.index, torch.npu.current_stream(device).npu_stream)
-    buf = _scratch.get(key)
-    if buf is None or buf.numel() < nbytes:
-        if capturing(device):
-            raise RuntimeError(f"{name} needs {nbytes} scratch bytes on a stream that is capturing an NPU graph; "
-                               "run each shape once before capture")
-        if buf is not None and getattr(buf, "_in_graph", False):
-            _retired.append(buf)
-        buf = (torch.zeros if zeroed else torch.empty)(max(int(nbytes), 4096), dtype=torch.uint8, device=device)
-        _scratch[key] = buf
-    if not getattr(buf, "_in_graph", False) and capturing(device):
-        buf._in_graph = True
-    return buf
-
-
-class Carver:
-    """Hands out 256-byte aligned slices of one scratch buffer in order."""
-
-    ALIGN = 256
-
-    def __init__(self, buf):
-        self.buf, self.off = buf, 0
-
-    @classmethod
-    def size(cls, *nbytes):
-        return sum((b + cls.ALIGN - 1) // cls.ALIGN * cls.ALIGN for b in nbytes)
-
-    def take(self, nbytes):
-        piece = self.buf[self.off : self.off + nbytes]
-        self.off += self.size(nbytes)
-        return piece
-
-    def tensor(self, shape, dtype):
-        count = 1
-        for dim in shape:
-            count *= dim
-        return self.take(count * torch.empty((), dtype=dtype).element_size()).view(dtype).view(shape)
-
-
-_derived = {}  # weight identity and layout -> (weak owner, derived tensor)
-_derived_lock = Lock()
+    return _STATE.scratch(name, nbytes, device, zeroed=zeroed, cache=_scratch, retired=_retired, capturing_fn=capturing)
 
 
 def derived(what, weight, make):
@@ -244,28 +202,7 @@ def derived(what, weight, make):
     stay alive across warmup and capture: a storage address does not identify a logical weight.
     Neither the cache nor its cleanup callback keeps the source weight alive.
     """
-    owner = weight if weight._base is None else weight._base
-    version = None if owner.is_inference() else owner._version
-    key = (what, weight.device, weight.dtype, id(owner), weight.data_ptr(),
-           tuple(weight.shape), weight.stride(), version)
-    entry = _derived.get(key)
-    if entry is not None and entry[0]() is owner:
-        return entry[1]
-    with _derived_lock:
-        entry = _derived.get(key)
-        if entry is not None and entry[0]() is owner:
-            return entry[1]
-        if capturing(weight.device):
-            raise RuntimeError(f"the {what} form of a weight is built on its first call, which must not be inside "
-                               "an NPU graph capture; retain its owner through warmup and capture")
-        result = make()
-
-        def discard(reference):
-            if _derived.get(key, (None,))[0] is reference:
-                _derived.pop(key, None)
-
-        _derived[key] = weakref.ref(owner, discard), result
-        return result
+    return _STATE.derived(what, weight, make, cache=_derived, capturing_fn=capturing)
 
 
 # ---- the C-ABI composition bridges of the core family library (src/common/) ------------------

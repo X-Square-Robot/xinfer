@@ -212,3 +212,12 @@ def flow_velocity_euler(x, h, weight, dt, dof_mask=None, padding_velocity=None, 
     tier = "measured" if denoise_output_euler_takes(x, h, weight) else "can_run"
     note_route(f"{tier} (denoise_output_euler)")
     return out
+
+
+@register("action_step_preamble", backend="cuda", **NATIVE)
+def action_step_preamble(positions, inv_freq, mrope_section, prefix_p, *, inference_delay=None, noise=None,
+                         prefix=None, padding_action=None):
+    return reference_flow.action_step_preamble(
+        positions, inv_freq, mrope_section, prefix_p,
+        inference_delay=inference_delay, noise=noise, prefix=prefix, padding_action=padding_action,
+    )

@@ -563,3 +563,46 @@ def test_hif8_rejects_missing_fused_slice_or_single_act_scale_and_accepts_overri
             )
             out = _sample(model, _inputs(model))
         assert out.shape == (1, H, D) and torch.isfinite(out).all()
+
+
+def test_unified_trunk_uses_macro_ops_without_dataflow_fork(tiny, tmp_path):
+    from xinfer.models.wall_oss_1_0_nano.model import WallOSS10Nano
+    from xinfer.models.wall_oss_1_0_nano.optimized import OptimizedAction
+
+    assert not hasattr(WallOSS10Nano, "resolve_op_backends")
+    assert not hasattr(OptimizedAction, "_forward_dataflow")
+
+    seen_ops: set[str] = set()
+
+    def record(implementation):
+        def call(*args, **kwargs):
+            seen_ops.add(implementation.op)
+            return implementation.function(*args, **kwargs)
+
+        return call
+
+    table = ops.registry.build_table(resolve_platform("cpu")).wrapped(record)
+    with ops.use_ops(table):
+        bf16_model = WallOSS10Nano.from_checkpoint(tiny.checkpoint, device="cpu")
+    assert not hasattr(bf16_model, "dataflow_enabled")
+    assert not hasattr(bf16_model.action, "dataflow")
+    _sample(bf16_model, _inputs(bf16_model))
+    assert {"add_layer_norm_cast", "action_step_preamble", "identity_mlp_chain", "gated_post_attn_mlp"} <= seen_ops
+
+    seen_ops.clear()
+    ckpt_dir = write_prequantized_hif8_checkpoint(
+        Path(tiny.checkpoint), tmp_path / "unified_hif8",
+        groups={"vision": "hif8", "prefill": "hif8", "action": "hif8"},
+        quantize_attention=True,
+        exclude_substrings=(
+            "embed_tokens", "pos_embed", "patch_embed", "layernorm_action", "norm_action",
+            "action_processor.", "linear_attn.in_proj_b", "linear_attn.in_proj_a",
+        ),
+    )
+    with ops.use_ops(table):
+        hf8_model = WallOSS10Nano.from_checkpoint(
+            ckpt_dir, device="cpu", numerics="optimized",
+            quantization={"options": {"hif8": {"allow_cpu": True}}},
+        )
+    _sample(hf8_model, _inputs(hf8_model))
+    assert {"action_step_preamble", "hifloat8_identity_mlp_chain", "hifloat8_gated_post_attn_mlp"} <= seen_ops

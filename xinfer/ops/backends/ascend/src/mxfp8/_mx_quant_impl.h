@@ -91,7 +91,7 @@ __aicore__ inline void _mx_quant_impl(
 
       asc_sync_wait(PIPE_V, PIPE_MTE2, static_cast<event_t>(slot));
       asc_copy_gm2ub_align(x_ub, x_bytes + g_idx * 128 * ELEM_B,
-          1, x_len, 0, 0, false, static_cast<asc_load_l2_cache_mode>(0), (uint64_t)x_len, x_len);
+          1, x_len, 0, 0, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, (uint64_t)x_len, x_len);
       asc_sync_notify(PIPE_MTE2, PIPE_V, static_cast<event_t>(2 + slot));
       asc_sync_wait(PIPE_MTE2, PIPE_V, static_cast<event_t>(2 + slot));
       asc_sync_wait(PIPE_MTE3, PIPE_V, static_cast<event_t>(4 + slot));
@@ -104,9 +104,9 @@ __aicore__ inline void _mx_quant_impl(
       asc_sync_notify(PIPE_V, PIPE_MTE3, static_cast<event_t>(6 + slot));
       asc_sync_wait(PIPE_V, PIPE_MTE3, static_cast<event_t>(6 + slot));
       asc_copy_ub2gm_align(q + g_idx * 128, q_ub,
-          1, q_len, static_cast<asc_store_l2_cache_mode>(0), (uint64_t)q_len, q_len);
+          1, q_len, asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, (uint64_t)q_len, q_len);
       asc_copy_ub2gm_align((__gm__ uint8_t*)(s + g_idx), (__ubuf__ uint8_t*)s_ub,
-          1, s_len, static_cast<asc_store_l2_cache_mode>(0), (uint64_t)s_len, s_len);
+          1, s_len, asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, (uint64_t)s_len, s_len);
       asc_sync_notify(PIPE_MTE3, PIPE_V, static_cast<event_t>(4 + slot));
     }
     asc_sync_wait(PIPE_V, PIPE_MTE2, static_cast<event_t>(0));
@@ -150,7 +150,7 @@ __aicore__ inline void _mx_quant_impl(
     }
     uint32_t x_len = (uint32_t)(cur_cols * ELEM_B);
     asc_copy_gm2ub_align(x_ub, x_bytes + (r * ldx + c0) * ELEM_B,
-        1, x_len, 0, 0, false, static_cast<asc_load_l2_cache_mode>(0), (uint64_t)x_len, x_len);
+        1, x_len, 0, 0, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, (uint64_t)x_len, x_len);
     asc_sync_notify(PIPE_MTE2, PIPE_V, static_cast<event_t>(2 + slot));
     asc_sync_wait(PIPE_MTE2, PIPE_V, static_cast<event_t>(2 + slot));
     asc_sync_wait(PIPE_MTE3, PIPE_V, static_cast<event_t>(4 + slot));
@@ -165,9 +165,9 @@ __aicore__ inline void _mx_quant_impl(
     uint32_t q_len = (uint32_t)cur_cols;
     uint32_t s_len = (uint32_t)(cur_groups * 4);
     asc_copy_ub2gm_align(q + r * k + c0, q_ub,
-        1, q_len, static_cast<asc_store_l2_cache_mode>(0), (uint64_t)q_len, q_len);
+        1, q_len, asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, (uint64_t)q_len, q_len);
     asc_copy_ub2gm_align((__gm__ uint8_t*)(s + r * n_groups + (c0 >> 7)), (__ubuf__ uint8_t*)s_ub,
-        1, s_len, static_cast<asc_store_l2_cache_mode>(0), (uint64_t)s_len, s_len);
+        1, s_len, asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, (uint64_t)s_len, s_len);
     asc_sync_notify(PIPE_MTE3, PIPE_V, static_cast<event_t>(4 + slot));
   }
   asc_sync_wait(PIPE_V, PIPE_MTE2, static_cast<event_t>(0));

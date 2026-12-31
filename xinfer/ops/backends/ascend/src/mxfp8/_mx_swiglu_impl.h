@@ -173,8 +173,9 @@ __simd_vf__ inline void _swiglu_mx_bf16_split_vf(
 
 template <bool IS_BF16>
 static inline int64_t _swiglu_row_batch(int64_t rows, int64_t half_k) {
-  int64_t max_b = IS_BF16 ? ((half_k <= 4096) ? 4 : ((half_k <= 8192) ? 2 : 1))
-                          : ((half_k <= 2048) ? 4 : ((half_k <= 4096) ? 2 : 1));
+  int64_t max_b = IS_BF16
+      ? ((half_k <= 2048) ? 8 : ((half_k <= 4096) ? 6 : ((half_k <= 6144) ? 3 : ((half_k <= 11264) ? 2 : 1))))
+      : ((half_k <= 2048) ? 6 : ((half_k <= 3584) ? 3 : ((half_k <= 6144) ? 2 : 1)));
   return _mx_pick_batch(rows, max_b);
 }
 
@@ -212,7 +213,7 @@ __aicore__ inline void _swiglu_whole_row_impl(
 
     asc_sync_wait(PIPE_V, PIPE_MTE2, static_cast<event_t>(slot));
     asc_copy_gm2ub_align(gu_ub, gu_bytes + r * (2 * half_k) * ELEM_B,
-        1, gu_len, 0, 0, false, static_cast<asc_load_l2_cache_mode>(0), (uint64_t)gu_len, gu_len);
+        1, gu_len, 0, 0, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, (uint64_t)gu_len, gu_len);
     asc_sync_notify(PIPE_MTE2, PIPE_V, static_cast<event_t>(2 + slot));
     asc_sync_wait(PIPE_MTE2, PIPE_V, static_cast<event_t>(2 + slot));
     asc_sync_wait(PIPE_MTE3, PIPE_V, static_cast<event_t>(4 + slot));
@@ -225,9 +226,9 @@ __aicore__ inline void _swiglu_whole_row_impl(
     asc_sync_notify(PIPE_V, PIPE_MTE3, static_cast<event_t>(6 + slot));
     asc_sync_wait(PIPE_V, PIPE_MTE3, static_cast<event_t>(6 + slot));
     asc_copy_ub2gm_align(q + r * half_k, q_ub,
-        1, q_len, static_cast<asc_store_l2_cache_mode>(0), (uint64_t)q_len, q_len);
+        1, q_len, asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, (uint64_t)q_len, q_len);
     asc_copy_ub2gm_align((__gm__ uint8_t*)(s + r * ng_row), (__ubuf__ uint8_t*)s_ub,
-        1, s_len, static_cast<asc_store_l2_cache_mode>(0), (uint64_t)s_len, s_len);
+        1, s_len, asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, (uint64_t)s_len, s_len);
     asc_sync_notify(PIPE_MTE3, PIPE_V, static_cast<event_t>(4 + slot));
   }
   asc_sync_wait(PIPE_V, PIPE_MTE2, static_cast<event_t>(0));
@@ -289,9 +290,9 @@ __aicore__ inline void _swiglu_tiled_impl(
     int64_t g_gm = (r * ldg + c0) * ELEM_B;
     int64_t u_gm = (r * ldg + half_k + c0) * ELEM_B;
     asc_copy_gm2ub_align(g_ub, gu_bytes + g_gm,
-        1, in_len, 0, 0, false, static_cast<asc_load_l2_cache_mode>(0), (uint64_t)in_len, in_len);
+        1, in_len, 0, 0, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, (uint64_t)in_len, in_len);
     asc_copy_gm2ub_align(u_ub, gu_bytes + u_gm,
-        1, in_len, 0, 0, false, static_cast<asc_load_l2_cache_mode>(0), (uint64_t)in_len, in_len);
+        1, in_len, 0, 0, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, (uint64_t)in_len, in_len);
     asc_sync_notify(PIPE_MTE2, PIPE_V, static_cast<event_t>(2 + slot));
     asc_sync_wait(PIPE_MTE2, PIPE_V, static_cast<event_t>(2 + slot));
     asc_sync_wait(PIPE_MTE3, PIPE_V, static_cast<event_t>(4 + slot));
@@ -306,9 +307,9 @@ __aicore__ inline void _swiglu_tiled_impl(
     uint32_t q_len = (uint32_t)cur_cols;
     uint32_t s_len = (uint32_t)(cur_groups * 4);
     asc_copy_ub2gm_align(q + r * half_k + c0, q_ub,
-        1, q_len, static_cast<asc_store_l2_cache_mode>(0), (uint64_t)q_len, q_len);
+        1, q_len, asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, (uint64_t)q_len, q_len);
     asc_copy_ub2gm_align((__gm__ uint8_t*)(s + r * n_groups + (c0 >> 7)), (__ubuf__ uint8_t*)s_ub,
-        1, s_len, static_cast<asc_store_l2_cache_mode>(0), (uint64_t)s_len, s_len);
+        1, s_len, asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, (uint64_t)s_len, s_len);
     asc_sync_notify(PIPE_MTE3, PIPE_V, static_cast<event_t>(4 + slot));
   }
   asc_sync_wait(PIPE_V, PIPE_MTE2, static_cast<event_t>(0));

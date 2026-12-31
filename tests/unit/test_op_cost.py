@@ -33,6 +33,12 @@ DELTA_RULE = 4 * (2 * 64 * 64 * (3 * 16 + 2 * 32) + 3 * 2 * 64 * 16 * 32 + sum(2
 KV_CACHE = t(2, 12, 2, 16)  # sequence-major cache of Q's batch and heads, 12 rows: 1536 bytes
 # Flow rows: B = 1, M = 6, A = 4 FP32 values and a K = 32 BF16 stream.
 VALUES, STREAM = t(1, 6, 4, dtype=F32), t(1, 6, 32)  # 96 and 384 bytes
+# Macro dataflow blocks: B = 1, M = 4, K = 64, I = 16, HD = 32; BF16 and HiFloat8 weights.
+H_FLOW, GATE1 = t(1, 4, 64), t(1, 1, 64)  # 512 and 128 bytes
+W_GU32, W_DN_T, W_O = t(32, 64), t(16, 64), t(64, 32)  # 4096, 2048, 4096 bytes
+MOD192, NORM_K = t(1, 192), t(64, dtype=F32)  # 384 and 256 bytes
+HF8_S, HF8_A = t(1, dtype=F32), t(4, 32, dtype=U8)  # 4 and 128 bytes
+HF8_WO, HF8_WGU, HF8_WDN = (t(64, 32, dtype=U8), HF8_S), (t(32, 64, dtype=U8), HF8_S), (t(64, 16, dtype=U8), HF8_S)
 
 # Operator -> (arguments, cost as flops, bytes read, bytes written, pipe), all inputs meta tensors: no data is read.
 FORMULA_CASES = {
@@ -103,6 +109,43 @@ FORMULA_CASES = {
     "prefix_kvcache_attention": ((Q, KV_CACHE, KV_CACHE, t(2, dtype=I32), 5),
                                  OpCost(4 * 16 * 2 * 4 * 5 * 10, 1280 + 8 + 2 * 1280, 1280, "bf16")),
     "flow_velocity_euler": ((VALUES, STREAM, t(4, 32), 0.1), OpCost(2 * 6 * 4 * 32, 96 + 384 + 256, 96, "bf16")),
+    # 2 layers of (gate_up [32, 64] + down_t [16, 64]), 4 modulations [1, 192]; branch/gate None -> gate_out [1, 1, 64].
+    "identity_mlp_chain": (
+        (H_FLOW, None, None, (W_GU32, W_GU32), (W_DN_T, W_DN_T), (MOD192,) * 4, 1e-6),
+        OpCost(2 * (2 * 4 * 32 * 64 + 2 * 4 * 16 * 64), 512 + 2 * 4096 + 2 * 2048 + 4 * 384, 512 + 512 + 128, "bf16"),
+    ),
+    # o_proj [64, 32] + gate_up [32, 64] + down [64, 16], two norms [64] FP32.
+    "post_attn_mlp_norm": (
+        (t(4, 32), H_FLOW, W_O, NORM_K, W_GU32, t(64, 16), NORM_K, 1e-6),
+        OpCost(2 * 4 * (64 * 32 + 32 * 64 + 64 * 16), 256 + 512 + 4096 + 256 + 4096 + 2048 + 256, 2 * 512, "bf16"),
+    ),
+    # o_proj [64, 32] + gate_up [32, 64] + down_t [16, 64]; pinned_rows None -> post_gate [1, 1, 64].
+    "gated_post_attn_mlp": (
+        (t(4, 32), H_FLOW, GATE1, W_O, MOD192, W_GU32, W_DN_T, 1e-6),
+        OpCost(2 * 4 * (64 * 32 + 32 * 64 + 64 * 16), 256 + 512 + 128 + 4096 + 384 + 4096 + 2048,
+               512 + 512 + 128, "bf16"),
+    ),
+    # Static HiF8 2-layer identity chain: down weights [64, 16], 4 act scales [1] FP32.
+    "hifloat8_identity_mlp_chain": (
+        (H_FLOW, H_FLOW, GATE1, (HF8_WGU, HF8_WGU), (HF8_WDN, HF8_WDN), (HF8_S, HF8_S), (HF8_S, HF8_S),
+         (MOD192,) * 4, 1e-6),
+        OpCost(2 * (2 * 4 * 32 * 64 + 2 * 4 * 16 * 64),
+               512 + 512 + 128 + 2 * (2048 + 4) + 2 * (1024 + 4) + 4 * 4 + 4 * 384, 512 + 512 + 128, "hif8"),
+    ),
+    # Static HiF8 post-attn MLP with quantized attn_in (uint8[4, 32], float32[1]) and BF16 next norm output.
+    "hifloat8_post_attn_mlp_norm": (
+        ((HF8_A, HF8_S), H_FLOW, HF8_WO, NORM_K, HF8_WGU, HF8_WDN, NORM_K, 1e-6),
+        {"gate_up_act_scale": HF8_S, "down_act_scale": HF8_S},
+        OpCost(2 * 4 * (64 * 32 + 32 * 64 + 64 * 16),
+               132 + 512 + 2052 + 256 + 2052 + 1028 + 256 + 8, 2 * 512, "hif8"),
+    ),
+    # Static HiF8 gated post-attn MLP with quantized attn_in.
+    "hifloat8_gated_post_attn_mlp": (
+        ((HF8_A, HF8_S), H_FLOW, GATE1, HF8_WO, MOD192, HF8_WGU, HF8_WDN, 1e-6),
+        {"gate_up_act_scale": HF8_S, "down_act_scale": HF8_S},
+        OpCost(2 * 4 * (64 * 32 + 32 * 64 + 64 * 16),
+               132 + 512 + 128 + 2052 + 384 + 2052 + 1028 + 8, 512 + 512 + 128, "hif8"),
+    ),
 }
 FORMULA_CASES["mxfp8_qkv_rope_split"] = FORMULA_CASES["mxfp8_qkv_rope_epilogue"]
 FORMULA_CASES["qkv_rope_split"] = FORMULA_CASES["qkv_rope_epilogue"]
@@ -117,8 +160,9 @@ def test_formulas_are_registered_operators_with_the_reference_parameters():
 
 @pytest.mark.parametrize("name", sorted(FORMULA_CASES))
 def test_formula(name):
-    args, expected = FORMULA_CASES[name]
-    assert op_cost(name, args, {}, None) == expected
+    case = FORMULA_CASES[name]
+    args, kwargs, expected = case if len(case) == 3 else (case[0], {}, case[1])
+    assert op_cost(name, args, kwargs, None) == expected
 
 
 def test_formula_variants():
@@ -143,6 +187,19 @@ def test_fused_formulas_read_their_optional_inputs():
     euler = {"dof_mask": VALUES, "padding_velocity": VALUES, "pinned": t(1, dtype=I32), "pinned_values": VALUES}
     assert op_cost("flow_velocity_euler", (VALUES, STREAM, t(4, 32, dtype=F32), 0.1), euler, None) == \
         OpCost(2 * 6 * 4 * 32, 96 + 384 + 512 + 3 * 96 + 4, 96, "fp32")  # an FP32 readout runs in FP32
+    pinned_rows = t(1, dtype=I32)
+    chained = op_cost(
+        "identity_mlp_chain", (H_FLOW, None, None, (W_GU32,), (W_DN_T,), (MOD192, MOD192), 1e-6),
+        {"pinned_modulations": (MOD192, MOD192), "pinned_rows": pinned_rows}, None,
+    )
+    assert chained.write_bytes == 3 * 512 and chained.pipe == "bf16"
+    hf8_quant_next = op_cost(
+        "hifloat8_post_attn_mlp_norm",
+        (t(4, 32), H_FLOW, HF8_WO, NORM_K, HF8_WGU, HF8_WDN, NORM_K, 1e-6),
+        {"gate_up_act_scale": HF8_S, "down_act_scale": HF8_S, "o_act_scale": HF8_S, "next_act_scale": HF8_S},
+        None,
+    )
+    assert hf8_quant_next.write_bytes == 512 + 256 + 4 and hf8_quant_next.pipe == "hif8"
 
 
 def test_other_operators_move_their_inputs_and_outputs_once():

@@ -12,6 +12,7 @@ reference composition. The public Euler operator preserves its input tensor.
 import torch
 
 from xinfer.ops.backends.ascend._support import PLATFORMS, PRIORITY, VERSION, partial, xc
+from xinfer.ops.reference.flow import action_step_preamble as reference_action_step_preamble
 from xinfer.ops.reference.flow import flow_input_embed as reference_flow_input_embed
 from xinfer.ops.reference.flow import flow_velocity_euler as reference_flow_velocity_euler
 from xinfer.ops.registry import register
@@ -46,3 +47,13 @@ def flow_velocity_euler(x, h, weight, dt, dof_mask=None, padding_velocity=None, 
     return _output_euler(x, h, weight, dt=dt, dof_mask=dof_mask, padding_velocity=padding_velocity,
                          pinned=None if pinned is None else pinned.to(torch.int32),
                          pinned_values=pinned_values, out=torch.empty_like(x))
+
+
+@register("action_step_preamble", backend="ascend", priority=PRIORITY, requires=xc,
+          version=VERSION, platforms=PLATFORMS)
+def action_step_preamble(positions, inv_freq, mrope_section, prefix_p, *, inference_delay=None, noise=None,
+                         prefix=None, padding_action=None):
+    return reference_action_step_preamble(
+        positions, inv_freq, mrope_section, prefix_p,
+        inference_delay=inference_delay, noise=noise, prefix=prefix, padding_action=padding_action,
+    )

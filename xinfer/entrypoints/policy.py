@@ -88,10 +88,10 @@ class Policy:
         """
         self.platform = resolve_platform(device)
         ops.registry.load_plugins()
+        model_cls = get_model_class(model)
         self.op_table = ops.registry.build_table(
             self.platform, backends=op_backends, reference_only=reference_ops
         )
-        model_cls = get_model_class(model)
         model_options = apply_image_preprocess_device(
             {**model_options, "image_preprocess_device": image_preprocess_device}, self.platform)
         with ops.use_ops(self.op_table):

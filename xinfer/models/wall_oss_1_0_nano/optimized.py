@@ -12,8 +12,9 @@ Differences to the reference:
   fixed flow times (``t_k`` of the generated rows, 1 of the pinned RTC rows), and the norms take them in FP32. The
   reference projects the modulations in BF16;
 - each step embeds ``[z | dof mask]`` in FP32 in one call; the full layers' ``[q | k | v | gate]`` GEMM, q/k norms,
-  RoPE and K/V append are one call, and attention reads the prompt K/V and the action keys from the head-major
-  cache, with the action mask as per-column row ranges;
+  RoPE and K/V append are one call, attention reads the prompt K/V and the action keys from the head-major cache,
+  and the post-attention residual norm + MLP run as ``gated_post_attn_mlp`` (or ``hifloat8_gated_post_attn_mlp``);
+  contiguous identity-mixer runs execute via ``identity_mlp_chain`` (or ``hifloat8_identity_mlp_chain``);
 - the readout uses the FP32 weight on the normed rows (FP32 accumulation) and the velocity stays FP32; the
   readout, the velocity of the uncommanded dimensions, the Euler step and the pinned rows are one call. The
   reference reads out with a BF16 GEMM and rounds the velocity to BF16.
@@ -26,7 +27,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from xinfer.loader import Source
-from xinfer.models.layers.quantization.config import canonical_method_name
+from xinfer.models.layers.quantization.stage import StageQuant
 from xinfer.models.wallx.optimized import (PREFILL_STAGE_OPS, VISION_STAGE_OPS, ParamGroup, column_ranges,
                                            q_k_v_gate, vision_prompt_weight_mapping)
 from xinfer.ops import active_ops
@@ -36,17 +37,20 @@ DTYPE = torch.bfloat16
 OPTIMIZED_STAGE_OPS = {
     "vision": VISION_STAGE_OPS,
     "prefill": PREFILL_STAGE_OPS,
-    "action": ("gemm_epilogue", "gemm_glu_epilogue", "qkv_norm_rope_kvcache", "gated_kvcache_attention",
-               "modulated_rms_norm", "gated_residual_modulated_rms_norm", "identity_layer_norms_", "flow_input_embed",
-               "flow_velocity_euler"),
+    "action": (
+        "action_step_preamble", "flow_input_embed", "modulated_rms_norm", "gated_residual_modulated_rms_norm",
+        "identity_layer_norms_", "identity_mlp_chain", "qkv_norm_rope_kvcache", "gated_kvcache_attention",
+        "gated_post_attn_mlp", "gemm_epilogue", "gemm_glu_epilogue", "flow_velocity_euler",
+    ),
 }
 ACTION_STAGE_OPS_HIF8 = (
-    "hifloat8_quantize", "hifloat8_gemm_epilogue", "hifloat8_gemm_glu_quantize",
+    "action_step_preamble", "hifloat8_quantize", "hifloat8_gemm_epilogue", "hifloat8_gemm_glu_quantize",
     "hifloat8_qkv_norm_rope_kvcache", "hifloat8_quant_prompt_kv",
     "hifloat8_qkv_norm_rope_kvcache_hf8", "hifloat8_cube_action_splitkv",
     "gated_kvcache_attention", "modulated_rms_norm",
     "gated_residual_modulated_rms_norm", "identity_layer_norms_", "hifloat8_modulated_rms_norm_quantize",
     "hifloat8_gated_residual_modulated_rms_norm_quantize", "hifloat8_identity_layer_norms_quantize",
+    "hifloat8_identity_mlp_chain", "hifloat8_gated_post_attn_mlp",
     "flow_input_embed", "flow_velocity_euler",
 )
 
@@ -68,14 +72,13 @@ class OptimizedAction(nn.Module):
 
     def __init__(self, config, flow_head, quant: str | None = None, *, hf8_opts: dict | None = None):
         super().__init__()
-        if quant is not None:
-            quant = canonical_method_name(quant)
-        if quant not in (None, "hif8"):
-            raise ValueError(f"OptimizedAction: quant must be None or 'hif8', got {quant!r}")
-        self.quant = quant
-        opts = dict(hf8_opts or {}) if self.quant == "hif8" else {}
-        self.quantize_attention = bool(opts.get("quantize_attention", False))
-        self.allow_cpu = bool(opts.get("allow_cpu", False))
+        self.ops = active_ops()
+        self._quant = StageQuant(ops=self.ops, quant=quant, hf8_opts=hf8_opts, zero_centered_norm=False)
+        if self._quant.quant not in (None, "hif8"):
+            raise ValueError(f"OptimizedAction: quant must be None or 'hif8', got {self._quant.quant!r}")
+        self.quant = self._quant.quant
+        self.quantize_attention = self._quant.quantize_attention
+        self.allow_cpu = self._quant.allow_cpu
         if self.quant == "hif8":
             stage_ops = ACTION_STAGE_OPS_HIF8
             if self.quantize_attention:
@@ -105,18 +108,25 @@ class OptimizedAction(nn.Module):
         self.projections = nn.ModuleList(ParamGroup(weight=(3 * a, cond), bias=(3 * a,))
                                          for _ in range(2 * len(m.layer_types) + 1))
         self.flow_head = flow_head
-        self.ops = active_ops()
         self.host_steps: list[float] = []
+        self._inv_freq: torch.Tensor | None = None
+        full_set = set(m.full_attention_layers)
+        segments: list[tuple] = []
+        idx = 0
+        while idx < len(m.layer_types):
+            if idx in full_set:
+                segments.append(("full", idx))
+                idx += 1
+            else:
+                end = idx + 1
+                while end < len(m.layer_types) and end not in full_set:
+                    end += 1
+                segments.append(("identity", idx, end))
+                idx = end
+        self._segments = tuple(segments)
 
     def _scale_kw(self, group: nn.Module, name: str) -> dict:
-        if self.quant != "hif8":
-            return {}
-        scale = getattr(group, f"{name}_act_scale", None)
-        if scale is None:
-            raise ValueError(
-                f"Calibrated Per-Tensor Static HiF8 requires calibrated '{name}_act_scale' buffers"
-            )
-        return {"scale": scale, "per_tensor": True}
+        return self._quant.scale_kw(group, name)
 
     def hif8_targets(self, prefix: str = "action") -> set[str]:
         if self.quant != "hif8":
@@ -155,21 +165,59 @@ class OptimizedAction(nn.Module):
         self.host_steps = (times[1:] - times[:-1]).tolist()
         self.embed_weight = head.w1.weight.float()[None].contiguous()
         del self.projections
+        m = self.config.model
+        exponents = (
+            torch.arange(0, m.rotary_dim, 2, dtype=torch.int64, device=head.w1.weight.device).to(torch.float32)
+            / m.rotary_dim
+        )
+        self._inv_freq = (1.0 / (m.rope_theta ** exponents)).contiguous()
 
-    def forward(self, x, prompt_kv, cos, sin, out):
+    def forward(self, x, prompt_kv, out, *, cos=None, sin=None):
         """Euler flow over the action rows; writes ``out`` ``[1, H, D]`` FP32."""
         c, ops, m = self.config, self.ops, self.config.model
         heads, kv_heads, d, eps = m.num_attention_heads, m.num_key_value_heads, m.head_dim, m.rms_norm_eps
         noise, dof = x["noise"].to(torch.float32), x["dof_mask"].to(torch.float32)
         rows, p = noise.shape[1], prompt_kv.shape[-2]
-        dof_mask = padding = pinned = prefix = None
-        if not x["dof_mask_all"]:
-            dof_mask, padding = dof, x["padding_action"].to(torch.float32) - noise
-        z = noise
-        if "rtc_actions" in x:
-            pinned = x["inference_delay"].reshape(1).to(torch.int32)
-            prefix = x["rtc_actions"].to(torch.float32)
-            z = torch.where((torch.arange(rows, device=noise.device) < pinned)[None, :, None], prefix, noise)
+        dof_mask_all = bool(x["dof_mask_all"])
+        has_rtc = "rtc_actions" in x
+        padding_action = None if dof_mask_all else x["padding_action"].to(torch.float32)
+        inference_delay = x["inference_delay"] if has_rtc else None
+        prefix = x["rtc_actions"].to(torch.float32) if has_rtc else None
+
+        if cos is None or sin is None:
+            inv_freq = self._inv_freq
+            if inv_freq is None or inv_freq.device != noise.device:
+                exponents = (
+                    torch.arange(0, m.rotary_dim, 2, dtype=torch.int64, device=noise.device).to(torch.float32)
+                    / m.rotary_dim
+                )
+                inv_freq = (1.0 / (m.rope_theta ** exponents)).contiguous()
+                self._inv_freq = inv_freq
+            cos_step, sin_step, pr_out, start, z_out, pad_out = ops.action_step_preamble(
+                x["action_positions"],
+                inv_freq,
+                m.mrope_section,
+                p,
+                inference_delay=inference_delay,
+                noise=noise,
+                prefix=prefix,
+                padding_action=padding_action,
+            )
+            pinned = pr_out if has_rtc else None
+            z = z_out if has_rtc else noise
+            dof_mask = None if dof_mask_all else dof
+            padding = None if dof_mask_all else pad_out
+        else:
+            cos_step, sin_step = cos, sin
+            dof_mask = None if dof_mask_all else dof
+            padding = None if dof_mask_all else (padding_action - noise)
+            z = noise
+            pinned = None
+            if has_rtc:
+                pinned = inference_delay.reshape(1).to(torch.int32)
+                z = torch.where((torch.arange(rows, device=noise.device) < pinned)[None, :, None], prefix, noise)
+            start = torch.full((1,), p, dtype=torch.int32, device=noise.device)
+
         full = m.full_attention_layers
         use_hf8_kvcache = (
             self.quant == "hif8"
@@ -180,11 +228,11 @@ class OptimizedAction(nn.Module):
             and all(
                 _selected_backend(ops, name) == "ascend"
                 for name in ("hifloat8_quant_prompt_kv", "hifloat8_qkv_norm_rope_kvcache_hf8",
-                            "hifloat8_cube_action_splitkv")
+                             "hifloat8_cube_action_splitkv")
             )
         )
         cache_hf8 = kv_scales_list = None
-        cache = start = None
+        cache = None
         if use_hf8_kvcache:
             qkv_res = ops.hifloat8_quant_prompt_kv(prompt_kv, rows)
             if qkv_res is None:
@@ -199,7 +247,6 @@ class OptimizedAction(nn.Module):
             cache = torch.empty((*prompt_kv.shape[:-2], p + rows, prompt_kv.shape[-1]), dtype=prompt_kv.dtype,
                                 device=prompt_kv.device)
             cache[..., :p, :].copy_(prompt_kv)
-            start = torch.full((1,), p, dtype=torch.int32, device=noise.device)
 
         flash_mask = column_ranges(x["action_mask"])
         pinned_mods = self.modulations[c.num_steps]
@@ -209,12 +256,15 @@ class OptimizedAction(nn.Module):
                 return {name: step_mods[j]}
             return {name: step_mods[j], f"pinned_{name}": pinned_mods[j], "pinned_rows": pinned}
 
+        gated_residual_modulated_rms_norm = ops.gated_residual_modulated_rms_norm
         for step in range(c.num_steps):
             mods = self.modulations[step]
             h = ops.flow_input_embed(z, self.embed_weight, extra=dof)
             branch = gate = None
-            for i, layer in enumerate(self.layers):
-                if i in full:
+            for seg in self._segments:
+                if seg[0] == "full":
+                    i = seg[1]
+                    layer = self.layers[i]
                     slot = full.index(i)
                     if self.quant == "hif8":
                         qkv_w = layer.quantized("qkv")
@@ -233,7 +283,7 @@ class OptimizedAction(nn.Module):
                             k_s, v_s, kv_s_vec, s5 = kv_scales_list[slot]
                             keys_hf8, vals_hf8 = cache_hf8[slot, 0], cache_hf8[slot, 1]
                             q_bnsd_hf8, q_row_scales, gate_out = ops.hifloat8_qkv_norm_rope_kvcache_hf8(
-                                nq, qkv_w, layer.q_norm, layer.k_norm, cos, sin,
+                                nq, qkv_w, layer.q_norm, layer.k_norm, cos_step, sin_step,
                                 keys_hf8[0], vals_hf8[0], kv_s_vec, p, heads, kv_heads, d, m.rotary_dim, eps,
                             )
                             oq = ops.hifloat8_cube_action_splitkv(
@@ -244,7 +294,7 @@ class OptimizedAction(nn.Module):
                         else:
                             keys, vals = cache[slot, 0], cache[slot, 1]  # [1, KV, P + H, D]
                             q_bnsd, gate_out = ops.hifloat8_qkv_norm_rope_kvcache(
-                                nq, qkv_w, layer.q_norm, layer.k_norm, cos, sin,
+                                nq, qkv_w, layer.q_norm, layer.k_norm, cos_step, sin_step,
                                 keys[0], vals[0], p, heads, kv_heads, d, m.rotary_dim, eps,
                             )
                             attn_op = (
@@ -256,66 +306,71 @@ class OptimizedAction(nn.Module):
                                 start, p, gate_out[None], flash_mask=flash_mask, scale=d ** -0.5,
                             )
                             oq = ops.hifloat8_quantize(o[0], **o_kw)
-                        mixed = ops.hifloat8_gemm_epilogue(oq, o_w)[None]
+                        h, branch, gate = ops.hifloat8_gated_post_attn_mlp(
+                            oq, h, gate_in, o_w, mods[2 * i + 1],
+                            layer.quantized("gate_up"), layer.quantized("down"), eps,
+                            gate_up_act_scale=self._scale_kw(layer, "gate_up")["scale"],
+                            down_act_scale=self._scale_kw(layer, "down")["scale"],
+                            o_act_scale=None,
+                            pinned_post_mod=pinned_mods[2 * i + 1] if pinned is not None else None,
+                            pinned_rows=pinned,
+                        )
                     else:
                         keys, vals = cache[slot, 0], cache[slot, 1]  # [1, KV, P + H, D]
                         if branch is None:
                             normed, gate_in = ops.modulated_rms_norm(h, eps=eps, **mod(mods, 2 * i))
                         else:
-                            normed, gate_in, h = ops.gated_residual_modulated_rms_norm(
+                            normed, gate_in, h = gated_residual_modulated_rms_norm(
                                 h, branch, gate, eps=eps, **mod(mods, 2 * i)
                             )
-                        packed = ops.qkv_norm_rope_kvcache(normed[0], layer.qkv, layer.q_norm, layer.k_norm, cos, sin,
-                                                           keys[0], vals[0], p, heads, kv_heads, d, eps)
+                        packed = ops.qkv_norm_rope_kvcache(
+                            normed[0], layer.qkv, layer.q_norm, layer.k_norm, cos_step, sin_step,
+                            keys[0], vals[0], p, heads, kv_heads, d, eps,
+                        )
                         if isinstance(packed, tuple):
                             q_attn, gate_rows = packed
-                            o = ops.gated_kvcache_attention(q_attn.transpose(1, 2), keys.transpose(1, 2),
-                                                            vals.transpose(1, 2), start, p, gate_rows,
-                                                            flash_mask=flash_mask, scale=d ** -0.5)
+                            o = ops.gated_kvcache_attention(
+                                q_attn.transpose(1, 2), keys.transpose(1, 2), vals.transpose(1, 2),
+                                start, p, gate_rows, flash_mask=flash_mask, scale=d ** -0.5,
+                            )
                         else:
-                            o = ops.gated_kvcache_attention(packed[:, :heads * d].view(1, rows, heads, d),
-                                                            keys.transpose(1, 2), vals.transpose(1, 2), start, p,
-                                                            packed[None, :, heads * d:], flash_mask=flash_mask,
-                                                            scale=d ** -0.5)
-                        mixed = ops.gemm_epilogue(o[0], layer.o_t.t())[None]
-                    if self.quant == "hif8":
-                        nq, gate, h = ops.hifloat8_gated_residual_modulated_rms_norm_quantize(
-                            h, mixed, gate_in, eps=eps, **mod(mods, 2 * i + 1), **self._scale_kw(layer, "gate_up")
+                            o = ops.gated_kvcache_attention(
+                                packed[:, :heads * d].view(1, rows, heads, d),
+                                keys.transpose(1, 2), vals.transpose(1, 2),
+                                start, p, packed[None, :, heads * d:], flash_mask=flash_mask, scale=d ** -0.5,
+                            )
+                        h, branch, gate = ops.gated_post_attn_mlp(
+                            o[0], h, gate_in, layer.o_t, mods[2 * i + 1],
+                            layer.gate_up, layer.down_t, eps,
+                            pinned_post_mod=pinned_mods[2 * i + 1] if pinned is not None else None,
+                            pinned_rows=pinned,
+                            o_transposed=True, down_transposed=True,
                         )
-                    else:
-                        normed, gate, h = ops.gated_residual_modulated_rms_norm(h, mixed, gate_in, eps=eps,
-                                                                               **mod(mods, 2 * i + 1))
-                elif branch is None:
-                    normed, gate_in = ops.modulated_rms_norm(h, eps=eps, **mod(mods, 2 * i))
-                    if self.quant == "hif8":
-                        nq, gate, h = ops.hifloat8_gated_residual_modulated_rms_norm_quantize(
-                            h, normed, gate_in, eps=eps, **mod(mods, 2 * i + 1), **self._scale_kw(layer, "gate_up")
-                        )
-                    else:
-                        normed, gate, h = ops.gated_residual_modulated_rms_norm(h, normed, gate_in, eps=eps,
-                                                                               **mod(mods, 2 * i + 1))
                 else:
+                    _, start_idx, end_idx = seg
+                    seg_layers = [self.layers[k] for k in range(start_idx, end_idx)]
+                    seg_mods = mods[2 * start_idx : 2 * end_idx]
+                    seg_pmods = pinned_mods[2 * start_idx : 2 * end_idx] if pinned is not None else None
                     if self.quant == "hif8":
-                        gate, nq = ops.hifloat8_identity_layer_norms_quantize(
-                            h, branch, gate, eps=eps,
-                            **{**mod(mods, 2 * i, "input_modulation"),
-                               **mod(mods, 2 * i + 1, "post_modulation")},
-                            **self._scale_kw(layer, "gate_up"),
+                        h, branch, gate = ops.hifloat8_identity_mlp_chain(
+                            h, branch, gate,
+                            tuple(lyr.quantized("gate_up") for lyr in seg_layers),
+                            tuple(lyr.quantized("down") for lyr in seg_layers),
+                            tuple(self._scale_kw(lyr, "gate_up")["scale"] for lyr in seg_layers),
+                            tuple(self._scale_kw(lyr, "down")["scale"] for lyr in seg_layers),
+                            seg_mods, eps,
+                            pinned_modulations=seg_pmods, pinned_rows=pinned,
                         )
                     else:
-                        gate = ops.identity_layer_norms_(h, branch, gate, eps=eps,
-                                                         **{**mod(mods, 2 * i, "input_modulation"),
-                                                            **mod(mods, 2 * i + 1, "post_modulation")})
-                        normed = branch
-                if self.quant == "hif8":
-                    hidden = ops.hifloat8_gemm_glu_quantize(
-                        nq, layer.quantized("gate_up"), **self._scale_kw(layer, "down")
-                    )
-                    branch = ops.hifloat8_gemm_epilogue(hidden, layer.quantized("down"))[None]
-                else:
-                    hidden = ops.gemm_glu_epilogue(normed[0], layer.gate_up)
-                    branch = ops.gemm_epilogue(hidden, layer.down_t.t())[None]
-            normed, _, h = ops.gated_residual_modulated_rms_norm(h, branch, gate, eps=eps, **mod(mods, -1))
+                        h, branch, gate = ops.identity_mlp_chain(
+                            h, branch, gate,
+                            tuple(lyr.gate_up for lyr in seg_layers),
+                            tuple(lyr.down_t for lyr in seg_layers),
+                            seg_mods, eps,
+                            pinned_modulations=seg_pmods, pinned_rows=pinned,
+                            down_transposed=True,
+                        )
+            normed, _, h = gated_residual_modulated_rms_norm(h, branch, gate, eps=eps, **mod(mods, -1))
             z = ops.flow_velocity_euler(z, normed, self.flow_head.action_proj_back.weight, self.host_steps[step],
                                         dof_mask, padding, pinned, prefix)
         out.copy_(z)

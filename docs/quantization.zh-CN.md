@@ -109,7 +109,7 @@ HiFloat8（`HiF8`）是昇腾 950DT（`arch35`）原生支持的渐缩 8 位浮�
 
 ## 后端
 
-PyTorch 提供 MXFP8、NVFP4 和 HiFloat8 的参考算子。在 CUDA（SM120）上，kernel 库可以加速 WALL-OSS-1.0-Nano 的 MXFP8 预设；NVFP4 预设运行参考算子。在昇腾 950DT（`ascend950dt9582`）上，CANN 9.3.0 与 `xinfer/ops/backends/ascend/{mxfp8,hif8}/` 同时加速 MXFP8（`1×128`）和带校准的逐张量静态 HiF8（`uint64` 缩放 ABI、`FRACTAL_NZ`、21 个 TileLang/`STATIC_ASCENDC` 融合向量与 Cube 内核）。编译与所选算子检查方法见 [kernel 指南](kernels.zh-CN.md)和[昇腾指南](ascend950dt.zh-CN.md)。
+PyTorch 提供 MXFP8、NVFP4 和 HiFloat8 的参考算子。在 CUDA（SM120）上，kernel 库可以加速 WALL-OSS-1.0-Nano 的 MXFP8 预设；NVFP4 预设运行参考算子。在昇腾 950DT（`ascend950dt9582`）上，CANN 9.3.0 与 `xinfer/ops/backends/ascend/{mxfp8,hif8,dataflow}/` 同时加速 MXFP8（`1×128`）和带校准的逐张量静态 HiF8（`uint64` 缩放 ABI、`FRACTAL_NZ`、`src/hif8/` 中共 24 个 HiF8 内核——含 21 个基础 TileLang/`STATIC_ASCENDC` 融合向量与 Cube 内核，外加 3 个由 `ascend:dataflow` 注册的耦合 `__mix__(1, 2)` `L0C -> UB` SuperKernel）。编译与所选算子检查方法见 [kernel 指南](kernels.zh-CN.md)、[昇腾指南](ascend950dt.zh-CN.md)和[昇腾 950DT 片上数据流报告](ascend950dt_dataflow.zh-CN.md)。
 
 ## 测试
 

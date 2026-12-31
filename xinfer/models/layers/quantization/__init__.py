@@ -30,15 +30,18 @@ from xinfer.models.layers.quantization.config import (
     validate_method_options,
     validate_quant_platform,
 )
+from xinfer.models.layers.quantization.stage import QUANT_METHODS, StageQuant, stage_quant_for
 
 __all__ = [
     "METHODS",
     "QUANT_CONFIG_FILE",
+    "QUANT_METHODS",
     "GatedLayout",
     "QKVLayout",
     "QuantConfig",
     "QuantMethod",
     "ResolvedQuantConfig",
+    "StageQuant",
     "Unquantized",
     "active_quant",
     "canonical_method_name",
@@ -48,6 +51,7 @@ __all__ = [
     "process_weights",
     "quant_config",
     "resolve_quant_config",
+    "stage_quant_for",
     "use_quant",
     "validate_method_options",
     "validate_quant_platform",

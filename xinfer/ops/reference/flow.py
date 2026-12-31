@@ -79,3 +79,64 @@ def flow_input_embed(x: torch.Tensor, weight: torch.Tensor, head_index: torch.Te
     if override is not None:
         p = torch.where(override_mask[..., None], override, p)
     return p.to(torch.bfloat16)
+
+
+def _interleaved_mrope_cos_sin(
+    inv_freq: torch.Tensor,
+    positions: torch.Tensor,
+    mrope_section,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute interleaved M-RoPE ``(cos, sin)`` ``[M, R/2]`` rounded through BF16 (matching Qwen3.5)."""
+    angles = positions.to(torch.float32)[..., None] * inv_freq.to(torch.float32)  # [3, B, M, R/2]
+    lane = torch.zeros(inv_freq.shape[0], dtype=torch.int64, device=inv_freq.device)
+    for dim in (1, 2):
+        lane[dim : int(mrope_section[dim]) * 3 : 3] = dim
+    angles = angles.gather(0, lane.expand(1, *angles.shape[1:-1], -1)).squeeze(0)  # [B, M, R/2]
+    cos = angles.cos().to(torch.bfloat16).to(torch.float32)[0].contiguous()
+    sin = angles.sin().to(torch.bfloat16).to(torch.float32)[0].contiguous()
+    return cos, sin
+
+
+def action_step_preamble(
+    positions: torch.Tensor,
+    inv_freq: torch.Tensor,
+    mrope_section,
+    prefix_p: int,
+    *,
+    inference_delay: torch.Tensor | None = None,
+    noise: torch.Tensor | None = None,
+    prefix: torch.Tensor | None = None,
+    padding_action: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]:
+    """Prepare Action step M-RoPE tables, prefix length, RTC pinned rows/init, and padding delta."""
+    cos, sin = _interleaved_mrope_cos_sin(inv_freq, positions, mrope_section)
+    dev = positions.device
+    rows = int(positions.shape[2])
+    prefix_len = torch.full((1,), int(prefix_p), dtype=torch.int32, device=dev)
+    pinned_rows = (
+        inference_delay.reshape(1).to(dtype=torch.int32, device=dev).contiguous()
+        if inference_delay is not None
+        else None
+    )
+    z = None
+    if noise is not None and prefix is not None:
+        noise_f32 = noise.to(torch.float32)
+        prefix_f32 = prefix.to(torch.float32)
+        if pinned_rows is not None:
+            mask = (torch.arange(rows, device=dev) < pinned_rows)[None, :, None]
+            z = torch.where(mask, prefix_f32, noise_f32)
+        else:
+            z = noise_f32
+    padding = (
+        padding_action.to(torch.float32) - noise.to(torch.float32)
+        if (padding_action is not None and noise is not None)
+        else None
+    )
+    return cos, sin, pinned_rows, prefix_len, z, padding

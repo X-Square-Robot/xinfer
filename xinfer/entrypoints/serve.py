@@ -247,9 +247,10 @@ def main(argv=None) -> None:
     # reference services).
     model_options = apply_image_preprocess_device(json.loads(args.model_options), platform, default="cpu")
     ops.registry.load_plugins()
-    table = ops.registry.build_table(platform, backends=_op_backends(args.op_backends),
-                                     reference_only=args.reference_ops)
     model_cls = get_model_class(args.model)
+    table = ops.registry.build_table(
+        platform, backends=_op_backends(args.op_backends), reference_only=args.reference_ops
+    )
     started = time.perf_counter()
     with ops.use_ops(table):
         model = model_cls.from_checkpoint(args.checkpoint, device=platform.device, ops=table, **model_options)
@@ -292,7 +293,7 @@ def main(argv=None) -> None:
     if args.profile_dir:
         from xinfer.observability import annotate, load_profile
 
-        recorder = load_profile.SpanRecorder(platform.is_cuda)
+        recorder = load_profile.SpanRecorder(platform.device)
         annotate.configure(recorder)
 
     mp_context = mp.get_context("spawn")

@@ -111,6 +111,9 @@ def test_roofline_takes_the_larger_of_compute_and_memory_time():
     with pytest.raises(KeyError):
         roofline(OpCost(1, 0, 0, "nvfp4"), {"bf16": 1.0, "dram": 1.0})
     assert set(PEAKS["NVIDIA GeForce RTX 5090"]) == {"bf16", "fp32", "mxfp8", "nvfp4", "dram"}
+    assert set(PEAKS["Ascend950DT_9582"]) == {"bf16", "mxfp8", "hif8", "dram"}
+    hif8_bound = roofline(OpCost(int(845.8e12), 10**9, 0, "hif8"), PEAKS["Ascend950DT_9582"])
+    assert hif8_bound.limiter == "compute" and hif8_bound.seconds == pytest.approx(1.0)
 
 
 def test_a_trace_without_cuda_activity_is_an_error():

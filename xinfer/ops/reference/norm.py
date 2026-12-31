@@ -256,3 +256,20 @@ def identity_layer_norms_(residual: torch.Tensor, branch: torch.Tensor, branch_g
     residual.copy_(s)
     branch.copy_(normed)
     return gate
+
+
+def add_layer_norm_cast(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    eps: float,
+    *,
+    proj_bias: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``sum = bf16(x + residual (+ proj_bias))``, then ``layer_norm_cast(sum, weight, bias, eps)``."""
+    total = x.float() + residual.float()
+    if proj_bias is not None:
+        total = total + proj_bias.float()
+    sum_out = total.to(x.dtype)
+    return sum_out, layer_norm_cast(sum_out, weight, bias, eps)

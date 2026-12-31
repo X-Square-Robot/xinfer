@@ -76,7 +76,8 @@ file(GLOB _TL_HEADERS CONFIGURE_DEPENDS "${_TL_INCLUDE}/tl_templates/ascend/*.h"
 file(GLOB_RECURSE _AOT_PYTHON_SOURCES CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/*.py")
 file(GLOB_RECURSE _AOT_ASC_SOURCES CONFIGURE_DEPENDS
   "${PROJECT_SOURCE_DIR}/mxfp8/*.asc" "${PROJECT_SOURCE_DIR}/mxfp8/*.h"
-  "${PROJECT_SOURCE_DIR}/hif8/*.asc" "${PROJECT_SOURCE_DIR}/hif8/*.h")
+  "${PROJECT_SOURCE_DIR}/hif8/*.asc" "${PROJECT_SOURCE_DIR}/hif8/*.h"
+  "${PROJECT_SOURCE_DIR}/dataflow/*.asc" "${PROJECT_SOURCE_DIR}/dataflow/*.h")
 set(_AOT_OBJECTS "")
 function(xinfer_aot_module group module)
   set(_kernels "${ARGN}")
@@ -153,6 +154,8 @@ xinfer_aot_module(hif8_cube_gemm hif8.smallm_cube
   hf8_smallm_cube)
 xinfer_aot_module(hif8_cube_attn hif8.cube_attn
   hf8_cube_causal_prefill_d256 hf8_cube_gated_kvcache_action_scan64_d256 hf8_action_splitkv_reduce_gate_d256)
+xinfer_aot_module(hif8_blocks hif8.blocks
+  hf8_identity_mlp_chain hf8_post_attn_mlp_norm hf8_gated_post_attn_mlp)
 
 set(XINFER_TORCH_ROOT "" CACHE PATH "The venv site-packages root carrying torch/ and torch_npu/ for the static bridges")
 if(NOT XINFER_TORCH_ROOT)
@@ -188,8 +191,9 @@ set(KERNEL_${_SOC_UC}_SOURCES
   mxfp8/aot_glue.cc
   bf16/aot_glue.cc
   hif8/aot_glue.cc
-  ${_AOT_OBJECTS}
 )
+include(dataflow/sources.cmake)
+list(APPEND KERNEL_${_SOC_UC}_SOURCES ${_AOT_OBJECTS})
 
 set(_SOC_COMPILABLE "")
 foreach(_s IN LISTS KERNEL_${_SOC_UC}_SOURCES)

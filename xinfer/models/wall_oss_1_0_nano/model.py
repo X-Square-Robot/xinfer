@@ -217,10 +217,7 @@ class WallOSS10Nano(WallXQwen35):
         x, c, m = batch.inputs, self.config, self.config.model
         kv = x["prompt_kv"]
         if self.numerics == "optimized":
-            cos, sin = text_rope_tables(self.inv_freq, x["action_positions"], m.mrope_section)
-            half = m.rotary_dim // 2
-            self.action(x, kv, cos[0, :, 0, :half].contiguous(), sin[0, :, 0, :half].contiguous(),
-                        batch.out["predict_action_norm"])
+            self.action(x, kv, batch.out["predict_action_norm"])
             return
         noise, dof = x["noise"].to(torch.float32), x["dof_mask"].to(torch.float32)
         times = torch.linspace(0.0, 1.0, c.num_steps + 1, device=noise.device, dtype=torch.float32)

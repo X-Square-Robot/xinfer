@@ -19,13 +19,60 @@ def _added_up(row):
 
 
 class _Event:
-    """A CUDA timing event stand-in at ``ms`` on a GPU clock."""
+    """A CUDA/NPU timing event stand-in at ``ms`` on a device clock."""
 
     def __init__(self, ms):
         self.ms = ms
 
     def elapsed_time(self, other):
         return other.ms - self.ms
+
+
+def test_span_recorder_resolves_cuda_npu_cpu_and_legacy_bool(monkeypatch):
+    import torch
+
+    recorded = []
+
+    class _FakeEvent:
+        def __init__(self, enable_timing=False):
+            self.enable_timing = enable_timing
+            self.recorded = False
+
+        def record(self):
+            self.recorded = True
+            recorded.append(self)
+
+    class _FakeNpuModule:
+        Event = _FakeEvent
+
+    # Legacy bool positional & keyword compatibility
+    assert load_profile.SpanRecorder(False)._event() is None
+    assert load_profile.SpanRecorder(cuda=False)._event() is None
+    assert load_profile.SpanRecorder("cpu")._event() is None
+    assert load_profile.SpanRecorder(None)._event() is None
+
+    cuda_rec = load_profile.SpanRecorder(True)
+    assert cuda_rec.cuda is True and cuda_rec._device_module is torch.cuda
+    cuda_kw = load_profile.SpanRecorder(cuda=True)
+    assert cuda_kw.cuda is True and cuda_kw._device_module is torch.cuda
+    cuda_dev = load_profile.SpanRecorder("cuda:0")
+    assert cuda_dev.cuda is True and cuda_dev._device_module is torch.cuda
+
+    # NPU device resolution via device_module_for
+    monkeypatch.setattr(
+        load_profile, "device_module_for", lambda dev: _FakeNpuModule if str(dev).startswith("npu") else None
+    )
+    npu_rec = load_profile.SpanRecorder("npu:3")
+    assert npu_rec.cuda is False and npu_rec._device_module is _FakeNpuModule
+    with npu_rec("admit", {"request": 1, "robot": "0:0"}):
+        pass
+    with npu_rec("stage::action", {"lane": 0, "batch_size": 1, "requests": "1"}):
+        with npu_rec("wait", None):
+            pass
+    assert len(recorded) == 3 and all(ev.enable_timing and ev.recorded for ev in recorded)
+    assert len(npu_rec.dispatches) == 1
+    d = npu_rec.dispatches[0]
+    assert d["began"] is recorded[0] and d["waited"] is recorded[1] and d["ended"] is recorded[2]
 
 
 def test_segments_place_the_gpu_events_on_the_host_clock():

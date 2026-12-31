@@ -11,7 +11,13 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from xinfer.ops.reference.norm import _adarms, add_rms_norm
+from xinfer.ops.reference.norm import (
+    _adarms,
+    add_rms_norm,
+    gated_residual_modulated_rms_norm,
+    identity_layer_norms_,
+    modulated_rms_norm,
+)
 
 ACTIVATIONS = {"silu": F.silu, "gelu": F.gelu, "gelu_tanh": lambda y: F.gelu(y, approximate="tanh")}
 
@@ -330,3 +336,96 @@ def qkv_norm_rope_kvcache(x: torch.Tensor, weight: torch.Tensor, q_weight: torch
     """
     return _qk_norm_rope_kvcache(x.float() @ weight.float().t(), x.dtype, q_weight, k_weight, cos, sin, k_cache,
                                  v_cache, start, num_heads, num_kv_heads, head_dim, eps)
+
+
+def identity_mlp_chain(
+    h: torch.Tensor,
+    branch: torch.Tensor | None,
+    gate: torch.Tensor | None,
+    gate_up_weights,
+    down_weights,
+    modulations,
+    eps: float,
+    *,
+    pinned_modulations=None,
+    pinned_rows: torch.Tensor | None = None,
+    down_transposed: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run a sequence of Identity-Mixer + SwiGLU MLP Action layers."""
+    if branch is not None:
+        h = h.clone()
+        branch = branch.clone()
+    for k in range(len(gate_up_weights)):
+        m_in = modulations[2 * k]
+        m_post = modulations[2 * k + 1]
+        if pinned_rows is not None and pinned_modulations is not None:
+            pm_in = pinned_modulations[2 * k]
+            pm_post = pinned_modulations[2 * k + 1]
+        else:
+            pm_in = pm_post = None
+        if k == 0 and branch is None:
+            normed0, gate0 = modulated_rms_norm(
+                h, m_in, eps, pinned_modulation=pm_in, pinned_rows=pinned_rows
+            )
+            normed, gate, h = gated_residual_modulated_rms_norm(
+                h, normed0, gate0, m_post, eps, pinned_modulation=pm_post, pinned_rows=pinned_rows
+            )
+        else:
+            gate = identity_layer_norms_(
+                h, branch, gate, m_in, m_post, eps,
+                pinned_input_modulation=pm_in, pinned_post_modulation=pm_post, pinned_rows=pinned_rows,
+            )
+            normed = branch
+        hid = gemm_glu_epilogue(normed.reshape(-1, normed.shape[-1]), gate_up_weights[k])
+        d_w = down_weights[k].t() if down_transposed else down_weights[k]
+        branch = gemm_epilogue(hid, d_w).reshape(h.shape)
+    return h, branch, gate
+
+
+def post_attn_mlp_norm(
+    attn_out: torch.Tensor,
+    residual: torch.Tensor,
+    o_weight: torch.Tensor,
+    post_norm: torch.Tensor,
+    gate_up: torch.Tensor,
+    down_weight: torch.Tensor,
+    next_norm: torch.Tensor,
+    eps: float,
+    *,
+    o_transposed: bool = False,
+    down_transposed: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused ``o_proj -> add_rms_norm -> SwiGLU MLP -> add_rms_norm``."""
+    o_w = o_weight.t() if o_transposed else o_weight
+    d_w = down_weight.t() if down_transposed else down_weight
+    h, mid = add_rms_norm(gemm_epilogue(attn_out, o_w).reshape(residual.shape), residual, post_norm, eps)
+    hid = gemm_glu_epilogue(mid.reshape(-1, mid.shape[-1]), gate_up)
+    return add_rms_norm(gemm_epilogue(hid, d_w).reshape(h.shape), h, next_norm, eps)
+
+
+def gated_post_attn_mlp(
+    attn_out: torch.Tensor,
+    residual: torch.Tensor,
+    branch_gate: torch.Tensor,
+    o_weight: torch.Tensor,
+    post_mod: torch.Tensor,
+    gate_up: torch.Tensor,
+    down_weight: torch.Tensor,
+    eps: float,
+    *,
+    pinned_post_mod: torch.Tensor | None = None,
+    pinned_rows: torch.Tensor | None = None,
+    o_transposed: bool = True,
+    down_transposed: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused ``o_proj -> gated_residual_modulated_rms_norm -> SwiGLU MLP``."""
+    o_w = o_weight.t() if o_transposed else o_weight
+    d_w = down_weight.t() if down_transposed else down_weight
+    mixed = gemm_epilogue(attn_out, o_w).reshape(residual.shape)
+    mid, post_gate, h_out = gated_residual_modulated_rms_norm(
+        residual, mixed, branch_gate, post_mod, eps,
+        pinned_modulation=pinned_post_mod, pinned_rows=pinned_rows,
+    )
+    hid = gemm_glu_epilogue(mid.reshape(-1, mid.shape[-1]), gate_up)
+    branch_out = gemm_epilogue(hid, d_w).reshape(residual.shape)
+    return h_out, branch_out, post_gate

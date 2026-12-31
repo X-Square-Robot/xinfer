@@ -108,3 +108,34 @@ def test_engine_image_modules_leave_vendor_code_and_streams_to_platforms():
                     violations.append(f"{path.name}:{node.lineno} uses {name}")
     assert not violations, "\n".join(violations)
 
+
+def test_models_do_not_import_backends_or_device_apis():
+    forbidden = ("xinfer.ops.backends", "torch.cuda", "torch.npu", "torch_npu", "acl", "pyacl")
+    violations = []
+    for path in sorted((ROOT / "models").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        aliases = {}
+        rel = path.relative_to(ROOT)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+                aliases.update({
+                    alias.asname or alias.name.split(".")[0]: alias.name if alias.asname else alias.name.split(".")[0]
+                    for alias in node.names
+                })
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                names = [node.module] + [f"{node.module}.{alias.name}" for alias in node.names]
+                aliases.update({alias.asname or alias.name: f"{node.module}.{alias.name}" for alias in node.names})
+            else:
+                continue
+            for name in names:
+                if any(name == prefix or name.startswith(prefix + ".") for prefix in forbidden):
+                    violations.append(f"{rel}:{node.lineno} imports {name}")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute):
+                root, separator, rest = ast.unparse(node).partition(".")
+                name = aliases.get(root, root) + separator + rest
+                if name in ("torch.cuda", "torch.npu") or name.startswith(("torch.cuda.", "torch.npu.")):
+                    violations.append(f"{rel}:{node.lineno} uses {name}")
+    assert not violations, "\n".join(violations)
+

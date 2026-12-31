@@ -153,7 +153,7 @@ def _in_process(args) -> tuple[list[dict], dict, dict]:
     resolved = resolve(model, platform, model_name=args.model,
                        quantization=quantization if isinstance(quantization, str) else None)
     engine = Engine(model, platform, resolved.engine_config())
-    recorder = load_profile.SpanRecorder(platform.is_cuda)
+    recorder = load_profile.SpanRecorder(platform.device)
     try:
         engine.warmup(requests)
         annotate.configure(recorder)

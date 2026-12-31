@@ -131,7 +131,7 @@ HiFloat8 (`HiF8`) is a tapered 8-bit floating-point format supported natively on
 
 ## Backends
 
-PyTorch provides reference operators for MXFP8, NVFP4, and HiFloat8. On CUDA (SM120), the kernel library accelerates the WALL-OSS-1.0-Nano MXFP8 preset; the NVFP4 preset runs on the reference operators. On Ascend 950DT (`ascend950dt9582`), CANN 9.3.0 and `xinfer/ops/backends/ascend/{mxfp8,hif8}/` accelerate both MXFP8 (`1×128`) and Calibrated Per-Tensor Static HiF8 (`uint64` scale ABI, `FRACTAL_NZ`, 21 fused TileLang/`STATIC_ASCENDC` vector & Cube kernels). See the [kernel guide](kernels.md) and [Ascend guide](ascend950dt.md) to build and inspect selected operators.
+PyTorch provides reference operators for MXFP8, NVFP4, and HiFloat8. On CUDA (SM120), the kernel library accelerates the WALL-OSS-1.0-Nano MXFP8 preset; the NVFP4 preset runs on the reference operators. On Ascend 950DT (`ascend950dt9582`), CANN 9.3.0 and `xinfer/ops/backends/ascend/{mxfp8,hif8,dataflow}/` accelerate both MXFP8 (`1×128`) and Calibrated Per-Tensor Static HiF8 (`uint64` scale ABI, `FRACTAL_NZ`, 24 HiF8 kernels in `src/hif8/`—21 base TileLang/`STATIC_ASCENDC` vector & Cube kernels plus 3 coupled `__mix__(1, 2)` `L0C -> UB` SuperKernels registered via `ascend:dataflow`). See the [kernel guide](kernels.md), [Ascend guide](ascend950dt.md), and [Ascend 950DT dataflow report](ascend950dt_dataflow.md) to build and inspect selected operators.
 
 ## Tests
 

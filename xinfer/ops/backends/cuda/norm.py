@@ -180,6 +180,15 @@ def layer_norm_cast(x, weight, bias, eps):
     return layernorm(x, weight, bias, eps)
 
 
+@register("add_layer_norm_cast", backend="cuda", **NATIVE)
+def add_layer_norm_cast(x, residual, weight, bias, eps, *, proj_bias=None):
+    total = x.float() + residual.float()
+    if proj_bias is not None:
+        total = total + proj_bias.float()
+    sum_out = total.to(x.dtype)
+    return sum_out, layernorm(sum_out, weight, bias, eps)
+
+
 @register("zero_centered_rms_norm", backend="cuda", **NATIVE)
 def zero_centered_rms_norm(x, weight, eps):
     return rmsnorm(x, weight, eps, zero_centered=True)

@@ -1002,3 +1002,110 @@ def identity_layer_norms_quantize(
     )
     q_pair = quantize(branch.reshape(-1, branch.shape[-1]), scale=scale, per_tensor=per_tensor)
     return gate, q_pair
+
+
+def identity_mlp_chain(
+    h: torch.Tensor,
+    branch: torch.Tensor | None,
+    gate: torch.Tensor | None,
+    gate_up_weights,
+    down_weights,
+    gate_up_act_scales,
+    down_act_scales,
+    modulations,
+    eps: float,
+    *,
+    pinned_modulations=None,
+    pinned_rows: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run a sequence of static HiFloat8 Identity-Mixer + SwiGLU MLP Action layers."""
+    if branch is not None:
+        h = h.clone()
+        branch = branch.clone()
+    for k in range(len(gate_up_weights)):
+        m_in = modulations[2 * k]
+        m_post = modulations[2 * k + 1]
+        if pinned_rows is not None and pinned_modulations is not None:
+            pm_in = pinned_modulations[2 * k]
+            pm_post = pinned_modulations[2 * k + 1]
+        else:
+            pm_in = pm_post = None
+        if k == 0 and branch is None:
+            normed0, gate0 = modulated_rms_norm(
+                h, m_in, eps, pinned_modulation=pm_in, pinned_rows=pinned_rows
+            )
+            nq, gate, h = gated_residual_modulated_rms_norm_quantize(
+                h, normed0, gate0, m_post, eps,
+                pinned_modulation=pm_post, pinned_rows=pinned_rows,
+                scale=gate_up_act_scales[k], per_tensor=True,
+            )
+        else:
+            gate, nq = identity_layer_norms_quantize(
+                h, branch, gate, m_in, m_post, eps,
+                pinned_input_modulation=pm_in, pinned_post_modulation=pm_post, pinned_rows=pinned_rows,
+                scale=gate_up_act_scales[k], per_tensor=True,
+            )
+        hid_q = gemm_glu_quantize(nq, gate_up_weights[k], scale=down_act_scales[k], per_tensor=True)
+        branch = gemm_epilogue(hid_q, down_weights[k]).reshape(h.shape)
+    return h, branch, gate
+
+
+def post_attn_mlp_norm(
+    attn_in,
+    residual: torch.Tensor,
+    o_weight,
+    post_norm: torch.Tensor,
+    gate_up_weight,
+    down_weight,
+    next_norm: torch.Tensor,
+    eps: float,
+    *,
+    gate_up_act_scale,
+    down_act_scale,
+    o_act_scale=None,
+    next_act_scale=None,
+) -> tuple[torch.Tensor, torch.Tensor | None, tuple[torch.Tensor, torch.Tensor] | None]:
+    """Fused static HiFloat8 ``o_proj -> add_rms_norm_quantize -> SwiGLU MLP -> add_rms_norm(_quantize)``."""
+    attn_q = quantize(attn_in, scale=o_act_scale, per_tensor=True) if o_act_scale is not None else attn_in
+    o_out = gemm_epilogue(attn_q, o_weight).reshape(residual.shape)
+    h, mid_q = add_rms_norm_quantize(
+        o_out, residual, post_norm, eps, scale=gate_up_act_scale, per_tensor=True
+    )
+    hid_q = gemm_glu_quantize(mid_q, gate_up_weight, scale=down_act_scale, per_tensor=True)
+    d_out = gemm_epilogue(hid_q, down_weight).reshape(h.shape)
+    if next_act_scale is not None:
+        h_out, next_q = add_rms_norm_quantize(
+            d_out, h, next_norm, eps, scale=next_act_scale, per_tensor=True
+        )
+        return h_out, None, next_q
+    h_out, normed_bf16 = add_rms_norm(d_out, h, next_norm, eps)
+    return h_out, normed_bf16, None
+
+
+def gated_post_attn_mlp(
+    attn_in,
+    residual: torch.Tensor,
+    branch_gate: torch.Tensor,
+    o_weight,
+    post_mod: torch.Tensor,
+    gate_up_weight,
+    down_weight,
+    eps: float,
+    *,
+    gate_up_act_scale,
+    down_act_scale,
+    o_act_scale=None,
+    pinned_post_mod: torch.Tensor | None = None,
+    pinned_rows: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused static HiFloat8 ``o_proj -> gated_residual_modulated_rms_norm_quantize -> SwiGLU MLP``."""
+    attn_q = quantize(attn_in, scale=o_act_scale, per_tensor=True) if o_act_scale is not None else attn_in
+    mixed = gemm_epilogue(attn_q, o_weight).reshape(residual.shape)
+    mid_q, post_gate, h_out = gated_residual_modulated_rms_norm_quantize(
+        residual, mixed, branch_gate, post_mod, eps,
+        pinned_modulation=pinned_post_mod, pinned_rows=pinned_rows,
+        scale=gate_up_act_scale, per_tensor=True,
+    )
+    hid_q = gemm_glu_quantize(mid_q, gate_up_weight, scale=down_act_scale, per_tensor=True)
+    branch_out = gemm_epilogue(hid_q, down_weight).reshape(residual.shape)
+    return h_out, branch_out, post_gate

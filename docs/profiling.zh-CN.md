@@ -73,7 +73,7 @@ cost = op_cost("linear", args, kwargs, outputs)  # OpCost(flops, read_bytes, wri
 
 - **flops**：只计矩阵乘，一次乘加计 2。epilogue、融合的 norm、softmax 和逐元素运算不计。
 - **read_bytes**、**write_bytes**：每个张量按存储格式计一次：BF16 或 FP32；E4M3 元素和 E8M0 scale（MXFP8）；打包的 E2M1 元素和 E4M3 scale（NVFP4）；scale 按 swizzle 布局计，含其 padding。cache 只计读或写的那些行。中间结果不计。
-- **pipe**：按输入 dtype 为 `bf16`、`fp16` 或 `fp32`，或 `mxfp8`、`nvfp4`，纯数据搬运为 `memory`。
+- **pipe**：按输入 dtype 为 `bf16`、`fp16` 或 `fp32`，或 `mxfp8`、`hif8`、`nvfp4`，纯数据搬运为 `memory`。
 
 做矩阵乘的算子有显式公式（`FORMULAS`），按参考实现的参数名接收算子参数：
 
@@ -93,6 +93,7 @@ cost = op_cost("linear", args, kwargs, outputs)  # OpCost(flops, read_bytes, wri
 | `kvcache_attention` | 4·D·B·H·L·S | 输入 dtype | 按 padding 布局；读 S − L 列 cache，把自身的 key 和 value 写入两个 cache |
 | `prefix_kvcache_attention` | 4·D·B·H·M·(new_pos + M) | 输入 dtype | 按 padding 布局：前缀长度和 `flash_mask` 是设备数据；读 cache 的 [0, new_pos + M) 行 |
 | `chunk_gated_delta_rule` | 每个长 C = 64 的 chunk 每个 head：2C²(3Dk + 2Dv) + 6C·Dk·Dv + (C−1)C(2C−1)/3 | 输入 dtype | 分块形式，长度补齐到 C 的倍数 |
+| `identity_mlp_chain`、`post_attn_mlp_norm`、`gated_post_attn_mlp` 及 `hifloat8_*` 宏算子块 | 融合投影累加 2·M·Σ(N·K) | 输入 dtype 或 `hif8` | 计入权重、缩放、归一化与调制张量；片上 `L0C -> UB` 与 L2 中间结果不计流量 |
 
 其余算子（norm、逐元素算子、旋转位置编码、逐通道的 `causal_conv1d`、各量化算子）使用通用代价：`memory` 管线上 0 FLOPs，每个张量参数读一次，每个输出张量写一次。代价只读取形状、dtype 和 host 端的值，因此也能在由 span 参数构造的 `meta` 张量上计算。
 
@@ -126,6 +127,8 @@ bound = roofline(op_cost(name, args, kwargs, outputs), PEAKS["NVIDIA GeForce RTX
 - MXFP8：该次测量使用的 xcompute `mxfp8_gemm` 后端，8192³，`fast_accum=False`，即该算子的默认值。MXFP8 线性层的 `fast_accum="auto"` 对至多 16 行或至少 8192 个输出的调用开启快速累加，这些调用可以快于这个峰值。
 - NVFP4：`torch._scaled_mm` 计算 NVFP4 操作数，每 16 个元素一个 E4M3 scale，8192³。
 - DRAM：1 GiB 的 `copy_`，读写字节数 / 时间。
+
+`PEAKS` 同时收录了 `Ascend950DT_9582` 实测稳态峰值（`bf16: 428.8 TFLOP/s`、`mxfp8: 785.5 TFLOP/s`、`hif8: 845.8 TFLOP/s`、`dram: 3299 GB/s`），基于 CANN 9.3.0 下 `8192³` `FRACTAL_NZ` GEMM 与 `1 GiB` `copy_` 测得（详见[昇腾 950DT 数据流报告](ascend950dt_dataflow.zh-CN.md#11-芯片微架构与实测稳态-roofline-拐点)）。
 
 短时突发可以运行在高于稳态的时钟上，所以调用也可能因此快于它的下限。
 
@@ -169,7 +172,7 @@ xinfer-profile load --model wall-oss-0.5 --checkpoint /path/to/checkpoint --requ
 
 1. **引擎。** 模型和一个按 `xinfer-serve` 解析出的默认值（通道、批大小、CUDA graph）构建的 `Engine`，像 `--warmup` 一样用 `--requests` 的请求预热。
 2. **负载。** `--robots` 台虚拟机器人（默认 8 台）轮流提交准备好的请求，每台 `--requests-per-robot` 个（默认 80），同时最多一个在途：机器人在上一个请求发出 `--period-ms`（默认 180）毫秒后发出下一个，若响应到得更晚则在响应到达时发出。每台机器人的前 `--warmup-requests` 个（默认 20）不计入统计。`--start spread`（默认）时第 `r` 台机器人比第一台晚 `r / N` 个周期发出第一个请求，就像相互独立的机器人；`--start together` 时所有机器人同时发出第一个请求，只要响应在周期内到达，它们之后就一直同步，这是对队列最不利的情况。结果取决于这种到达方式：`benchmarks/robot_load.py` 压测 `xinfer-serve` 的结果介于两者之间。
-3. **记录。** 一个 span sink（`load_profile.SpanRecorder`）记录引擎的 `admit`、`stage::` 和 `wait` span：host 时间，以及在 CUDA 上于各 span 两端、在通道的 stream 上记录的计时 event。event 在负载结束后才读取，所以运行中不做任何同步。一次派发的第一个 event 在空闲通道上大约于派发的 host 时刻执行，由此把 GPU 时间换算到 host 时钟上。
+3. **记录。** 一个 span sink（`load_profile.SpanRecorder`）记录引擎的 `admit`、`stage::` 和 `wait` span：host 时间，以及在 CUDA 或昇腾 NPU 上于各 span 两端、在通道的 stream 上记录的计时 event。event 在负载结束后才读取，所以运行中不做任何同步。一次派发的第一个 event 在空闲通道上大约于派发的 host 时刻执行，由此把加速器时间换算到 host 时钟上。
 
 每个请求的分段（ms）：
 
