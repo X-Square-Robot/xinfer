@@ -68,6 +68,8 @@ python tools/quantize_hif8.py \
   --num-samples 16 --device npu:0
 ```
 
+**Migration note:** Earlier development checkpoints exported with `quant_method="hifp8"` are rejected and must be re-exported with `tools/quantize_hif8.py`, using the canonical `hif8` preset (`quantization="hif8"`).
+
 ## Serving and Python Usage
 
 Use the canonical option `quantization="hif8"` (the legacy alias `"hifloat8"` is also accepted for backward compatibility). Build `xinfer_kernels_ascend.so` on CANN 9.3.0 first as described in the [Ascend 950DT guide](ascend950dt.md#build).

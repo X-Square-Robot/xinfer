@@ -68,6 +68,8 @@ python tools/quantize_hif8.py \
   --num-samples 16 --device npu:0
 ```
 
+**迁移说明：** 早期开发阶段使用 `quant_method="hifp8"` 导出的权重检查点现已被拒绝加载，必须使用 `tools/quantize_hif8.py` 重新导出，并在加载时使用规范预设 `hif8`（`quantization="hif8"`）。
+
 ## 服务部署与 Python 调用
 
 推理配置统一使用标准参数 `quantization="hif8"`（同时向下兼容旧别名 `"hifloat8"`）。部署前请按 [昇腾 950DT 指南](ascend950dt.zh-CN.md#编译) 在 CANN 9.3.0 下构建 `xinfer_kernels_ascend.so`。
