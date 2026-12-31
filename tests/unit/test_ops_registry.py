@@ -466,3 +466,37 @@ def test_wrapped_table_preserves_instrumentation_when_replacing_implementations(
     ]
     with pytest.raises(KeyError, match="unknown operators"):
         replaced.replacing({"missing": fast_impl})
+
+
+def test_pinned_fallback_source_preserves_same_backend_native_split():
+    reg = OpRegistry()
+    reg.define(OpSpec("packed", "packed(x) -> x", lambda x: x))
+    reg.define(OpSpec("split", "split(x) -> (x, x)", lambda x: (x, x),
+                      fallback=("packed", lambda fn, x: ("adapted", fn(x)))))
+    reg.add("packed", lambda x: ("kernels_packed", x), backend="ascend", library="kernels",
+            platforms=("ascend",), priority=10, contract=TOL)
+    reg.add("packed", lambda x: ("overlay_packed", x), backend="ascend", library="overlay",
+            platforms=("ascend",), priority=15, contract=TOL)
+    reg.add("split", lambda x: ("kernels_split", x), backend="ascend", library="kernels",
+            platforms=("ascend",), priority=10, contract=TOL)
+    reg.add("packed", lambda x: ("other_packed", x), backend="other",
+            platforms=("ascend",), priority=5, contract=TOL)
+
+    plat = _platform("ascend-950dt9582", "ascend950dt9582", "ascend")
+    # Backend-wide pin without a direct split match in the top overlay preserves same-backend native split.
+    same_backend = reg.build_table(plat, backends={"packed": "ascend"})
+    assert same_backend.selection("packed").name == "ascend:overlay"
+    assert same_backend.selection("split").name == "ascend:kernels"
+    assert same_backend.split(4) == ("kernels_split", 4)
+
+    # Library-qualified pin selects that library's adapter when it has no dedicated split.
+    library_pin = reg.build_table(plat, backends={"packed": "ascend:overlay"})
+    assert library_pin.selection("packed").name == "ascend:overlay"
+    assert library_pin.selection("split").name == "ascend:overlay"
+    assert library_pin.split(4) == ("adapted", ("overlay_packed", 4))
+
+    # Cross-backend pin on packed adapts packed rather than keeping an unrelated backend's split.
+    cross_backend = reg.build_table(plat, backends={"packed": "other"})
+    assert cross_backend.selection("packed").name == "other"
+    assert cross_backend.selection("split").name == "other"
+    assert cross_backend.split(4) == ("adapted", ("other_packed", 4))

@@ -564,7 +564,7 @@ class OpRegistry:
                 packed = _pick(supported.get(source, []), backends[source] if inherited else pin)
                 if packed is not None:
                     if inherited:
-                        selected = next((i for i in candidates if i.name == packed.name), None)
+                        selected = _pick(candidates, backends[source])
                     needs_fallback = selected is None or selected.backend == REFERENCE_BACKEND
                     if needs_fallback and packed.backend != REFERENCE_BACKEND:
                         selected = replace(packed, op=name, function=partial(adapter, packed.function))
