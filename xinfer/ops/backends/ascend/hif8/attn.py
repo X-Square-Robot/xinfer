@@ -11,7 +11,7 @@ from xinfer.ops.backends.ascend import _native
 from xinfer.ops.backends.ascend._support import PRIORITY, partial
 from xinfer.ops.backends.ascend.hif8 import ops as _ascend_hf8
 from xinfer.ops.reference import hifloat8 as hf8_reference
-from xinfer.ops.registry import register
+from xinfer.ops.registry import current_dispatch_table, register
 
 _HF8_ATTN_REQUIRES = _ascend_hf8._HF8_REQUIRES
 _HF8_ATTN_PLATFORMS = _ascend_hf8._HF8_PLATFORMS
@@ -122,9 +122,15 @@ def hifloat8_gated_causal_attention(
     q, k, v, gate, *, scale=None, q_scale=None, k_scale=None, v_scale=None, p_scale=None
 ):
     t = q.shape[0]
+    tbl = current_dispatch_table()
+    has_cube_sel = tbl is not None and "hifloat8_cube_prefill_causal" in tbl._selections
+    cube_backend = tbl.selection("hifloat8_cube_prefill_causal").backend if has_cube_sel else "ascend"
+    cube_ready = (
+        cube_backend != "ascend"
+        or (_native.enabled() and _ascend_hf8._has_aot_kernels(("hf8_cube_causal_prefill_d256",)))
+    )
     if (
-        _native.enabled()
-        and _ascend_hf8._has_aot_kernels(("hf8_cube_causal_prefill_d256",))
+        cube_ready
         and q.dtype == torch.bfloat16
         and gate.dtype == torch.bfloat16
         and q.shape[1] == 8
@@ -134,10 +140,16 @@ def hifloat8_gated_causal_attention(
         and t > 0
         and gate.numel() == t * 2048
     ):
-        q_q, q_s = _ascend_hf8.hifloat8_quantize(q.transpose(0, 1).contiguous(), scale=q_scale, per_tensor=True)
-        k_q, k_s = _ascend_hf8.hifloat8_quantize(k.transpose(0, 1).contiguous(), scale=k_scale, per_tensor=True)
-        v_q, v_s = _ascend_hf8.hifloat8_quantize(v.transpose(0, 1).contiguous(), scale=v_scale, per_tensor=True)
-        return _ascend_hf8.hifloat8_cube_prefill_causal(
+        quant_fn = (
+            tbl.hifloat8_quantize
+            if tbl is not None and "hifloat8_quantize" in tbl._selections
+            else _ascend_hf8.hifloat8_quantize
+        )
+        cube_fn = tbl.hifloat8_cube_prefill_causal if has_cube_sel else _ascend_hf8.hifloat8_cube_prefill_causal
+        q_q, q_s = quant_fn(q.transpose(0, 1).contiguous(), scale=q_scale, per_tensor=True)
+        k_q, k_s = quant_fn(k.transpose(0, 1).contiguous(), scale=k_scale, per_tensor=True)
+        v_q, v_s = quant_fn(v.transpose(0, 1).contiguous(), scale=v_scale, per_tensor=True)
+        return cube_fn(
             q_q, None, k_q, k_s, v_q, v_s, gate.reshape(t, 2048), scale=scale, q_scale=q_s, p_scale=p_scale,
         ).reshape(gate.shape)
     out = _hifloat8_attention(
@@ -145,6 +157,10 @@ def hifloat8_gated_causal_attention(
         scale=scale, causal=True, q_scale=q_scale, k_scale=k_scale, v_scale=v_scale, p_scale=p_scale,
     )
     return out[0].transpose(0, 1).reshape(t, -1).to(gate.dtype) * torch.sigmoid(gate)
+
+
+hifloat8_gated_causal_attention._needs_dispatch_table = True
+hifloat8_gated_causal_attention.__wrapped__._needs_dispatch_table = True
 
 
 def _hifloat8_prefix_kvcache_attention(q, k_cache, v_cache, prefix_len, new_pos, *, flash_mask=None, scale=None,
@@ -170,12 +186,21 @@ def _hifloat8_prefix_kvcache_attention(q, k_cache, v_cache, prefix_len, new_pos,
          _attn_ok(q, k_cache, v_cache, ndim=4, head_dim_idx=2) and gate.device == q.device)
 def hifloat8_gated_kvcache_attention(q, k_cache, v_cache, prefix_len, new_pos, gate, *, flash_mask=None, scale=None,
                                      q_scale=None, k_scale=None, v_scale=None, p_scale=None):
+    tbl = current_dispatch_table()
+    has_cube_sel = tbl is not None and "hifloat8_cube_action_splitkv" in tbl._selections
+    cube_backend = tbl.selection("hifloat8_cube_action_splitkv").backend if has_cube_sel else "ascend"
+    cube_ready = (
+        cube_backend != "ascend"
+        or (
+            _native.enabled()
+            and _ascend_hf8._has_aot_kernels((
+                "hf8_cube_gated_kvcache_action_scan64_d256",
+                "hf8_action_splitkv_reduce_gate_d256",
+            ))
+        )
+    )
     if (
-        _native.enabled()
-        and _ascend_hf8._has_aot_kernels((
-            "hf8_cube_gated_kvcache_action_scan64_d256",
-            "hf8_action_splitkv_reduce_gate_d256",
-        ))
+        cube_ready
         and q.dtype == torch.bfloat16
         and gate.dtype == torch.bfloat16
         and q.shape[0] == 1
@@ -225,10 +250,16 @@ def hifloat8_gated_kvcache_attention(q, k_cache, v_cache, prefix_len, new_pos, g
             v_slice = torch.where(vis_kv.unsqueeze(-1), v_raw, torch.zeros_like(v_raw)).contiguous()
             ks_in = hf8_reference._masked_per_tensor_scale(k_slice, vis_kv) if k_scale is None else k_scale
             vs_in = hf8_reference._masked_per_tensor_scale(v_slice, vis_kv) if v_scale is None else v_scale
-            q_q, q_s = _ascend_hf8.hifloat8_quantize(q.transpose(1, 2).contiguous(), scale=q_scale, per_tensor=True)
-            k_q, k_s = _ascend_hf8.hifloat8_quantize(k_slice, scale=ks_in, per_tensor=True)
-            v_q, v_s = _ascend_hf8.hifloat8_quantize(v_slice, scale=vs_in, per_tensor=True)
-            return _ascend_hf8.hifloat8_cube_action_splitkv(
+            quant_fn = (
+                tbl.hifloat8_quantize
+                if tbl is not None and "hifloat8_quantize" in tbl._selections
+                else _ascend_hf8.hifloat8_quantize
+            )
+            cube_fn = tbl.hifloat8_cube_action_splitkv if has_cube_sel else _ascend_hf8.hifloat8_cube_action_splitkv
+            q_q, q_s = quant_fn(q.transpose(1, 2).contiguous(), scale=q_scale, per_tensor=True)
+            k_q, k_s = quant_fn(k_slice, scale=ks_in, per_tensor=True)
+            v_q, v_s = quant_fn(v_slice, scale=vs_in, per_tensor=True)
+            return cube_fn(
                 q_q, None, k_q, v_q, k_s, v_s, gate,
                 seq_len=l_val, flash_mask=fm_eff, scale=scale, q_scale=q_s, p_scale=p_scale, emit_hf8=False,
             ).reshape(gate.shape)
@@ -237,3 +268,7 @@ def hifloat8_gated_kvcache_attention(q, k_cache, v_cache, prefix_len, new_pos, g
         q_scale=q_scale, k_scale=k_scale, v_scale=v_scale, p_scale=p_scale,
     )
     return out.to(gate.dtype) * torch.sigmoid(gate)
+
+
+hifloat8_gated_kvcache_attention._needs_dispatch_table = True
+hifloat8_gated_kvcache_attention.__wrapped__._needs_dispatch_table = True

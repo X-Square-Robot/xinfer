@@ -34,12 +34,18 @@ def mxfp8_qkv_rope_epilogue(x, weight, bias, cos, sin, num_heads, head_dim):
     return _mxfp8.qkv_rope_epilogue(x, weight, bias, cos, sin, num_heads, head_dim)
 
 
-mxfp8_qkv_rope_epilogue.kvcache_bias_rope = _qkv_rope.kvcache_bias_rope
-
-
 @_register("mxfp8_qkv_rope_split", backend="ascend", deterministic=False, **_mxfp8.MXFP8)
 def mxfp8_qkv_rope_split(x, weight, bias, cos, sin, num_heads, head_dim):
     return _qkv_rope.qkv_rope_split(x, weight, bias, cos, sin, num_heads, head_dim)
+
+
+@_register("mxfp8_qkv_rope_kvcache", backend="ascend", deterministic=False, **_mxfp8.MXFP8)
+def mxfp8_qkv_rope_kvcache(
+    x, weight, bias, cos, sin, k_cache, v_cache, num_heads, kv_heads, head_dim, *, start=0, q_bnsd=True
+):
+    return _qkv_rope.kvcache_bias_rope(
+        x, weight, bias, cos, sin, k_cache, v_cache, num_heads, kv_heads, head_dim, start=start, q_bnsd=q_bnsd
+    )
 
 
 @_register("mxfp8_rmsnorm_quantize", backend="ascend", **_mxfp8.MXFP8)

@@ -609,3 +609,324 @@ def test_gdn_quant_out_fallback_reshapes_to_tokens_by_c(monkeypatch):
     expected_in = (norm_weight * normed.to(qkv.dtype) * gate.reshape(-1, dv)).to(qkv.dtype).reshape(tokens, c)
     exp_q, exp_s = ref_hf8.quantize(expected_in, scale=scale, per_tensor=True)
     assert torch.equal(q_out, exp_q) and torch.equal(s_out, exp_s)
+
+
+def test_hif8_reverse_cube_pin_honors_reference_selection(tmp_path, monkeypatch):
+    from xinfer.ops.backends.ascend import _native
+    from xinfer.ops.backends.ascend.hif8 import attn as hif8_attn, ops as hif8_ops
+
+    monkeypatch.setattr(_native, "enabled", lambda: True)
+    monkeypatch.setattr(hif8_ops, "_has_aot_kernels", lambda names: True)
+    native_cube_calls = {"prefill": 0, "action": 0}
+
+    @wraps(ref_hf8.cube_prefill_causal)
+    def native_prefill_cube(*a, **kw):
+        native_cube_calls["prefill"] += 1
+        return ref_hf8.cube_prefill_causal(*a, **kw)
+
+    @wraps(ref_hf8.cube_action_splitkv)
+    def native_action_cube(*a, **kw):
+        native_cube_calls["action"] += 1
+        return ref_hf8.cube_action_splitkv(*a, **kw)
+
+    monkeypatch.setattr(hif8_ops, "hifloat8_cube_prefill_causal", native_prefill_cube)
+    monkeypatch.setattr(hif8_ops, "hifloat8_cube_action_splitkv", native_action_cube)
+    monkeypatch.setattr(hif8_ops, "hifloat8_quantize", ref_hf8.quantize)
+
+    reg = ops.OpRegistry()
+    for name in ops.registry.names():
+        reg.define(ops.registry.spec(name))
+    tol = ops.Contract(numerics="tolerance")
+    reg.add("hifloat8_gated_causal_attention", hif8_attn.hifloat8_gated_causal_attention.__wrapped__,
+            backend="ascend", platforms=("cpu",), contract=tol, priority=50)
+    reg.add("hifloat8_gated_kvcache_attention", hif8_attn.hifloat8_gated_kvcache_attention.__wrapped__,
+            backend="ascend", platforms=("cpu",), contract=tol, priority=50)
+    reg.add("hifloat8_quantize", wraps(ref_hf8.quantize)(ref_hf8.quantize),
+            backend="ascend", platforms=("cpu",), contract=tol, priority=50)
+    reg.add("hifloat8_cube_prefill_causal", native_prefill_cube,
+            backend="ascend", platforms=("cpu",), contract=tol, priority=50)
+    reg.add("hifloat8_cube_action_splitkv", native_action_cube,
+            backend="ascend", platforms=("cpu",), contract=tol, priority=50)
+
+    table = reg.build_table(resolve_platform("cpu"), backends={
+        "hifloat8_cube_prefill_causal": "reference",
+        "hifloat8_cube_action_splitkv": "reference",
+    })
+    recorded: list[tuple[str, str]] = []
+    wrapped = table.wrapped(
+        lambda impl: lambda *a, **kw: (recorded.append((impl.op, impl.backend)), impl.function(*a, **kw))[1]
+    )
+
+    # 1. Direct table calls outside use_ops() with plain-lambda wrapper.
+    torch.manual_seed(51)
+    q_pre = torch.randn((4, 8, 256), dtype=torch.bfloat16)
+    k_pre = torch.randn((4, 2, 256), dtype=torch.bfloat16)
+    v_pre = torch.randn((4, 2, 256), dtype=torch.bfloat16)
+    g_pre = torch.randn((4, 2048), dtype=torch.bfloat16)
+    out_pre = wrapped.hifloat8_gated_causal_attention(q_pre, k_pre, v_pre, g_pre)
+    assert out_pre.shape == (4, 2048) and torch.isfinite(out_pre).all()
+
+    q_act = torch.randn((1, 2, 8, 256), dtype=torch.bfloat16)
+    k_act = torch.randn((1, 6, 2, 256), dtype=torch.bfloat16)
+    v_act = torch.randn((1, 6, 2, 256), dtype=torch.bfloat16)
+    g_act = torch.randn((1, 2, 2048), dtype=torch.bfloat16)
+    out_act = wrapped.hifloat8_gated_kvcache_attention(
+        q_act, k_act, v_act, torch.tensor([2], dtype=torch.int32), 3, g_act,
+    )
+    assert out_act.shape == (1, 2, 2048) and torch.isfinite(out_act).all()
+    assert native_cube_calls == {"prefill": 0, "action": 0}
+    assert ("hifloat8_gated_causal_attention", "ascend") in recorded
+    assert ("hifloat8_cube_prefill_causal", "reference") in recorded
+    assert ("hifloat8_gated_kvcache_attention", "ascend") in recorded
+    assert ("hifloat8_cube_action_splitkv", "reference") in recorded
+
+    # 2. Full Nano prefill + action stages on Cube-eligible (heads=8, kv=2, head_dim=256, rotary_dim=64).
+    src = tmp_path / "bf16"
+    src.mkdir()
+    write_checkpoint(src)
+    cfg = json.loads((src / "config.json").read_text(encoding="utf-8"))
+    cfg["text_config"].update(
+        hidden_size=256, intermediate_size=128,
+        num_attention_heads=8, num_key_value_heads=2, head_dim=256, layer_types=list(LAYER_TYPES),
+    )
+    cfg["text_config"]["rope_parameters"]["mrope_section"] = [16, 16, 0]
+    cfg["vision_config"]["out_hidden_size"] = 256
+    cfg["vla_config"].update(dim_inputs=[256, 64], action_hidden_size=64,
+                             adarms_cond_dim=64, action_mlp_intermediate_size=128)
+    (src / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    torch.manual_seed(0)
+    with ops.use_ops(ops.registry.build_table(resolve_platform("cpu"))):
+        shell = WallOSS10Nano(WallOSS10Nano.config_class.load(src), embedding_rows=ROWS, numerics="reference")
+    save_file({n: torch.randn(dict(shell.named_parameters())[t].shape) * 0.02
+               for t, s in weight_mapping(shell).items() for n in s.keys}, str(src / "model.safetensors"))
+    hf8 = write_prequantized_hif8_checkpoint(
+        src, tmp_path / "hf8", groups={"vision": "hif8", "prefill": "hif8", "action": "hif8"},
+        quantize_attention=True, exclude_substrings=NANO_EXCLUDES,
+    )
+    with ops.use_ops(wrapped):
+        model = WallOSS10Nano.from_checkpoint(
+            hf8, device="cpu", numerics="optimized",
+            quantization={"options": {"hif8": {"allow_cpu": True, "quantize_attention": True}}},
+        )
+    inp = _inputs(model)
+    vis = _run_stage(model, "vision", inp)
+    recorded.clear()
+    pre = _run_stage(model, "prefill", {**inp, **vis})
+    assert native_cube_calls == {"prefill": 0, "action": 0}
+    assert recorded.count(("hifloat8_gated_causal_attention", "ascend")) == 1
+    assert recorded.count(("hifloat8_cube_prefill_causal", "reference")) == 1
+
+    recorded.clear()
+    act = _run_stage(model, "action", {**inp, **pre})
+    expected = model.config.num_steps * len(model.config.model.full_attention_layers)
+    assert native_cube_calls == {"prefill": 0, "action": 0}
+    assert recorded.count(("hifloat8_gated_kvcache_attention", "ascend")) == expected
+    assert recorded.count(("hifloat8_cube_action_splitkv", "reference")) == expected
+    assert torch.isfinite(act["predict_action_norm"]).all()
+
+
+@pytest.mark.parametrize("fmt", ["mxfp8", "hif8"])
+def test_oss05_qkv_rope_kvcache_recorded_by_reference_and_cost_recorders(tmp_path, oss05_checkpoints, fmt):
+    from dataclasses import replace
+    from xinfer.engine.executor import run_stage
+    from xinfer.observability.op_profile import CostRecorder, ReferenceRecorder
+    from xinfer.ops.backends.ascend.hif8 import ops as asc_hf8_ops
+    from xinfer.ops.backends.ascend.mxfp8 import (
+        mxfp8_qkv_rope_epilogue as asc_mx_ep,
+        mxfp8_qkv_rope_kvcache as asc_mx_kvcache,
+    )
+    from test_wall_oss_0_5_tiny import _request
+
+    assert not hasattr(asc_mx_ep, "kvcache_bias_rope")
+    assert not hasattr(asc_hf8_ops.hifloat8_qkv_rope_epilogue, "kvcache_bias_rope")
+
+    _, hf8 = oss05_checkpoints
+    op_pfx = "mxfp8" if fmt == "mxfp8" else "hifloat8"
+    qkv_op, epi_op = f"{op_pfx}_qkv_rope_kvcache", f"{op_pfx}_qkv_rope_epilogue"
+    if fmt == "mxfp8":
+        ckpt = tmp_path / "bf16_mx"
+        ckpt.mkdir()
+        with ops.use_ops(ops.registry.build_table(resolve_platform("cpu"))):
+            _write_tiny_ckpt(ckpt, seed=0, action_inter=64, vit_inter=64)
+        quant_arg = QuantConfig(
+            groups={"vision.blocks": "mxfp8", "vision.merger": "mxfp8", "prefill": "mxfp8", "action": "mxfp8"}
+        )
+    else:
+        ckpt = hf8
+        quant_arg = {"options": {"hif8": {"allow_cpu": True}}}
+
+    base = ops.registry.build_table(resolve_platform("cpu"))
+    sels = dict(base._selections)
+    decoy_calls = [0]
+    epi_impl = sels[epi_op]
+
+    @wraps(epi_impl.function)
+    def epi_with_decoy(*a, **kw):
+        return epi_impl.function(*a, **kw)
+
+    epi_with_decoy.kvcache_bias_rope = lambda *a, **kw: decoy_calls.__setitem__(0, decoy_calls[0] + 1)
+    sels[epi_op] = replace(epi_impl, function=epi_with_decoy)
+    if fmt == "mxfp8":
+        sels[qkv_op] = replace(sels[qkv_op], function=asc_mx_kvcache, backend="ascend-sim")
+
+    ref_rec, cost_rec = ReferenceRecorder(), CostRecorder()
+    table = OpTable("cpu", sels).wrapped(ref_rec).wrapped(cost_rec)
+    with ops.use_ops(table):
+        model = WallOSS05.from_checkpoint(ckpt, device="cpu", processing={"prompt_bucket": 0}, quantization=quant_arg)
+
+    assert qkv_op in model.capabilities().stage_ops["prefill"]
+    assert qkv_op in model.capabilities().stage_ops["action"]
+    inputs = _request(model).tensors
+    inputs.update(run_stage(model, "vision", inputs, "cpu"))
+    inputs.update(run_stage(model, "prefill", inputs, "cpu"))
+    act_out = run_stage(model, "action", inputs, "cpu")
+    assert torch.isfinite(act_out["predict_action"]).all()
+    assert decoy_calls == [0]
+    assert qkv_op in ref_rec.seen
+    qkv_costs = {k: v for k, v in cost_rec.costs.items() if k.startswith(f"op::{qkv_op} ")}
+    assert len(qkv_costs) >= 2
+    if fmt == "mxfp8":
+        assert all(c.pipe == "mxfp8" and c.flops > 0 for c in qkv_costs.values())
+
+
+def test_hif8_quantize_ops_preserve_per_row_default_when_scale_is_none(monkeypatch):
+    from xinfer.ops.backends.ascend import _native
+    from xinfer.ops.backends.ascend.bf16 import norm as ascend_norm
+    from xinfer.ops.backends.ascend.hif8 import ops as hif8_ops
+
+    monkeypatch.setattr(_native, "enabled", lambda: False)
+    monkeypatch.setattr(ascend_norm, "xc", None)
+    monkeypatch.setattr(ascend_norm, "_rms", None)
+    monkeypatch.setattr(ascend_norm, "norm_library", None)
+    monkeypatch.setattr(ascend_norm, "_add_rms", None)
+    monkeypatch.setattr(ascend_norm, "_adarms", None)
+    monkeypatch.setattr(ascend_norm, "_double_adarmsnorm", None)
+    monkeypatch.setattr(hif8_ops, "torch_npu", None)
+
+    assert not hif8_ops._scale_mode_ok({})
+    assert not hif8_ops._scale_mode_ok({"scale": None, "per_tensor": False})
+    assert hif8_ops._scale_mode_ok({"per_tensor": True})
+    assert hif8_ops._scale_mode_ok({"scale": 0.25})
+
+    torch.manual_seed(61)
+    rows, dim = 2, 256
+    x = torch.randn((rows, dim), dtype=torch.bfloat16)
+    x[1] *= 10.0
+    res = torch.randn((rows, dim), dtype=torch.bfloat16)
+    res[1] *= 10.0
+    w = torch.rand((dim,), dtype=torch.float32) + 0.5
+    b = torch.randn((dim,), dtype=torch.float32) * 0.1
+    eps = 1e-6
+
+    def _assert_pair(got, ref, expected_scale_shape):
+        assert torch.equal(got[0], ref[0]) and torch.equal(got[1], ref[1])
+        assert got[1].shape == expected_scale_shape
+
+    # 1. hifloat8_quantize
+    _assert_pair(hif8_ops.hifloat8_quantize.__wrapped__(x), ref_hf8.quantize(x), (rows,))
+    _assert_pair(
+        hif8_ops.hifloat8_quantize.__wrapped__(x, per_tensor=True),
+        ref_hf8.quantize(x, per_tensor=True),
+        (1,),
+    )
+    # 2. LayerNorm / RMSNorm / Zero-centered RMSNorm
+    _assert_pair(hif8_ops.hifloat8_layer_norm_quantize.__wrapped__(x, w, b, eps),
+                 ref_hf8.layer_norm_quantize(x, w, b, eps), (rows,))
+    _assert_pair(hif8_ops.hifloat8_rms_norm_quantize.__wrapped__(x, w, eps),
+                 ref_hf8.rms_norm_quantize(x, w, eps), (rows,))
+    _assert_pair(hif8_ops.hifloat8_rms_norm_quantize.__wrapped__(x, w, eps, per_tensor=True),
+                 ref_hf8.rms_norm_quantize(x, w, eps, per_tensor=True), (1,))
+    _assert_pair(hif8_ops.hifloat8_zero_centered_rms_norm_quantize.__wrapped__(x, w, eps),
+                 ref_hf8.zero_centered_rms_norm_quantize(x, w, eps), (rows,))
+    # 3. Residual add + RMSNorm / Zero-centered RMSNorm
+    s_got, q_got = hif8_ops.hifloat8_add_rms_norm_quantize.__wrapped__(x, res, w, eps)
+    s_ref, q_ref = ref_hf8.add_rms_norm_quantize(x, res, w, eps)
+    assert torch.equal(s_got, s_ref)
+    _assert_pair(q_got, q_ref, (rows,))
+    s_got, q_got = hif8_ops.hifloat8_add_zero_centered_rms_norm_quantize.__wrapped__(x, res, w, eps)
+    s_ref, q_ref = ref_hf8.add_zero_centered_rms_norm_quantize(x, res, w, eps)
+    assert torch.equal(s_got, s_ref)
+    _assert_pair(q_got, q_ref, (rows,))
+    # 4. SwiGLU & GEMM-GLU
+    gu = torch.randn((rows, 2 * dim), dtype=torch.bfloat16)
+    gu[1] *= 10.0
+    _assert_pair(hif8_ops.hifloat8_silu_mul_quantize.__wrapped__(gu), ref_hf8.silu_mul_quantize(gu), (rows,))
+    xq = ref_hf8.quantize(x, per_tensor=True)
+    wq = ref_hf8.quantize(torch.randn((2 * dim, dim), dtype=torch.bfloat16) * 0.1, per_tensor=True)
+    _assert_pair(hif8_ops.hifloat8_gemm_glu_quantize.__wrapped__(xq, wq), ref_hf8.gemm_glu_quantize(xq, wq), (rows,))
+    # 5. AdaRMSNorm family (3D [1, 2, 256])
+    x3, res3 = x.unsqueeze(0), res.unsqueeze(0)
+    br3 = torch.randn((1, rows, dim), dtype=torch.bfloat16)
+    bg3 = torch.randn((1, 1, dim), dtype=torch.bfloat16)
+    m1 = torch.randn((1, 3 * dim), dtype=torch.float32)
+    m2 = torch.randn((1, 3 * dim), dtype=torch.float32)
+    q1, g1 = hif8_ops.hifloat8_modulated_rms_norm_quantize.__wrapped__(x3, m1, eps)
+    rq1, rg1 = ref_hf8.modulated_rms_norm_quantize(x3, m1, eps)
+    assert torch.equal(g1, rg1)
+    _assert_pair(q1, rq1, (rows,))
+    q2, g2, r2 = hif8_ops.hifloat8_gated_residual_modulated_rms_norm_quantize.__wrapped__(res3, br3, bg3, m1, eps)
+    rq2, rg2, rr2 = ref_hf8.gated_residual_modulated_rms_norm_quantize(res3, br3, bg3, m1, eps)
+    assert torch.equal(g2, rg2) and torch.equal(r2, rr2)
+    _assert_pair(q2, rq2, (rows,))
+    ra, ba, rb, bb = res3.clone(), br3.clone(), res3.clone(), br3.clone()
+    g3, q3 = hif8_ops.hifloat8_identity_layer_norms_quantize.__wrapped__(ra, ba, bg3, m1, m2, eps)
+    rg3, rq3 = ref_hf8.identity_layer_norms_quantize(rb, bb, bg3, m1, m2, eps)
+    assert torch.equal(g3, rg3) and torch.equal(ra, rb) and torch.equal(ba, bb)
+    _assert_pair(q3, rq3, (rows,))
+
+
+def test_hif8_scale_caches_handle_inference_mode_copy_mutations(monkeypatch):
+    from xinfer.ops.backends.ascend import _native
+    from xinfer.ops.backends.ascend.hif8 import matmul as hif8_mm
+
+    monkeypatch.setattr(_native, "capturing", lambda dev: False)
+    hif8_mm.invalidate_scale_caches()
+    # 1. Exact reviewer repro: tensors created and mutated via copy_() inside torch.inference_mode().
+    with torch.inference_mode():
+        w_q = torch.zeros((16, 16), dtype=torch.uint8)
+        w_scale = torch.tensor([0.5], dtype=torch.float32)
+        a_scale = torch.tensor([0.25], dtype=torch.float32)
+        out_scale = torch.tensor([0.25], dtype=torch.float32)
+        assert w_scale.is_inference() and a_scale.is_inference() and out_scale.is_inference()
+        assert hif8_mm._ver(a_scale) is None
+
+        _, x2_s1 = hif8_mm.prepare_weight(w_q, w_scale)
+        qp1, _ = hif8_mm.cached_static_mm_params(w_q, w_scale, a_scale, None, x2_s1)
+        assert float(qp1.item()) == pytest.approx(0.125)
+        assert hif8_mm.cached_inv_scale_bits(out_scale) == hif8_mm.float_bits(4.0)
+        assert len(hif8_mm._STATIC_MM_CACHE) == 0 and len(hif8_mm._INV_SCALE_CACHE) == 0
+
+        a_scale.copy_(torch.tensor([0.5], dtype=torch.float32))
+        out_scale.copy_(torch.tensor([0.5], dtype=torch.float32))
+        _, x2_s2 = hif8_mm.prepare_weight(w_q, w_scale)
+        qp2, _ = hif8_mm.cached_static_mm_params(w_q, w_scale, a_scale, None, x2_s2)
+        assert float(qp2.item()) == pytest.approx(0.25)
+        assert hif8_mm.cached_inv_scale_bits(out_scale) == hif8_mm.float_bits(2.0)
+
+        w_scale.copy_(torch.tensor([1.0], dtype=torch.float32))
+        _, ws_prep = hif8_mm.prepare_weight(w_q, w_scale)
+        assert float(ws_prep.item()) == pytest.approx(1.0)
+        qp3, _ = hif8_mm.cached_static_mm_params(w_q, w_scale, a_scale, None, ws_prep)
+        assert float(qp3.item()) == pytest.approx(0.5)
+
+    # 2. Normal tensors (created outside inference_mode) cache cleanly and invalidate on copy_() or explicit clear.
+    w_q_n = torch.zeros((16, 16), dtype=torch.uint8)
+    w_scale_n = torch.tensor([0.5], dtype=torch.float32)
+    a_scale_n = torch.tensor([0.25], dtype=torch.float32)
+    out_scale_n = torch.tensor([0.25], dtype=torch.float32)
+    _, x2_sn = hif8_mm.prepare_weight(w_q_n, w_scale_n)
+    qp_a, _ = hif8_mm.cached_static_mm_params(w_q_n, w_scale_n, a_scale_n, None, x2_sn)
+    assert float(qp_a.item()) == pytest.approx(0.125)
+    assert hif8_mm.cached_inv_scale_bits(out_scale_n) == hif8_mm.float_bits(4.0)
+    assert len(hif8_mm._STATIC_MM_CACHE) == 1 and len(hif8_mm._INV_SCALE_CACHE) == 1
+
+    with torch.inference_mode():
+        a_scale_n.copy_(torch.tensor([0.5], dtype=torch.float32))
+        out_scale_n.copy_(torch.tensor([0.5], dtype=torch.float32))
+    _, x2_sn2 = hif8_mm.prepare_weight(w_q_n, w_scale_n)
+    qp_b, _ = hif8_mm.cached_static_mm_params(w_q_n, w_scale_n, a_scale_n, None, x2_sn2)
+    assert float(qp_b.item()) == pytest.approx(0.25)
+    assert hif8_mm.cached_inv_scale_bits(out_scale_n) == hif8_mm.float_bits(2.0)
+
+    hif8_mm.invalidate_scale_caches()
+    assert len(hif8_mm._STATIC_MM_CACHE) == 0 and len(hif8_mm._INV_SCALE_CACHE) == 0

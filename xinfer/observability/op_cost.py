@@ -189,6 +189,13 @@ def mxfp8_qkv_rope_epilogue(x, weight, bias, cos, sin, num_heads, head_dim) -> O
     return _gemm("mxfp8", *x, *weight, bias, x[0].shape[1], weight[0].shape[0], (cos, sin))
 
 
+def mxfp8_qkv_rope_kvcache(
+    x, weight, bias, cos, sin, k_cache, v_cache, num_heads, kv_heads, head_dim, *, start=0, q_bnsd=True
+) -> OpCost:
+    """As ``mxfp8_qkv_rope_epilogue``: K and V go to new cache rows (the caches are not read)."""
+    return _gemm("mxfp8", *x, *weight, bias, x[0].shape[1], weight[0].shape[0], (cos, sin))
+
+
 def nvfp4_gemm(a_q, a_scales, w_q, w_scales, bias=None, *, alpha=1.0) -> OpCost:
     """``2·M·N·K`` with ``K = 2·a_q.shape[1]`` on the NVFP4 pipe; reads packed E2M1 operands and E4M3 scales."""
     return _gemm("nvfp4", a_q, a_scales, w_q, w_scales, bias, 2 * a_q.shape[1], w_q.shape[0])
@@ -285,16 +292,13 @@ FORMULAS: dict[str, Callable[..., OpCost]] = {formula.__name__: formula for form
     linear, conv2d, chunk_gated_delta_rule, causal_attention, action_attention, masked_joint_attention,
     kvcache_attention, prefix_attention, varlen_attention, mxfp8_gemm, mxfp8_gemm_rope, mxfp8_gemm_silu_mul,
     mxfp8_gemm_residual, mxfp8_gemm_epilogue, mxfp8_gemm_glu_quantize, mxfp8_qkv_rope_epilogue,
+    mxfp8_qkv_rope_kvcache,
     nvfp4_gemm, nvfp4_gemm_epilogue, nvfp4_gemm_glu_quantize, nvfp4_qkv_rope_epilogue, gemm_epilogue, gemm_split,
     gemm_glu_epilogue, gemm_add_rms_norm, mlp_add_rms_norm, qkv_rope_epilogue, qkv_rope_kvcache,
     prefix_kvcache_attention, flow_velocity_euler)}
 FORMULAS["mxfp8_qkv_rope_split"] = mxfp8_qkv_rope_epilogue
 FORMULAS["qkv_rope_split"] = qkv_rope_epilogue
 _SIGNATURES = {name: inspect.signature(fn) for name, fn in FORMULAS.items()}
-_MX_KVCACHE_BIAS_ROPE_SIG = inspect.signature(
-    lambda x_pair, weight_pair, bias, cos, sin, keys, values, num_heads, kv_heads, head_dim, *, start=0, q_bnsd=True:
-    None
-)
 
 
 def op_cost(name: str, args: tuple, kwargs: Mapping[str, object], outputs) -> OpCost:
@@ -315,23 +319,6 @@ def op_cost(name: str, args: tuple, kwargs: Mapping[str, object], outputs) -> Op
         try:
             return formula(*args, **kwargs)
         except TypeError:
-            if name == "mxfp8_qkv_rope_epilogue":
-                try:
-                    bound = _MX_KVCACHE_BIAS_ROPE_SIG.bind(*args, **kwargs).arguments
-                except TypeError:
-                    bound = None
-                if (
-                    bound is not None
-                    and isinstance(bound["x_pair"], (tuple, list))
-                    and isinstance(bound["weight_pair"], (tuple, list))
-                    and isinstance(bound["keys"], torch.Tensor)
-                    and isinstance(bound["values"], torch.Tensor)
-                ):
-                    x, weight = bound["x_pair"], bound["weight_pair"]
-                    return _gemm(
-                        "mxfp8", *x, *weight, bound["bias"],
-                        x[0].shape[1], weight[0].shape[0], (bound["cos"], bound["sin"]),
-                    )
             try:
                 _SIGNATURES[name].bind(*args, **kwargs)
             except TypeError:

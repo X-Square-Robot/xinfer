@@ -31,6 +31,7 @@ MXFP8_OPS = (
     "mxfp8_silu_mul_quantize",
     "mxfp8_qkv_rope_epilogue",
     "mxfp8_qkv_rope_split",
+    "mxfp8_qkv_rope_kvcache",
     "mxfp8_rmsnorm_quantize",
     "mxfp8_layer_norm_quantize",
     "mxfp8_zero_centered_rms_norm_quantize",

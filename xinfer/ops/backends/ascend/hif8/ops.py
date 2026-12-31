@@ -113,14 +113,14 @@ def hifloat8_quantize(x: torch.Tensor, *, scale=None, per_tensor: bool = False) 
     xc = x.contiguous()
     if scale is None:
         if not per_tensor:
-            raise RuntimeError("Calibrated per-tensor static HiF8 requires a static scale or per_tensor=True")
+            return reference.quantize(xc, scale=None, per_tensor=False)
         abs_x = torch.where(torch.isnan(xc), torch.zeros_like(xc), xc).abs()
         s_scalar = (abs_x.amax().reshape(1).float() / reference.HIFLOAT8_DYN_MAX).contiguous()
         return _quantize_static_scalar(xc, s_scalar)
     s_scalar = _scalar_scale(scale, xc.device)
     if s_scalar is not None:
         return _quantize_static_scalar(xc, s_scalar)
-    return reference.quantize(xc, scale=scale.to(device=xc.device, dtype=torch.float32), per_tensor=True)
+    return reference.quantize(xc, scale=scale.to(device=xc.device, dtype=torch.float32), per_tensor=per_tensor)
 
 
 def _pair_ok(a_q, a_scales, w_q, w_scales, bias=None) -> bool:
@@ -143,6 +143,10 @@ def _pair_ok(a_q, a_scales, w_q, w_scales, bias=None) -> bool:
 @partial(reference.gemm, check=_pair_ok)
 def hifloat8_gemm(a_q, a_scales, w_q, w_scales, bias=None):
     return _mm.hf8_matmul(a_q, a_scales, w_q, w_scales, bias)
+
+
+def _scale_mode_ok(kw: dict) -> bool:
+    return kw.get("scale") is not None or bool(kw.get("per_tensor", False))
 
 
 def _norm_ok(x, weight, eps) -> bool:
@@ -185,9 +189,12 @@ def _add_zc_rms_norm_fn():
           requires=_HF8_REQUIRES, version=_HF8_VERSION)
 @partial(
     reference.layer_norm_quantize,
-    check=lambda x, weight, bias, eps, **kw: _norm_ok(x, weight, eps) and bias.shape == weight.shape,
+    check=lambda x, weight, bias, eps, **kw: _scale_mode_ok(kw) and _norm_ok(x, weight, eps)
+    and bias.shape == weight.shape,
 )
 def hifloat8_layer_norm_quantize(x, weight, bias, eps, *, scale=None, per_tensor: bool = False):
+    if scale is None and not per_tensor:
+        return reference.layer_norm_quantize(x, weight, bias, eps, scale=scale, per_tensor=per_tensor)
     x2 = x.reshape(-1, x.shape[-1]).contiguous()
     rows, k = x2.shape
     if _native.enabled() and x2.dtype == torch.bfloat16 and k % 64 == 0 and k <= 8192:
@@ -199,10 +206,13 @@ def hifloat8_layer_norm_quantize(x, weight, bias, eps, *, scale=None, per_tensor
             if _aot.launch("hf8_layernorm_static_quant", (x2, q, x2, x2, gamma, beta, s_scalar), (eb, ikb, rows, k, 0)):
                 return q, s_scalar
     y = _layer_norm_fn()(x2, weight, bias, eps)
-    return hifloat8_quantize(y, scale=scale, per_tensor=True)
+    return hifloat8_quantize(y, scale=scale, per_tensor=per_tensor)
 
 
 def _launch_rmsnorm_quant(x, weight, eps, *, scale=None, per_tensor: bool = False, zero_centered: bool = False):
+    if scale is None and not per_tensor:
+        ref_fn = reference.zero_centered_rms_norm_quantize if zero_centered else reference.rms_norm_quantize
+        return ref_fn(x, weight, eps, scale=scale, per_tensor=per_tensor)
     x2 = x.reshape(-1, x.shape[-1]).contiguous()
     rows, k = x2.shape
     if _native.enabled() and x2.dtype == torch.bfloat16 and k % 64 == 0 and k <= 8192:
@@ -214,12 +224,15 @@ def _launch_rmsnorm_quant(x, weight, eps, *, scale=None, per_tensor: bool = Fals
             if _aot.launch("hf8_rmsnorm_static_quant", (x2, q, x2, x2, gamma, s_scalar), (eb, ikb, rows, k, 0)):
                 return q, s_scalar
     fn = _zc_rms_norm_fn() if zero_centered else _rms_norm_fn()
-    return hifloat8_quantize(fn(x2, weight, eps), scale=scale, per_tensor=True)
+    return hifloat8_quantize(fn(x2, weight, eps), scale=scale, per_tensor=per_tensor)
 
 
 def _launch_add_rmsnorm_quant(
     x, residual, weight, eps, *, scale=None, per_tensor: bool = False, zero_centered: bool = False
 ):
+    if scale is None and not per_tensor:
+        ref_fn = reference.add_zero_centered_rms_norm_quantize if zero_centered else reference.add_rms_norm_quantize
+        return ref_fn(x, residual, weight, eps, scale=scale, per_tensor=per_tensor)
     k = x.shape[-1]
     if _native.enabled() and x.dtype == torch.bfloat16 and k % 64 == 0 and k <= 8192:
         x2 = x.reshape(-1, k).contiguous()
@@ -235,12 +248,15 @@ def _launch_add_rmsnorm_quant(
                 return sum_out.reshape(x.shape), (q, s_scalar)
     fn = _add_zc_rms_norm_fn() if zero_centered else _add_rms_norm_fn()
     x_sum, normed = fn(x, residual, weight, eps)
-    return x_sum, hifloat8_quantize(normed.reshape(-1, k), scale=scale, per_tensor=True)
+    return x_sum, hifloat8_quantize(normed.reshape(-1, k), scale=scale, per_tensor=per_tensor)
 
 
 @register("hifloat8_rms_norm_quantize", backend="ascend", priority=PRIORITY, platforms=_HF8_PLATFORMS,
           requires=_HF8_REQUIRES, version=_HF8_VERSION)
-@partial(reference.rms_norm_quantize, check=lambda x, weight, eps, **kw: _norm_ok(x, weight, eps))
+@partial(
+    reference.rms_norm_quantize,
+    check=lambda x, weight, eps, **kw: _scale_mode_ok(kw) and _norm_ok(x, weight, eps),
+)
 def hifloat8_rms_norm_quantize(x, weight, eps, *, scale=None, per_tensor: bool = False):
     return _launch_rmsnorm_quant(x, weight, eps, scale=scale, per_tensor=per_tensor, zero_centered=False)
 
@@ -250,7 +266,7 @@ def hifloat8_rms_norm_quantize(x, weight, eps, *, scale=None, per_tensor: bool =
 @partial(
     reference.add_rms_norm_quantize,
     check=lambda x, residual, weight, eps, **kw: (
-        _norm_ok(x, weight, eps) and residual.shape == x.shape and residual.dtype == x.dtype
+        _scale_mode_ok(kw) and _norm_ok(x, weight, eps) and residual.shape == x.shape and residual.dtype == x.dtype
     ),
 )
 def hifloat8_add_rms_norm_quantize(x, residual, weight, eps, *, scale=None, per_tensor: bool = False):
@@ -259,7 +275,10 @@ def hifloat8_add_rms_norm_quantize(x, residual, weight, eps, *, scale=None, per_
 
 @register("hifloat8_zero_centered_rms_norm_quantize", backend="ascend", priority=PRIORITY, platforms=_HF8_PLATFORMS,
           requires=_HF8_REQUIRES, version=_HF8_VERSION)
-@partial(reference.zero_centered_rms_norm_quantize, check=lambda x, weight, eps, **kw: _norm_ok(x, weight, eps))
+@partial(
+    reference.zero_centered_rms_norm_quantize,
+    check=lambda x, weight, eps, **kw: _scale_mode_ok(kw) and _norm_ok(x, weight, eps),
+)
 def hifloat8_zero_centered_rms_norm_quantize(x, weight, eps, *, scale=None, per_tensor: bool = False):
     return _launch_rmsnorm_quant(x, weight, eps, scale=scale, per_tensor=per_tensor, zero_centered=True)
 
@@ -269,7 +288,7 @@ def hifloat8_zero_centered_rms_norm_quantize(x, weight, eps, *, scale=None, per_
 @partial(
     reference.add_zero_centered_rms_norm_quantize,
     check=lambda x, residual, weight, eps, **kw: (
-        _norm_ok(x, weight, eps) and residual.shape == x.shape and residual.dtype == x.dtype
+        _scale_mode_ok(kw) and _norm_ok(x, weight, eps) and residual.shape == x.shape and residual.dtype == x.dtype
     ),
 )
 def hifloat8_add_zero_centered_rms_norm_quantize(x, residual, weight, eps, *, scale=None, per_tensor: bool = False):
@@ -281,7 +300,8 @@ def hifloat8_add_zero_centered_rms_norm_quantize(x, residual, weight, eps, *, sc
 @partial(
     reference.silu_mul_quantize,
     check=lambda gate_up, **kw: (
-        gate_up.device.type == "npu"
+        _scale_mode_ok(kw)
+        and gate_up.device.type == "npu"
         and gate_up.ndim == 2
         and gate_up.dtype in (torch.bfloat16, torch.float16)
         and gate_up.shape[0] > 0
@@ -290,6 +310,8 @@ def hifloat8_add_zero_centered_rms_norm_quantize(x, residual, weight, eps, *, sc
     ),
 )
 def hifloat8_silu_mul_quantize(gate_up, *, scale=None, per_tensor: bool = False):
+    if scale is None and not per_tensor:
+        return reference.silu_mul_quantize(gate_up, scale=scale, per_tensor=per_tensor)
     rows, n = gate_up.shape[0], gate_up.shape[1] // 2
     if _native.enabled() and gate_up.dtype == torch.bfloat16 and n % 64 == 0 and n <= 12288:
         s_scalar = _scalar_scale(scale, gate_up.device)
@@ -302,7 +324,7 @@ def hifloat8_silu_mul_quantize(gate_up, *, scale=None, per_tensor: bool = False)
     else:
         g, u = gate_up.float().chunk(2, dim=-1)
         act = (F.silu(g) * u).to(gate_up.dtype)
-    return hifloat8_quantize(act, scale=scale, per_tensor=True)
+    return hifloat8_quantize(act, scale=scale, per_tensor=per_tensor)
 
 
 def _gemm_epilogue_ok(
@@ -344,9 +366,14 @@ def hifloat8_gemm_epilogue(
         y = y_f.to(y.dtype)
     else:
         y = _mm.hf8_matmul(a_q, a_scales, w_q, w_scales, bias)
-    if out_quant and out_scale is None:
-        raise RuntimeError('hifloat8_gemm_epilogue out_quant requires static out_scale')
-    if out_quant and _native.enabled() and y.dtype == torch.bfloat16 and y.shape[-1] % 64 == 0 and y.shape[-1] <= 12288:
+    if (
+        out_quant
+        and out_scale is not None
+        and _native.enabled()
+        and y.dtype == torch.bfloat16
+        and y.shape[-1] % 64 == 0
+        and y.shape[-1] <= 12288
+    ):
         y2 = y.reshape(-1, y.shape[-1]).contiguous()
         rows, cols = y2.shape
         s_scalar = _scalar_scale(out_scale, y2.device)
@@ -362,7 +389,7 @@ def hifloat8_gemm_epilogue(
     if activation is not None:
         y = _ACTIVATIONS[activation](y.float()).to(y.dtype)
     if out_quant:
-        return hifloat8_quantize(y, scale=out_scale, per_tensor=True)
+        return hifloat8_quantize(y, scale=out_scale, per_tensor=out_per_tensor)
     if residual is None:
         return y
     return (y.to(torch.bfloat16).float() + residual.reshape(y.shape).to(device=y.device, dtype=torch.float32)).to(
@@ -373,11 +400,14 @@ def hifloat8_gemm_epilogue(
 @register("hifloat8_gemm_glu_quantize", backend="ascend", priority=PRIORITY, platforms=_HF8_PLATFORMS,
           requires=_HF8_REQUIRES, version=_HF8_VERSION, deterministic=False)
 @partial(reference.gemm_glu_quantize,
-         check=lambda x, weight, **kw: isinstance(x, (tuple, list)) and isinstance(weight, (tuple, list))
+         check=lambda x, weight, **kw: _scale_mode_ok(kw) and isinstance(x, (tuple, list))
+         and isinstance(weight, (tuple, list))
          and _pair_ok(x[0], x[1], weight[0], weight[1]) and weight[0].shape[0] % 2 == 0)
 def hifloat8_gemm_glu_quantize(x, weight, *, scale=None, per_tensor: bool = False):
+    if scale is None and not per_tensor:
+        return reference.gemm_glu_quantize(x, weight, scale=scale, per_tensor=per_tensor)
     gu = _mm.hf8_matmul(x[0], x[1], weight[0], weight[1], None)
-    return hifloat8_silu_mul_quantize(gu, scale=scale, per_tensor=True)
+    return hifloat8_silu_mul_quantize(gu, scale=scale, per_tensor=per_tensor)
 
 
 @register("hifloat8_qkv_rope_epilogue", backend="ascend", priority=PRIORITY, platforms=_HF8_PLATFORMS,
@@ -928,6 +958,30 @@ def hifloat8_qkv_rope_split(x, weight, bias, cos, sin, num_heads, head_dim):
     return _hifloat8_qkv_rope_split(x, weight, bias, cos, sin, num_heads, head_dim)
 
 
+def _qkv_rope_kvcache_ok(
+    x, weight, bias, cos, sin, k_cache, v_cache, num_heads, kv_heads, head_dim, *, start=0, q_bnsd=True
+):
+    return (
+        isinstance(x, (tuple, list)) and isinstance(weight, (tuple, list))
+        and _pair_ok(x[0], x[1], weight[0], weight[1], bias)
+        and torch.is_tensor(k_cache) and k_cache.dtype == torch.bfloat16 and k_cache.device == x[0].device
+        and torch.is_tensor(v_cache) and v_cache.dtype == torch.bfloat16 and v_cache.device == x[0].device
+        and weight[0].shape[0] == (int(num_heads) + 2 * int(kv_heads)) * int(head_dim)
+    )
+
+
+@register("hifloat8_qkv_rope_kvcache", backend="ascend", priority=PRIORITY, platforms=_HF8_PLATFORMS,
+          requires=_HF8_REQUIRES, version=_HF8_VERSION, deterministic=False)
+@partial(reference.qkv_rope_kvcache, check=_qkv_rope_kvcache_ok)
+def hifloat8_qkv_rope_kvcache(
+    x, weight, bias, cos, sin, k_cache, v_cache, num_heads, kv_heads, head_dim, *, start: int = 0, q_bnsd: bool = True
+):
+    """Fused HiF8 QKV GEMM + optional FP32 bias + FP32 RoPE + BF16 KV-cache write."""
+    return _hifloat8_qkv_bias_rope_kvcache(
+        x, weight, bias, cos, sin, k_cache, v_cache, num_heads, kv_heads, head_dim, start=start, q_bnsd=q_bnsd
+    )
+
+
 def _qkv_norm_rope_kvcache_ok(x, weight, q_norm, k_norm, cos, sin, k_cache, v_cache, start, num_heads, num_kv_heads,
                              head_dim, rotary_dim, eps, *, emit_q_gate=True, q_gate_interleaved=False):
     return (
@@ -1158,10 +1212,20 @@ def _identity_layer_norms_fn():
 
 @register("hifloat8_modulated_rms_norm_quantize", backend="ascend", priority=PRIORITY, platforms=_HF8_PLATFORMS,
           requires=_HF8_REQUIRES, version=_HF8_VERSION)
-@partial(reference.modulated_rms_norm_quantize, check=_adarms_mod_ok)
+@partial(
+    reference.modulated_rms_norm_quantize,
+    check=lambda x, modulation, eps, pinned_modulation=None, pinned_rows=None, **kw: (
+        _scale_mode_ok(kw) and _adarms_mod_ok(x, modulation, eps, pinned_modulation, pinned_rows)
+    ),
+)
 def hifloat8_modulated_rms_norm_quantize(
     x, modulation, eps, *, pinned_modulation=None, pinned_rows=None, scale=None, per_tensor: bool = False
 ):
+    if scale is None and not per_tensor:
+        return reference.modulated_rms_norm_quantize(
+            x, modulation, eps, pinned_modulation=pinned_modulation, pinned_rows=pinned_rows,
+            scale=scale, per_tensor=per_tensor,
+        )
     b, seq_l, d = x.shape
     has_pinned = pinned_modulation is not None and pinned_rows is not None
     s_scalar = _scalar_scale(scale, x.device)
@@ -1187,19 +1251,25 @@ def hifloat8_modulated_rms_norm_quantize(
     normed, gate = _modulated_rms_norm_fn()(
         x, modulation, eps, pinned_modulation=pinned_modulation, pinned_rows=pinned_rows
     )
-    return hifloat8_quantize(normed.reshape(-1, d), scale=scale, per_tensor=True), gate
+    return hifloat8_quantize(normed.reshape(-1, d), scale=scale, per_tensor=per_tensor), gate
 
 
 @register("hifloat8_gated_residual_modulated_rms_norm_quantize", backend="ascend", priority=PRIORITY,
           platforms=_HF8_PLATFORMS, requires=_HF8_REQUIRES, version=_HF8_VERSION)
 @partial(reference.gated_residual_modulated_rms_norm_quantize,
          check=lambda residual, branch, branch_gate, modulation, eps, pinned_modulation=None, pinned_rows=None, **kw:
-         _adarms_mod_ok(residual, modulation, eps, pinned_modulation, pinned_rows)
+         _scale_mode_ok(kw)
+         and _adarms_mod_ok(residual, modulation, eps, pinned_modulation, pinned_rows)
          and _adarms_branch_ok(residual, branch, branch_gate))
 def hifloat8_gated_residual_modulated_rms_norm_quantize(
     residual, branch, branch_gate, modulation, eps, *,
     pinned_modulation=None, pinned_rows=None, scale=None, per_tensor: bool = False,
 ):
+    if scale is None and not per_tensor:
+        return reference.gated_residual_modulated_rms_norm_quantize(
+            residual, branch, branch_gate, modulation, eps,
+            pinned_modulation=pinned_modulation, pinned_rows=pinned_rows, scale=scale, per_tensor=per_tensor,
+        )
     b, seq_l, d = residual.shape
     has_pinned = pinned_modulation is not None and pinned_rows is not None
     s_scalar = _scalar_scale(scale, residual.device)
@@ -1229,7 +1299,7 @@ def hifloat8_gated_residual_modulated_rms_norm_quantize(
     normed, gate, res_out = _gated_residual_modulated_rms_norm_fn()(
         residual, branch, branch_gate, modulation, eps, pinned_modulation=pinned_modulation, pinned_rows=pinned_rows
     )
-    return hifloat8_quantize(normed.reshape(-1, d), scale=scale, per_tensor=True), gate, res_out
+    return hifloat8_quantize(normed.reshape(-1, d), scale=scale, per_tensor=per_tensor), gate, res_out
 
 
 @register("hifloat8_identity_layer_norms_quantize", backend="ascend", priority=PRIORITY,
@@ -1237,7 +1307,8 @@ def hifloat8_gated_residual_modulated_rms_norm_quantize(
 @partial(reference.identity_layer_norms_quantize,
          check=lambda residual, branch, branch_gate, input_modulation, post_modulation, eps,
          pinned_input_modulation=None, pinned_post_modulation=None, pinned_rows=None, **kw:
-         _adarms_mod_ok(residual, input_modulation, eps, pinned_input_modulation, pinned_rows)
+         _scale_mode_ok(kw)
+         and _adarms_mod_ok(residual, input_modulation, eps, pinned_input_modulation, pinned_rows)
          and _adarms_mod_ok(residual, post_modulation, eps, pinned_post_modulation, pinned_rows)
          and _adarms_branch_ok(residual, branch, branch_gate)
          and residual.is_contiguous() and branch.is_contiguous())
@@ -1246,6 +1317,13 @@ def hifloat8_identity_layer_norms_quantize(
     pinned_input_modulation=None, pinned_post_modulation=None, pinned_rows=None,
     scale=None, per_tensor: bool = False,
 ):
+    if scale is None and not per_tensor:
+        return reference.identity_layer_norms_quantize(
+            residual, branch, branch_gate, input_modulation, post_modulation, eps,
+            pinned_input_modulation=pinned_input_modulation,
+            pinned_post_modulation=pinned_post_modulation,
+            pinned_rows=pinned_rows, scale=scale, per_tensor=per_tensor,
+        )
     b, seq_l, d = residual.shape
     has_pinned = pinned_input_modulation is not None and pinned_post_modulation is not None and pinned_rows is not None
     s_scalar = _scalar_scale(scale, residual.device)
@@ -1280,7 +1358,7 @@ def hifloat8_identity_layer_norms_quantize(
         pinned_post_modulation=pinned_post_modulation,
         pinned_rows=pinned_rows,
     )
-    return gate, hifloat8_quantize(branch.reshape(-1, d), scale=scale, per_tensor=True)
+    return gate, hifloat8_quantize(branch.reshape(-1, d), scale=scale, per_tensor=per_tensor)
 
 
 # Direct method bindings on registered operators (no globals() monkeypatching).
@@ -1291,7 +1369,3 @@ hifloat8_layer_norm_quantize.add_quant = (
 )
 hifloat8_add_zero_centered_rms_norm_quantize.fused_keep_quant = _mm.gdn_norm_quant
 hifloat8_gemm_epilogue.gdn_quant_out = _mm.gdn_quant_out
-
-# QKV epilogue, KV pre-quantization and attention are registered operators selected on OpTable, never attached
-# as side-channel attributes on hifloat8_qkv_rope_epilogue. ``hif8.attn`` calls module-level Cube kernels directly.
-hifloat8_qkv_rope_epilogue.kvcache_bias_rope = _hifloat8_qkv_bias_rope_kvcache

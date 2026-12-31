@@ -249,6 +249,11 @@ class OpTable:
                 def bind(*, layer_index, _i=implementation, _binder=binder):
                     return wrap(replace(_i, function=_binder(layer_index=layer_index)))
                 function.bind = bind
+            if getattr(implementation.function, "_needs_dispatch_table", False):
+                try:
+                    function._needs_dispatch_table = True
+                except AttributeError:
+                    pass
             selections[name] = replace(implementation, function=function)
         return OpTable(self.platform_name, selections)
 
@@ -259,9 +264,20 @@ class OpTable:
             AttributeError: ``name`` is not an operator of this table.
         """
         try:
-            return self.__dict__["_selections"][name].function
+            fn = self.__dict__["_selections"][name].function
         except KeyError:
             raise AttributeError(f"operator {name!r} is not in this op table") from None
+        if getattr(fn, "_needs_dispatch_table", False):
+            @functools.wraps(fn)
+            def _table_bound(*args, _fn=fn, _table=self, **kwargs):
+                token = _dispatch_table.set(_table)
+                try:
+                    return _fn(*args, **kwargs)
+                finally:
+                    _dispatch_table.reset(token)
+
+            return _table_bound
+        return fn
 
     def selection(self, name: str) -> Implementation:
         """The ``Implementation`` selected for operator ``name`` (KeyError if it is not in the table)."""
@@ -534,6 +550,12 @@ class OpRegistry:
 registry = OpRegistry()  # process-wide; ``xinfer.ops`` defines the operators
 
 _active: contextvars.ContextVar[OpTable | None] = contextvars.ContextVar("xinfer_ops", default=None)
+_dispatch_table: contextvars.ContextVar[OpTable | None] = contextvars.ContextVar("xinfer_ops_dispatch", default=None)
+
+
+def current_dispatch_table() -> OpTable | None:
+    """Return the ``OpTable`` currently executing a table-scoped operator, else the active ``use_ops`` table."""
+    return _dispatch_table.get() or _active.get()
 
 
 @contextlib.contextmanager

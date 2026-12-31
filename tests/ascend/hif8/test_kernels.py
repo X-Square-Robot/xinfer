@@ -163,7 +163,6 @@ def test_gemm_smallm_and_static_mm_cache_graph_capture_no_extra_qparam(monkeypat
 def test_prefill_quant_kv_and_cube_attention_parity():
     """Verify single-launch quant_prefill_kv + Cube Prefill Causal and Action Split-KV Attention."""
     table = _npu_table()
-    ep = table.hifloat8_qkv_rope_epilogue
     assert hf8_ops._can_run_prefill_cube(8, 2, 256, 64)
 
     torch.manual_seed(3)
@@ -307,7 +306,7 @@ def test_prefill_quant_kv_and_cube_attention_parity():
         cos_t, sin_t = angles.cos(), angles.sin()
         kc_f = torch.zeros(2, m_qkv + 8, 128, dtype=torch.bfloat16, device="npu")
         vc_f = torch.zeros_like(kc_f)
-        qf, _, _ = ep.kvcache_bias_rope(
+        qf, _, _ = table.hifloat8_qkv_rope_kvcache(
             (xq, xs), (wq, ws), b_in, cos_t, sin_t, kc_f, vc_f, 16, 2, 128, start=4, q_bnsd=True
         )
         kc_r = torch.zeros_like(kc_f, device="cpu")

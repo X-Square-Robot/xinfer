@@ -44,13 +44,13 @@ FUSED_OPS = frozenset({"gemm_epilogue", "gemm_split", "gemm_glu_epilogue", "qkv_
                       "qkv_rope_split", "qkv_rope_kvcache", "prefix_kvcache_attention", "add_rms_norm",
                       "gemm_add_rms_norm", "mlp_add_rms_norm", "flow_velocity_euler",
                       "mxfp8_gemm_epilogue", "mxfp8_gemm_glu_quantize", "mxfp8_qkv_rope_epilogue",
-                      "mxfp8_qkv_rope_split", "hifloat8_add_rms_norm_quantize",
+                      "mxfp8_qkv_rope_split", "mxfp8_qkv_rope_kvcache", "hifloat8_add_rms_norm_quantize",
                       "hifloat8_add_zero_centered_rms_norm_quantize",
                       "hifloat8_modulated_rms_norm_quantize",
                       "hifloat8_gated_residual_modulated_rms_norm_quantize",
                       "hifloat8_identity_layer_norms_quantize", "hifloat8_gemm_epilogue",
                       "hifloat8_gemm_glu_quantize", "hifloat8_qkv_rope_epilogue", "hifloat8_qkv_rope_split",
-                      "hifloat8_gemm_rope",
+                      "hifloat8_qkv_rope_kvcache", "hifloat8_gemm_rope",
                       "hifloat8_qkv_norm_rope_kvcache", "hifloat8_qkv_norm_rope_kvcache_hf8",
                       "hifloat8_cube_action_splitkv", "hifloat8_qkv_norm_rope_prefill_hf8",
                       "hifloat8_cube_prefill_causal",
@@ -196,6 +196,11 @@ _cuda_kernel_specs = (
            "mxfp8_qkv_rope_split(x(q, s), weight(q[3HD, K], s), bias, cos[M, R/2], sin, num_heads, head_dim)"
            " -> (q[M, H, D], k[M, H, D], v[M, H, D])  # strides unspecified",
            mxfp8.qkv_rope_split, fallback=("mxfp8_qkv_rope_epilogue", mxfp8.qkv_rope_split_from)),
+    OpSpec("mxfp8_qkv_rope_kvcache",
+           "mxfp8_qkv_rope_kvcache(x(q, s), weight(q[(H + 2KV)D, K], s), bias, cos[M, R/2], sin,"
+           " k_cache[KV, rows, D], v_cache, num_heads, kv_heads, head_dim, *, start=0, q_bnsd=True)"
+           " -> (q, k_view, v_view) | q[1, M, H, D]  # K/V written in place",
+           mxfp8.qkv_rope_kvcache),
     # Fused vision, language and action operators for WALL-OSS-1.0-Nano.
     OpSpec("layer_norm_cast", "layer_norm_cast(x, weight, bias, eps) -> x.dtype  # FP32 inside",
            norm.layer_norm_cast),
@@ -444,6 +449,13 @@ _hifloat8_kernel_specs = (
         " -> (q[M, H, D], k[M, H, D], v[M, H, D])",
         hifloat8.qkv_rope_split,
         fallback=("hifloat8_qkv_rope_epilogue", hifloat8.qkv_rope_split_from),
+    ),
+    OpSpec(
+        "hifloat8_qkv_rope_kvcache",
+        "hifloat8_qkv_rope_kvcache(x(q, s), weight(q[(H + 2KV)D, K], s), bias, cos[M, R/2], sin,"
+        " k_cache[KV, rows, D], v_cache, num_heads, kv_heads, head_dim, *, start=0, q_bnsd=True)"
+        " -> (q, k_view, v_view) | q[1, M, H, D]  # K/V written in place",
+        hifloat8.qkv_rope_kvcache,
     ),
     OpSpec(
         "hifloat8_qkv_norm_rope_kvcache",

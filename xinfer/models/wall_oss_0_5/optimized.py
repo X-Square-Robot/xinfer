@@ -520,15 +520,15 @@ class OptimizedPrefill(nn.Module):
             attn_op_name = "causal_attention"
             if self._quant.fmt == "hif8":
                 self.stage_ops = (
-                    "rope_full", attn_op_name, "hifloat8_add_rms_norm_quantize", f"{op_pfx}_quantize",
+                    attn_op_name, "hifloat8_add_rms_norm_quantize", f"{op_pfx}_quantize",
                     "hifloat8_rms_norm_quantize", f"{op_pfx}_gemm_epilogue", f"{op_pfx}_gemm_glu_quantize",
-                    f"{op_pfx}_qkv_rope_epilogue",
+                    f"{op_pfx}_qkv_rope_kvcache",
                 )
             else:
                 self.stage_ops = (
-                    "rope_full", attn_op_name, "add_rms_norm", f"{op_pfx}_quantize",
+                    attn_op_name, "add_rms_norm", f"{op_pfx}_quantize",
                     f"{op_pfx}_rmsnorm_quantize", f"{op_pfx}_gemm_epilogue", f"{op_pfx}_gemm_glu_quantize",
-                    f"{op_pfx}_qkv_rope_epilogue",
+                    f"{op_pfx}_qkv_rope_kvcache",
                 )
 
     def hif8_targets(self, prefix: str = "prefill_stack") -> set[str]:
@@ -562,10 +562,7 @@ class OptimizedPrefill(nn.Module):
         pq = self._quant
         if pq is not None:
             attn_op = ops.causal_attention
-            q_dim, kv_dim = heads * d, kv_heads * d
-            cos_4d, sin_4d = cos[None], sin[None]
-            kv_ep = getattr(ops, f"{pq.op_prefix}_qkv_rope_epilogue", None)
-            fused_kvcache = getattr(kv_ep, "kvcache_bias_rope", None) if pq.fmt in ("hif8", "mxfp8") else None
+            qkv_kvcache = getattr(ops, f"{pq.op_prefix}_qkv_rope_kvcache")
             normed = pq.rmsnorm_quantize(
                 h.view(p, -1), self.layers[0].input_norm, eps,
                 prefix="prefill.layers.0.qkv", group=self.layers[0], scale_attr="qkv",
@@ -573,25 +570,13 @@ class OptimizedPrefill(nn.Module):
             for i, layer in enumerate(self.layers):
                 prefix = f"prefill.layers.{i}"
                 keys, values = prompt_kv[i, 0, 0], prompt_kv[i, 1, 0]  # [KV, P, D]
-                if callable(fused_kvcache):
-                    q_rot, k_arg, v_arg = fused_kvcache(
-                        normed, pq.weight(layer, "qkv"), layer.qkv_bias, cos, sin, keys, values,
-                        heads, kv_heads, d, start=0, q_bnsd=True,
-                    )
-                    if i == last:
-                        return
-                    o = attn_op(q_rot, k_arg, v_arg)
-                else:
-                    qkv = pq.gemm_epilogue(normed, pq.weight(layer, "qkv"), bias=layer.qkv_bias,
-                                           prefix=f"{prefix}.qkv")
-                    q_raw, k_raw, v_raw = qkv.split((q_dim, kv_dim, kv_dim), dim=-1)
-                    q_rot, k_rot = ops.rope_full(q_raw.view(1, p, heads, d), k_raw.view(1, p, kv_heads, d),
-                                                 cos_4d, sin_4d, d)
-                    keys.copy_(k_rot[0].transpose(0, 1))
-                    values.copy_(v_raw.view(1, p, kv_heads, d)[0].transpose(0, 1))
-                    if i == last:
-                        return
-                    o = attn_op(q_rot, keys.transpose(0, 1)[None], values.transpose(0, 1)[None])
+                q_rot, k_arg, v_arg = qkv_kvcache(
+                    normed, pq.weight(layer, "qkv"), layer.qkv_bias, cos, sin, keys, values,
+                    heads, kv_heads, d, start=0, q_bnsd=True,
+                )
+                if i == last:
+                    return
+                o = attn_op(q_rot, k_arg, v_arg)
                 o_q = pq.quantize(o.reshape(p, -1), prefix=f"{prefix}.o", group=layer, scale_attr="o")
                 o_out = pq.gemm_epilogue(o_q, pq.weight(layer, "o"), prefix=f"{prefix}.o").view(1, p, -1)
                 h, normed = pq.add_rms_norm_quantize(
@@ -655,11 +640,12 @@ class OptimizedAction(nn.Module):
             if self._quant.fmt == "hif8":
                 head_ops = ("flow_velocity_euler", "linear", "silu", f"{op_pfx}_quantize",
                             "hifloat8_rms_norm_quantize", "hifloat8_add_rms_norm_quantize",
-                            f"{op_pfx}_gemm_epilogue", f"{op_pfx}_gemm_glu_quantize", f"{op_pfx}_qkv_rope_epilogue")
+                            f"{op_pfx}_gemm_epilogue", f"{op_pfx}_gemm_glu_quantize", f"{op_pfx}_qkv_rope_kvcache")
             else:
                 head_ops = ("flow_velocity_euler", "linear", "silu", f"{op_pfx}_quantize",
-                            f"{op_pfx}_rmsnorm_quantize", f"{op_pfx}_gemm_epilogue", f"{op_pfx}_gemm_glu_quantize")
-            self.stage_ops = ("rope_full", attn_op_name, "add_rms_norm", *head_ops)
+                            f"{op_pfx}_rmsnorm_quantize", f"{op_pfx}_gemm_epilogue", f"{op_pfx}_gemm_glu_quantize",
+                            f"{op_pfx}_qkv_rope_kvcache")
+            self.stage_ops = (attn_op_name, "add_rms_norm", *head_ops)
 
     def hif8_targets(self, prefix: str = "action") -> set[str]:
         if self._quant is None or self._quant.fmt != "hif8":
@@ -736,8 +722,7 @@ class OptimizedAction(nn.Module):
         aq = self._quant
         if aq is not None:
             attn_op = ops.prefix_kvcache_attention
-            q_dim, kv_dim = heads * d, kv_heads * d
-            cos_4d, sin_4d = cos[None], sin[None]
+            qkv_kvcache = getattr(ops, f"{aq.op_prefix}_qkv_rope_kvcache")
             for step in range(steps):
                 tau = torch.where(pinned, torch.ones_like(times[step]), times[step])
                 h = self.action_head.embed(x, tau, dof).to(DTYPE)
@@ -748,19 +733,10 @@ class OptimizedAction(nn.Module):
                 for i, layer in enumerate(self.layers):
                     layer_prefix = f"action.layers.{i}"
                     keys, values, k_arg, v_arg = cache_views[i]
-                    if aq.fmt == "hif8" and hasattr(ops.hifloat8_qkv_rope_epilogue, "kvcache_bias_rope"):
-                        q_rot = ops.hifloat8_qkv_rope_epilogue.kvcache_bias_rope(
-                            normed, aq.weight(layer, "qkv"), layer.qkv_bias, cos, sin, keys, values,
-                            heads, kv_heads, d, start=p, q_bnsd=False,
-                        )
-                    else:
-                        qkv = aq.gemm_epilogue(normed, aq.weight(layer, "qkv"), bias=layer.qkv_bias,
-                                               prefix=f"{layer_prefix}.qkv")
-                        q_raw, k_raw, v_raw = qkv.split((q_dim, kv_dim, kv_dim), dim=-1)
-                        q_rot, k_rot = ops.rope_full(q_raw.view(1, horizon, heads, d),
-                                                     k_raw.view(1, horizon, kv_heads, d), cos_4d, sin_4d, d)
-                        keys[:, p:p + horizon].copy_(k_rot[0].transpose(0, 1))
-                        values[:, p:p + horizon].copy_(v_raw.view(1, horizon, kv_heads, d)[0].transpose(0, 1))
+                    q_rot = qkv_kvcache(
+                        normed, aq.weight(layer, "qkv"), layer.qkv_bias, cos, sin, keys, values,
+                        heads, kv_heads, d, start=p, q_bnsd=False,
+                    )
                     o = attn_op(q_rot, k_arg, v_arg, start, p, flash_mask=flash_mask)
                     o_q = aq.quantize(o[0], prefix=f"{layer_prefix}.o", group=layer, scale_attr="o")
                     o_out = aq.gemm_epilogue(o_q, aq.weight(layer, "o"), prefix=f"{layer_prefix}.o")[None]

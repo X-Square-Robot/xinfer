@@ -36,10 +36,16 @@ def _owner(t: torch.Tensor) -> torch.Tensor:
     return t if t._base is None else t._base
 
 
-def _ver(t: torch.Tensor) -> int:
-    """Return a version token for ``t`` (``-1`` for immutable inference-mode tensors)."""
+def _ver(t: torch.Tensor) -> int | None:
+    """Return a version token for ``t`` (``None`` for unversioned ``torch.inference_mode`` tensors)."""
     o = _owner(t)
-    return -1 if o.is_inference() else o._version
+    return None if o.is_inference() else o._version
+
+
+def invalidate_scale_caches() -> None:
+    """Drop all cached static GEMM qparams and inverse output-scale bits."""
+    _STATIC_MM_CACHE.clear()
+    _INV_SCALE_CACHE.clear()
 
 
 def _drop_mm_entry(key) -> None:
@@ -76,11 +82,11 @@ def prepare_weight(w_q: torch.Tensor, w_scales: torch.Tensor) -> tuple[torch.Ten
         cell = make_cell()
         return cell[0], cell[4]
 
-    if cell[1]() is ws_owner and cell[2] == ws_ptr and cell[3] == ws_ver:
+    if ws_ver is not None and cell[1]() is ws_owner and cell[2] == ws_ptr and cell[3] == ws_ver:
         return cell[0], cell[4]
 
     s = w_scales.float().reshape(1).contiguous()
-    if not _native.capturing(w_q.device):
+    if ws_ver is not None and not _native.capturing(w_q.device):
         cell[1:] = [weakref.ref(ws_owner), ws_ptr, ws_ver, s]
     return cell[0], s
 
@@ -145,17 +151,20 @@ def prepare_gamma(weight: torch.Tensor, *, zero_centered: bool = False) -> torch
 def _static_mm_cache_hit(
     w_q: torch.Tensor, w_scales: torch.Tensor, a_scales: torch.Tensor, bias: torch.Tensor | None
 ) -> bool:
+    w_o, ws_o, as_o = _owner(w_q), _owner(w_scales), _owner(a_scales)
+    b_o = _owner(bias) if bias is not None else None
+    if w_o.is_inference() or ws_o.is_inference() or as_o.is_inference() or (b_o is not None and b_o.is_inference()):
+        return False
     key = (w_q.data_ptr(), w_scales.data_ptr(), a_scales.data_ptr(), bias.data_ptr() if bias is not None else 0)
     entry = _STATIC_MM_CACHE.get(key)
     if entry is None:
         return False
     w_ref, ws_ref, as_ref, b_ref, e_vers, _, _ = entry
-    b_o = _owner(bias) if bias is not None else None
     vers = (_ver(w_q), _ver(w_scales), _ver(a_scales), _ver(bias) if bias is not None else None)
     return (
-        w_ref() is _owner(w_q)
-        and ws_ref() is _owner(w_scales)
-        and as_ref() is _owner(a_scales)
+        w_ref() is w_o
+        and ws_ref() is ws_o
+        and as_ref() is as_o
         and (b_o is None or (b_ref is not None and b_ref() is b_o))
         and e_vers == vers
     )
@@ -168,23 +177,33 @@ def cached_static_mm_params(
     bias: torch.Tensor | None,
     x2_scale: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Cache ``(qparam_u64, pre_scaled_bias_f32)`` with version validation on all four tensors."""
-    vers = (_ver(w_q), _ver(w_scales), _ver(a_scales), _ver(bias) if bias is not None else None)
+    """Cache ``(qparam_u64, pre_scaled_bias_f32)`` with version validation on all four tensors.
+
+    Unversioned ``torch.inference_mode`` tensors bypass ``_STATIC_MM_CACHE`` so in-place ``copy_()``
+    mutations never observe stale scale products.
+    """
     w_o, ws_o, as_o = _owner(w_q), _owner(w_scales), _owner(a_scales)
     b_o = _owner(bias) if bias is not None else None
+    unversioned = (
+        w_o.is_inference() or ws_o.is_inference() or as_o.is_inference() or (b_o is not None and b_o.is_inference())
+    )
+    vers = (_ver(w_q), _ver(w_scales), _ver(a_scales), _ver(bias) if bias is not None else None)
     key = (w_q.data_ptr(), w_scales.data_ptr(), a_scales.data_ptr(), bias.data_ptr() if bias is not None else 0)
 
-    entry = _STATIC_MM_CACHE.get(key)
-    if entry is not None:
-        w_ref, ws_ref, as_ref, b_ref, e_vers, qparam, bias_pre = entry
-        if (
-            w_ref() is w_o
-            and ws_ref() is ws_o
-            and as_ref() is as_o
-            and (b_o is None or (b_ref is not None and b_ref() is b_o))
-            and e_vers == vers
-        ):
-            return qparam, bias_pre
+    if unversioned:
+        _STATIC_MM_CACHE.pop(key, None)
+    else:
+        entry = _STATIC_MM_CACHE.get(key)
+        if entry is not None:
+            w_ref, ws_ref, as_ref, b_ref, e_vers, qparam, bias_pre = entry
+            if (
+                w_ref() is w_o
+                and ws_ref() is ws_o
+                and as_ref() is as_o
+                and (b_o is None or (b_ref is not None and b_ref() is b_o))
+                and e_vers == vers
+            ):
+                return qparam, bias_pre
 
     combined_f32 = (x2_scale * a_scales.float().reshape(1)).contiguous()
     if bias is not None:
@@ -200,7 +219,7 @@ def cached_static_mm_params(
         else combined_eff
     )
 
-    if not _native.capturing(w_q.device):
+    if not unversioned and not _native.capturing(w_q.device):
         def _cb(_r, k=key):
             _drop_mm_entry(k)
 
@@ -217,16 +236,23 @@ def cached_static_mm_params(
 
 
 def cached_inv_scale_bits(out_scale: torch.Tensor | None) -> int:
-    """Return IEEE-754 float32 bits of ``1 / out_scale``, invalidated on in-place ``copy_()``."""
+    """Return IEEE-754 float32 bits of ``1 / out_scale``, invalidated on in-place ``copy_()``.
+
+    Unversioned ``torch.inference_mode`` tensors bypass ``_INV_SCALE_CACHE`` so in-place ``copy_()``
+    mutations never observe stale reciprocals.
+    """
     if out_scale is None or not torch.is_tensor(out_scale) or out_scale.numel() != 1:
         return 0
     owner = _owner(out_scale)
     ver = _ver(out_scale)
     ptr = int(out_scale.data_ptr())
-    entry = _INV_SCALE_CACHE.get(ptr)
-    if entry is not None and entry[0]() is owner and entry[1] == ver:
-        _INV_SCALE_CACHE.move_to_end(ptr)
-        return entry[2]
+    if ver is None:
+        _INV_SCALE_CACHE.pop(ptr, None)
+    else:
+        entry = _INV_SCALE_CACHE.get(ptr)
+        if entry is not None and entry[0]() is owner and entry[1] == ver:
+            _INV_SCALE_CACHE.move_to_end(ptr)
+            return entry[2]
     if _native.capturing(out_scale.device):
         raise RuntimeError(
             "out_scale inverse-scale cache miss during NPU graph capture; warm up each out_scale "
@@ -234,7 +260,7 @@ def cached_inv_scale_bits(out_scale: torch.Tensor | None) -> int:
         )
     s_val = float(out_scale.item())
     bits = float_bits(1.0 / s_val) if s_val >= 1e-12 else 0
-    if not _native.capturing(out_scale.device):
+    if ver is not None and not _native.capturing(out_scale.device):
         def _cb(_r, p=ptr):
             _drop_inv_entry(p)
 
