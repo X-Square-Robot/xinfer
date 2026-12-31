@@ -264,10 +264,10 @@ class WallXQwen35(VLAModel, nn.Module):
         model.quantization = (
             quant if resolved_quant.quantization is resolved_quant.config else resolved_quant.quantization
         )
-        mapping = model.checkpoint_mapping()
-        if prequant_cfg is not None and prequant_cfg.get("quant_method") == "hif8":
-            from xinfer.loader.hif8 import prepare_prequantized_targets
-
+        raw_mapping = model.checkpoint_mapping()
+        mapping = raw_mapping
+        quantized_targets: set[str] = set()
+        if uses_hf8:
             if numerics == "optimized":
                 quantized_targets = (
                     model.vision.hif8_targets()
@@ -280,22 +280,24 @@ class WallXQwen35(VLAModel, nn.Module):
                     for mod_name, mod in model.named_modules()
                     if isinstance(mod, Linear) and getattr(mod.quant, "name", None) == "hif8"
                 }
+        if prequant_cfg is not None and prequant_cfg.get("quant_method") == "hif8":
+            from xinfer.loader.hif8 import prepare_prequantized_targets
+
+            prep_kwargs: dict[str, Any] = {"quantized_targets": quantized_targets}
+            if hf8_opts.get("act_scales"):
+                prep_kwargs["act_scales"] = hf8_opts["act_scales"]
             mapping = prepare_prequantized_targets(
-                model, mapping, checkpoint, prequant_cfg, quantized_targets=quantized_targets
+                model, mapping, checkpoint, prequant_cfg, **prep_kwargs
             )
         model.load_report = load_mapped(model, mapping, checkpoint, device=device)
         model = model.to(device).eval()
         if numerics == "optimized":
             if uses_hf8:
-                for stage in (model.vision, model.prefill_stack, model.action):
-                    if getattr(stage, "quant", None) == "hif8" and not any(
-                        name == "act_scale" or name.endswith(("_act_scale", ".act_scale"))
-                        for name, _ in stage.named_buffers()
-                    ):
-                        raise ValueError(
-                            "Calibrated Per-Tensor Static HiF8 requires calibrated 'act_scale' buffers; "
-                            "export a calibrated checkpoint with tools/quantize_hif8.py"
-                        )
+                from xinfer.loader.hif8 import validate_or_apply_act_scales
+
+                validate_or_apply_act_scales(
+                    model, raw_mapping, quantized_targets, checkpoint, hf8_opts.get("act_scales"), device
+                )
             with use_ops(model._op_table):
                 model.action.prepare()
                 for stage in (model.vision, model.prefill_stack, model.action):

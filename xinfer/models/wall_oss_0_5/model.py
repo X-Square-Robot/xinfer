@@ -308,17 +308,24 @@ class WallOSS05(VLAModel, nn.Module):
         )
         model = cls(config, Path(path), embedding_rows=rows, processing=processing, numerics=numerics, quant=quant)
         model.quantization = resolved_quant.quantization
-        mapping = (optimized_weight_mapping if numerics == "optimized" else weight_mapping)(model)
-        if prequant_cfg is not None and prequant_cfg.get("quant_method") == "hif8":
-            from xinfer.loader.hif8 import prepare_prequantized_targets
-
+        _validate_vit_mlp_widths(checkpoint, config, model.vision.config.mlp_size)
+        raw_mapping = (optimized_weight_mapping if numerics == "optimized" else weight_mapping)(model)
+        mapping = raw_mapping
+        quantized_targets: set[str] = set()
+        if uses_hf8 and numerics == "optimized":
             quantized_targets = (
                 model.vision.hif8_targets()
                 | model.prefill_stack.hif8_targets()
                 | model.action.hif8_targets()
             )
+        if prequant_cfg is not None and prequant_cfg.get("quant_method") == "hif8":
+            from xinfer.loader.hif8 import prepare_prequantized_targets
+
+            prep_kwargs: dict[str, object] = {"quantized_targets": quantized_targets}
+            if hf8_opts.get("act_scales"):
+                prep_kwargs["act_scales"] = hf8_opts["act_scales"]
             mapping = prepare_prequantized_targets(
-                model, mapping, checkpoint, prequant_cfg, quantized_targets=quantized_targets
+                model, mapping, checkpoint, prequant_cfg, **prep_kwargs
             )
         model.load_report = load_mapped(model, mapping, checkpoint, device=device)
         stats = torch.load(Path(path) / "normalizer_action.pth", map_location="cpu", weights_only=True)
@@ -328,21 +335,12 @@ class WallOSS05(VLAModel, nn.Module):
             raise ValueError("action normalizer does not match the action horizon and dimension")
         model = model.to(device).eval()
         if numerics == "optimized":
-            if uses_hf8 and not hf8_opts.get("act_scales"):
-                for stage in (model.vision, model.prefill_stack, model.action):
-                    has_q = (
-                        getattr(stage, "_quant", None) is not None
-                        or getattr(stage, "_blocks_quant", None) is not None
-                        or getattr(stage, "_merger_quant", None) is not None
-                    )
-                    if has_q and not any(
-                        name == "act_scale" or name.endswith(("_act_scale", ".act_scale"))
-                        for name, _ in stage.named_buffers()
-                    ):
-                        raise ValueError(
-                            "Calibrated Per-Tensor Static HiF8 requires calibrated 'act_scale' buffers; "
-                            "export a calibrated checkpoint with tools/quantize_hif8.py"
-                        )
+            if uses_hf8:
+                from xinfer.loader.hif8 import validate_or_apply_act_scales
+
+                validate_or_apply_act_scales(
+                    model, raw_mapping, quantized_targets, checkpoint, hf8_opts.get("act_scales"), device
+                )
             with use_ops(model._op_table):
                 for stage in (model.vision, model.prefill_stack, model.action):
                     stage.quantize_weights()
@@ -651,6 +649,55 @@ def left_align_prompts(kv: torch.Tensor, lengths: torch.Tensor | None, valid: to
     return kv.gather(4, source[None, None, :, None, :, None].expand(kv.shape)), valid
 
 
+def _validate_vit_mlp_widths(
+    checkpoint: SafetensorsCheckpoint, config: WallOSS05Config, target_width: int
+) -> None:
+    configured_width = config.vision.intermediate_size
+    allowed_widths = {configured_width, target_width}
+    for i in range(config.vision.depth):
+        prefix = f"visual.blocks.{i}.mlp"
+        widths: dict[str, int] = {}
+        for part in ("weight", "bias"):
+            key = f"{prefix}.gate_up_proj.{part}"
+            ckpt_key = (
+                key if key in checkpoint
+                else f"{key}.weight_q" if part == "weight" and f"{key}.weight_q" in checkpoint
+                else None
+            )
+            if ckpt_key is not None:
+                shape = checkpoint.shape(ckpt_key)
+                if len(shape) < 1 or shape[0] % 2 != 0:
+                    raise ValueError(
+                        f"ViT block {i} {ckpt_key} leading dimension {shape[0] if shape else None} must be even"
+                    )
+                width = shape[0] // 2
+                if width not in allowed_widths:
+                    raise ValueError(
+                        f"ViT block {i} {ckpt_key} half width {width} does not match configured "
+                        f"{configured_width} or aligned {target_width}"
+                    )
+                widths[f"gate_up_proj.{part}"] = width
+        down_key = f"{prefix}.down_proj.weight"
+        down_ckpt_key = (
+            down_key if down_key in checkpoint
+            else f"{down_key}.weight_q" if f"{down_key}.weight_q" in checkpoint
+            else None
+        )
+        if down_ckpt_key is not None:
+            shape = checkpoint.shape(down_ckpt_key)
+            if len(shape) < 2:
+                raise ValueError(f"ViT block {i} {down_ckpt_key} must be 2D, got shape {shape}")
+            width = shape[1]
+            if width not in allowed_widths:
+                raise ValueError(
+                    f"ViT block {i} {down_ckpt_key} input width {width} does not match configured "
+                    f"{configured_width} or aligned {target_width}"
+                )
+            widths["down_proj.weight"] = width
+        if len(set(widths.values())) > 1:
+            raise ValueError(f"ViT block {i} MLP widths must match across tensors, got {widths}")
+
+
 def weight_mapping(model: WallOSS05) -> dict[str, Source]:
     """Checkpoint key → model tensor, with the inference dtype of each tensor.
 
@@ -694,14 +741,19 @@ def weight_mapping(model: WallOSS05) -> dict[str, Source]:
         for checkpoint_name, module_name in (("attn.qkv", "qkv"), ("attn.proj", "proj")):
             mapping[f"{target}.{module_name}.weight"] = Source.one(f"{source}.{checkpoint_name}.weight", bf16)
             mapping[f"{target}.{module_name}.bias"] = Source.one(f"{source}.{checkpoint_name}.bias", bf16)
+        configured_w = model.config.vision.intermediate_size
         for part in ("weight", "bias"):
             mapping[f"{target}.mlp.gate_up.{part}"] = Source(
                 (f"{source}.mlp.gate_up_proj.{part}",), bf16,
-                combine=lambda w, width=mlp_w: pad_vit_gate_up(w, width),
+                combine=lambda w, width=mlp_w, cfg_w=configured_w: pad_vit_gate_up(
+                    w, width, configured_width=cfg_w
+                ),
             )
         mapping[f"{target}.mlp.down.weight"] = Source(
             (f"{source}.mlp.down_proj.weight",), bf16,
-            combine=lambda w, width=mlp_w: pad_vit_down(w, width),
+            combine=lambda w, width=mlp_w, cfg_w=configured_w: pad_vit_down(
+                w, width, configured_width=cfg_w
+            ),
         )
         mapping[f"{target}.mlp.down.bias"] = Source.one(f"{source}.mlp.down_proj.bias", bf16)
     norm_dtype = {0: fp32, 1: fp32}

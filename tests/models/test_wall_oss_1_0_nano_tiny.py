@@ -506,3 +506,60 @@ def test_hif8_requires_calibrated_act_scales(tiny):
             quantization={"groups": {"vision": "hif8", "prefill": "hif8", "action": "hif8"},
                           "options": {"hif8": {"allow_cpu": True}}},
         )
+
+
+def test_hif8_rejects_missing_fused_slice_or_single_act_scale_and_accepts_override(tmp_path, tiny):
+    from safetensors.torch import load_file
+    from xinfer.models.wall_oss_1_0_nano.model import WallOSS10Nano
+
+    base_dir = write_prequantized_hif8_checkpoint(
+        Path(tiny.checkpoint), tmp_path / "base_hif8",
+        groups={"vision": "hif8", "prefill": "hif8", "action": "hif8"},
+        quantize_attention=True,
+        exclude_substrings=(
+            "embed_tokens", "pos_embed", "patch_embed", "layernorm_action", "norm_action",
+            "action_processor.", "linear_attn.in_proj_b", "linear_attn.in_proj_a",
+        ),
+    )
+    table = ops.registry.build_table(resolve_platform("cpu"))
+
+    def _copy_without(dst_name: str, drop_key: str) -> Path:
+        dst = tmp_path / dst_name
+        dst.mkdir()
+        for p in base_dir.iterdir():
+            if p.is_file() and p.name != "model.safetensors":
+                (dst / p.name).write_bytes(p.read_bytes())
+        tensors = load_file(str(base_dir / "model.safetensors"))
+        assert drop_key in tensors
+        del tensors[drop_key]
+        save_file(tensors, str(dst / "model.safetensors"))
+        return dst
+
+    missing_slice_key = "model.language_model.layers.0.linear_attn.in_proj_z.weight.act_scale"
+    missing_slice_dir = _copy_without("missing_slice", missing_slice_key)
+    with ops.use_ops(table), pytest.raises((KeyError, ValueError), match=r"in_proj_z\.weight\.act_scale"):
+        WallOSS10Nano.from_checkpoint(
+            missing_slice_dir, device="cpu", numerics="optimized",
+            quantization={"options": {"hif8": {"allow_cpu": True}}},
+        )
+
+    missing_single_key = "model.visual.blocks.0.attn.proj.weight.act_scale"
+    missing_single_dir = _copy_without("missing_single", missing_single_key)
+    with ops.use_ops(table), pytest.raises(ValueError, match=r"proj\.weight\.act_scale"):
+        WallOSS10Nano.from_checkpoint(
+            missing_single_dir, device="cpu", numerics="optimized",
+            quantization={"options": {"hif8": {"allow_cpu": True}}},
+        )
+
+    # Explicit act_scales overrides restore load and forward execution for both cases.
+    for ckpt_dir, drop_key in (
+        (missing_slice_dir, missing_slice_key),
+        (missing_single_dir, missing_single_key),
+    ):
+        with ops.use_ops(table):
+            model = WallOSS10Nano.from_checkpoint(
+                ckpt_dir, device="cpu", numerics="optimized",
+                quantization={"options": {"hif8": {"allow_cpu": True, "act_scales": {drop_key: 0.25}}}},
+            )
+            out = _sample(model, _inputs(model))
+        assert out.shape == (1, H, D) and torch.isfinite(out).all()

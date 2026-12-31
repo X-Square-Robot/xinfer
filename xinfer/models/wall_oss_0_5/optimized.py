@@ -115,6 +115,10 @@ def resolve_model_quant_config(
         hf8_opts = validate_method_options("hif8", quant.options.get("hif8"))
         quant = QuantConfig(default=quant.default, groups=dict(quant.groups), options={"hif8": hf8_opts})
     else:
+        if (quant.default != "bf16"
+                or not set(quant.groups).issubset(QUANT_GROUPS_ALL)
+                or not set(quant.groups.values()).issubset({"bf16", "mxfp8"})):
+            raise ValueError(f"WALL-OSS-0.5 quantization {quantization!r} is not supported")
         mx_opts = quant.options.get("mxfp8", {})
         unsupported_opts = set(quant.options) - {"mxfp8"}
         if not isinstance(mx_opts, Mapping):
@@ -243,10 +247,19 @@ def _stage_quant(ops, config: QuantConfig | None, group: str, in_features: int |
     return _StageQuant(ops, method)
 
 
-def pad_vit_gate_up(tensors: list[torch.Tensor], target_width: int) -> torch.Tensor:
+def pad_vit_gate_up(
+    tensors: list[torch.Tensor], target_width: int, *, configured_width: int | None = None
+) -> torch.Tensor:
     """Zero-pad both halves of ``mlp.gate_up_proj`` from ``stored`` to ``target_width`` when needed."""
     w = tensors[0]
+    if w.shape[0] % 2 != 0:
+        raise ValueError(f"ViT gate_up_proj leading dimension {w.shape[0]} must be even")
     stored = w.shape[0] // 2
+    if configured_width is not None and stored not in (configured_width, target_width):
+        raise ValueError(
+            f"ViT gate_up_proj half width {stored} does not match configured {configured_width} "
+            f"or aligned {target_width}"
+        )
     if stored == target_width:
         return w
     if stored > target_width:
@@ -257,10 +270,19 @@ def pad_vit_gate_up(tensors: list[torch.Tensor], target_width: int) -> torch.Ten
     return out
 
 
-def pad_vit_down(tensors: list[torch.Tensor], target_width: int) -> torch.Tensor:
+def pad_vit_down(
+    tensors: list[torch.Tensor], target_width: int, *, configured_width: int | None = None
+) -> torch.Tensor:
     """Zero-pad ``mlp.down_proj`` input columns from ``stored`` to ``target_width`` when needed."""
     w = tensors[0]
+    if w.ndim < 2:
+        raise ValueError(f"ViT down_proj weight must be 2D, got shape {tuple(w.shape)}")
     stored = w.shape[1]
+    if configured_width is not None and stored not in (configured_width, target_width):
+        raise ValueError(
+            f"ViT down_proj input width {stored} does not match configured {configured_width} "
+            f"or aligned {target_width}"
+        )
     if stored == target_width:
         return w
     if stored > target_width:
@@ -826,14 +848,19 @@ def optimized_weight_mapping(model) -> dict[str, Source]:
         for name, key in (("qkv", "attn.qkv"), ("proj", "attn.proj")):
             mapping[f"{target}.{name}_weight"] = one(f"{source}.{key}.weight")
             mapping[f"{target}.{name}_bias"] = one(f"{source}.{key}.bias")
+        configured_w = model.config.vision.intermediate_size
         for part in ("weight", "bias"):
             mapping[f"{target}.gate_up_{part}"] = Source(
                 (f"{source}.mlp.gate_up_proj.{part}",), bf16,
-                combine=lambda w, width=mlp_w: pad_vit_gate_up(w, width),
+                combine=lambda w, width=mlp_w, cfg_w=configured_w: pad_vit_gate_up(
+                    w, width, configured_width=cfg_w
+                ),
             )
         mapping[f"{target}.down_weight"] = Source(
             (f"{source}.mlp.down_proj.weight",), bf16,
-            combine=lambda w, width=mlp_w: pad_vit_down(w, width),
+            combine=lambda w, width=mlp_w, cfg_w=configured_w: pad_vit_down(
+                w, width, configured_width=cfg_w
+            ),
         )
         mapping[f"{target}.down_bias"] = one(f"{source}.mlp.down_proj.bias")
     for i in range(model.config.num_hidden_layers):

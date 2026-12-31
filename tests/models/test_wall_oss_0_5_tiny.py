@@ -925,3 +925,104 @@ def test_wall_oss_0_5_bpe_fallback_matches_reference_tokenizer(tmp_path):
         assert with_json.encode(text, add_special_tokens=False).ids == without_json.encode(
             text, add_special_tokens=False
         ).ids
+
+
+def test_hif8_rejects_missing_single_act_scale_and_accepts_override(tiny, tmp_path):
+    from safetensors.torch import load_file
+    from xinfer.models.wall_oss_0_5.model import WallOSS05
+
+    base_dir = write_prequantized_hif8_checkpoint(
+        tiny.root, tmp_path / "base_05_hif8",
+        groups={"vision.blocks": "hif8", "vision.merger": "hif8", "prefill": "hif8", "action": "hif8"},
+        quantize_attention=False,
+        exclude_substrings=("model.embed_tokens.weight", "visual.patch_embed.proj.weight", "action_preprocessor."),
+        include_quantized_keys=False,
+    )
+    missing_key = "visual.blocks.0.attn.proj.weight.act_scale"
+    tensors = load_file(str(base_dir / "model.safetensors"))
+    assert missing_key in tensors
+    del tensors[missing_key]
+    save_file(tensors, str(base_dir / "model.safetensors"))
+
+    platform = resolve_platform("cpu")
+    table = ops.registry.build_table(platform)
+    with ops.use_ops(table), pytest.raises(ValueError, match=r"proj\.weight\.act_scale"):
+        WallOSS05.from_checkpoint(
+            base_dir,
+            device="cpu",
+            processing={"prompt_bucket": 0},
+            quantization={"options": {"hif8": {"allow_cpu": True}}},
+        )
+
+    with ops.use_ops(table):
+        model = WallOSS05.from_checkpoint(
+            base_dir,
+            device="cpu",
+            processing={"prompt_bucket": 0},
+            quantization={"options": {"hif8": {"allow_cpu": True, "act_scales": {missing_key: 0.25}}}},
+        )
+    out = Engine(model, platform).run(_request(tiny, delay=3, rtc_rows=15, seed=5))["predict_action"]
+    assert out.shape == (1, H, D) and torch.isfinite(out).all()
+
+
+@pytest.mark.parametrize(
+    ("key_to_corrupt", "bad_shape"),
+    [
+        ("visual.blocks.0.mlp.down_proj.weight", (32, 1)),
+        ("visual.blocks.0.mlp.gate_up_proj.weight", (10, 32)),
+        ("visual.blocks.0.mlp.gate_up_proj.weight", (71, 32)),
+        ("visual.blocks.0.mlp.gate_up_proj.weight", (256, 32)),  # 128 while down_proj is 36
+        ("visual.blocks.0.mlp.down_proj.weight", (32, 128)),     # 128 while gate_up_proj is 36
+    ],
+)
+def test_vit_mlp_rejects_truncated_odd_or_mismatched_widths(tmp_path, key_to_corrupt, bad_shape):
+    from safetensors.torch import load_file
+    from xinfer.models.wall_oss_0_5.model import WallOSS05
+    from xinfer.models.wall_oss_0_5.optimized import pad_vit_down, pad_vit_gate_up
+
+    with pytest.raises(ValueError):
+        pad_vit_down([torch.zeros((32, 1))], 128, configured_width=36)
+    with pytest.raises(ValueError):
+        pad_vit_gate_up([torch.zeros((10, 32))], 128, configured_width=36)
+    with pytest.raises(ValueError):
+        pad_vit_gate_up([torch.zeros((71, 32))], 128, configured_width=36)
+
+    vit_inter = 36
+
+    def _vit_unpadded_shape(key: str, shape: tuple[int, ...]) -> tuple[int, ...]:
+        if "mlp.gate_up_proj.weight" in key:
+            return (2 * vit_inter, shape[1])
+        if "mlp.gate_up_proj.bias" in key:
+            return (2 * vit_inter,)
+        if "mlp.down_proj.weight" in key:
+            return (shape[0], vit_inter)
+        return shape
+
+    table = ops.registry.build_table(resolve_platform("cpu"))
+    with ops.use_ops(table):
+        _write_tiny_ckpt(tmp_path, seed=1, action_inter=64, vit_inter=vit_inter, shape_override=_vit_unpadded_shape)
+    tensors = load_file(str(tmp_path / "model.safetensors"))
+    tensors[key_to_corrupt] = torch.randn(bad_shape) * 0.1
+    save_file(tensors, str(tmp_path / "model.safetensors"))
+
+    for numerics in ("reference", "optimized"):
+        with ops.use_ops(table), pytest.raises(ValueError):
+            WallOSS05.from_checkpoint(tmp_path, device="cpu", processing={"prompt_bucket": 0}, numerics=numerics)
+
+
+def test_resolve_model_quant_config_mxfp8_rejects_unknown_groups_and_methods():
+    from xinfer.models.layers.quantization import QuantConfig
+    from xinfer.models.wall_oss_0_5.optimized import resolve_model_quant_config
+
+    bad_cases = (
+        {"groups": {"prefil": "mxfp8"}},
+        QuantConfig(groups={"vision.block": "mxfp8"}),
+        {"groups": {"prefill": "nvfp4_mse"}},
+        {"groups": {"prefill": "nvfp4"}},
+        {"groups": {"prefill": "hifp8"}},
+        QuantConfig(default="mxfp8"),
+        QuantConfig(default="nvfp4"),
+    )
+    for bad_quantization in bad_cases:
+        with pytest.raises(ValueError):
+            resolve_model_quant_config(bad_quantization, device="npu:0")

@@ -392,3 +392,59 @@ def test_hif8_prequantized_loader_shared_scale_reorders_without_requantizing(tmp
     assert torch.equal(shell.qkv_q, q_k_v_gate(q_qg, q_k, q_v, heads))
     assert torch.equal(shell.qkv_scales, s_shared)
     assert torch.equal(shell.qkv_act_scale, a_shared)
+
+
+def test_hif8_partial_fused_act_scale_rejected_and_overridable(tmp_path):
+    """Partial fused act_scale rejects cleanly before mutating module, unless act_scales overrides it."""
+    from xinfer.loader import SafetensorsCheckpoint, Source, load_mapped
+    from xinfer.loader.hif8 import prepare_prequantized_targets, resolve_act_scale_override
+
+    torch.manual_seed(31)
+    w0 = torch.randn(4, 8, dtype=torch.bfloat16) * 0.3
+    w1 = torch.randn(4, 8, dtype=torch.bfloat16) * 0.5
+    q0, s0 = ref.quantize_weight(w0, mode="mse")
+    q1, s1 = ref.quantize_weight(w1, mode="mse")
+    ckpt_dir = tmp_path / "partial_act"
+    ckpt_dir.mkdir()
+    save_file(
+        {
+            "a.w0.weight_q": q0, "a.w0.weight_scale": s0, "a.w0.act_scale": torch.tensor([0.2]),
+            "a.w1.weight_q": q1, "a.w1.weight_scale": s1,
+        },
+        str(ckpt_dir / "model.safetensors"),
+    )
+    ckpt = SafetensorsCheckpoint(ckpt_dir)
+
+    class FusedShell(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fused = torch.nn.Parameter(torch.empty((8, 8), device="meta"), requires_grad=False)
+
+    raw_mapping = {"fused": Source(("a.w0", "a.w1"), torch.bfloat16, combine=lambda ws: torch.cat(ws, dim=0))}
+    shell = FusedShell()
+    with pytest.raises(KeyError, match=r"a\.w1\.act_scale"):
+        prepare_prequantized_targets(shell, raw_mapping, ckpt, {"quant_method": "hif8"})
+    assert "fused" in shell._parameters
+    assert not hasattr(shell, "fused_q")
+    assert not hasattr(shell, "fused_act_scale")
+
+    # Explicit override for the missing slice allows loading and takes amax across present + override.
+    ok_shell = FusedShell()
+    mapped = prepare_prequantized_targets(
+        ok_shell,
+        raw_mapping,
+        ckpt,
+        {"quant_method": "hif8"},
+        act_scales={"a.w1.act_scale": 0.6},
+    )
+    load_mapped(ok_shell, mapped, ckpt, device="cpu")
+    assert torch.equal(ok_shell.fused_act_scale, torch.tensor([0.6]))
+
+    with pytest.raises(ValueError, match="scalar act_scale"):
+        resolve_act_scale_override(
+            {"a.w1.act_scale": torch.ones(2)},
+            target_name="fused",
+            owner_name="",
+            a_attr="fused_act_scale",
+            ckpt_key="a.w1",
+        )
