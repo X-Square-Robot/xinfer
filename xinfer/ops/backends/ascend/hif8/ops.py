@@ -1361,6 +1361,83 @@ def hifloat8_identity_layer_norms_quantize(
     return gate, hifloat8_quantize(branch.reshape(-1, d), scale=scale, per_tensor=per_tensor)
 
 
+@register("hifloat8_identity_mlp_chain", backend="ascend", priority=PRIORITY, platforms=_HF8_PLATFORMS,
+          requires=_HF8_REQUIRES, version=_HF8_VERSION, deterministic=False)
+def hifloat8_identity_mlp_chain(
+    h, branch, gate, gate_up_weights, down_weights, gate_up_act_scales, down_act_scales,
+    modulations, eps, *, pinned_modulations=None, pinned_rows=None,
+):
+    if branch is not None:
+        h = h.clone()
+        branch = branch.clone()
+    for k in range(len(gate_up_weights)):
+        m_in = modulations[2 * k]
+        m_post = modulations[2 * k + 1]
+        if pinned_rows is not None and pinned_modulations is not None:
+            pm_in = pinned_modulations[2 * k]
+            pm_post = pinned_modulations[2 * k + 1]
+        else:
+            pm_in = pm_post = None
+        if k == 0 and branch is None:
+            normed0, gate0 = _modulated_rms_norm_fn()(
+                h, m_in, eps, pinned_modulation=pm_in, pinned_rows=pinned_rows
+            )
+            nq, gate, h = hifloat8_gated_residual_modulated_rms_norm_quantize(
+                h, normed0, gate0, m_post, eps,
+                pinned_modulation=pm_post, pinned_rows=pinned_rows,
+                scale=gate_up_act_scales[k], per_tensor=True,
+            )
+        else:
+            gate, nq = hifloat8_identity_layer_norms_quantize(
+                h, branch, gate, m_in, m_post, eps,
+                pinned_input_modulation=pm_in, pinned_post_modulation=pm_post, pinned_rows=pinned_rows,
+                scale=gate_up_act_scales[k], per_tensor=True,
+            )
+        hid_q = hifloat8_gemm_glu_quantize(nq, gate_up_weights[k], scale=down_act_scales[k], per_tensor=True)
+        branch = hifloat8_gemm_epilogue(hid_q, down_weights[k]).reshape(h.shape)
+    return h, branch, gate
+
+
+@register("hifloat8_post_attn_mlp_norm", backend="ascend", priority=PRIORITY, platforms=_HF8_PLATFORMS,
+          requires=_HF8_REQUIRES, version=_HF8_VERSION, deterministic=False)
+def hifloat8_post_attn_mlp_norm(
+    attn_in, residual, o_weight, post_norm, gate_up_weight, down_weight, next_norm, eps, *,
+    gate_up_act_scale, down_act_scale, o_act_scale=None, next_act_scale=None,
+):
+    attn_q = hifloat8_quantize(attn_in, scale=o_act_scale, per_tensor=True) if o_act_scale is not None else attn_in
+    o_out = hifloat8_gemm_epilogue(attn_q, o_weight).reshape(residual.shape)
+    h, mid_q = hifloat8_add_rms_norm_quantize(
+        o_out, residual, post_norm, eps, scale=gate_up_act_scale, per_tensor=True
+    )
+    hid_q = hifloat8_gemm_glu_quantize(mid_q, gate_up_weight, scale=down_act_scale, per_tensor=True)
+    d_out = hifloat8_gemm_epilogue(hid_q, down_weight).reshape(h.shape)
+    if next_act_scale is not None:
+        h_out, next_q = hifloat8_add_rms_norm_quantize(
+            d_out, h, next_norm, eps, scale=next_act_scale, per_tensor=True
+        )
+        return h_out, None, next_q
+    h_out, normed_bf16 = _add_rms_norm_fn()(d_out, h, next_norm, eps)
+    return h_out, normed_bf16, None
+
+
+@register("hifloat8_gated_post_attn_mlp", backend="ascend", priority=PRIORITY, platforms=_HF8_PLATFORMS,
+          requires=_HF8_REQUIRES, version=_HF8_VERSION, deterministic=False)
+def hifloat8_gated_post_attn_mlp(
+    attn_in, residual, branch_gate, o_weight, post_mod, gate_up_weight, down_weight, eps, *,
+    gate_up_act_scale, down_act_scale, o_act_scale=None, pinned_post_mod=None, pinned_rows=None,
+):
+    attn_q = hifloat8_quantize(attn_in, scale=o_act_scale, per_tensor=True) if o_act_scale is not None else attn_in
+    mixed = hifloat8_gemm_epilogue(attn_q, o_weight).reshape(residual.shape)
+    mid_q, post_gate, h_out = hifloat8_gated_residual_modulated_rms_norm_quantize(
+        residual, mixed, branch_gate, post_mod, eps,
+        pinned_modulation=pinned_post_mod, pinned_rows=pinned_rows,
+        scale=gate_up_act_scale, per_tensor=True,
+    )
+    hid_q = hifloat8_gemm_glu_quantize(mid_q, gate_up_weight, scale=down_act_scale, per_tensor=True)
+    branch_out = hifloat8_gemm_epilogue(hid_q, down_weight).reshape(residual.shape)
+    return h_out, branch_out, post_gate
+
+
 # Direct method bindings on registered operators (no globals() monkeypatching).
 hifloat8_layer_norm_quantize.add_quant = (
     lambda x, residual, weight, bias, eps, *, scale=None, per_tensor=True: _mm.add_layernorm_quant(

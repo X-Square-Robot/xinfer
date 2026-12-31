@@ -23,7 +23,7 @@ import torch
 from torch import nn
 
 from xinfer.models.layers.basic import ParamGroup
-from xinfer.models.layers.quantization import QuantConfig, make_method
+from xinfer.models.layers.quantization import QuantConfig, StageQuant, make_method, stage_quant_for
 from xinfer.models.layers.quantization.config import (
     ResolvedQuantConfig,
     resolve_quant_config as resolve_base_quant_config,
@@ -62,11 +62,11 @@ QUANT_PRESETS = {
 OPTIMIZED_STAGE_OPS = {
     "vision": ("gemm_epilogue", "gemm_glu_epilogue", "gemm_add_rms_norm", "qkv_rope_split", "rms_norm",
                "varlen_attention"),
-    "prefill": ("gemm_epilogue", "qkv_rope_kvcache", "mlp_add_rms_norm", "rms_norm", "add_rms_norm",
-                "causal_attention"),
-    "action": ("gemm_epilogue", "gemm_glu_epilogue", "qkv_rope_kvcache", "prefix_kvcache_attention",
-               "rms_norm", "add_rms_norm", "flow_velocity_euler", "linear", "silu", "prefetch_weights",
-               "join_prefetch"),
+    "prefill": ("gemm_epilogue", "qkv_rope_kvcache", "post_attn_mlp_norm", "mlp_add_rms_norm", "rms_norm",
+                "add_rms_norm", "causal_attention"),
+    "action": ("gemm_epilogue", "gemm_glu_epilogue", "post_attn_mlp_norm", "qkv_rope_kvcache",
+               "prefix_kvcache_attention", "rms_norm", "add_rms_norm", "flow_velocity_euler", "linear", "silu",
+               "prefetch_weights", "join_prefetch"),
 }
 
 
@@ -147,104 +147,12 @@ def resolve_model_quant_config(
     return ResolvedQuantConfig(config=quant, quantization=effective, prequant_cfg=resolved_prequant)
 
 
-class _StageQuant:
-    """Dispatch adapter bridging ``ParamGroup`` stages to ``mxfp8`` or ``hif8`` operators."""
-
-    def __init__(self, ops, method):
-        self.ops = ops
-        self.method = method
-        self.fmt = method.name
-        self.op_prefix = "hifloat8" if self.fmt == "hif8" else self.fmt
-        self.allow_cpu = bool(getattr(method, "allow_cpu", False))
-
-    def _scale_kw(
-        self, group: ParamGroup | None, scale_attr: str | None, prefix: str | None = None, *, out: bool = False
-    ) -> dict:
-        if self.fmt != "hif8":
-            return {}
-        s_key, pt_key = ("out_scale", "out_per_tensor") if out else ("scale", "per_tensor")
-        if group is not None and scale_attr is not None:
-            candidates = [f"{scale_attr}_act_scale"]
-            if scale_attr == "weight":
-                candidates.append("act_scale")
-            elif scale_attr.endswith("_weight"):
-                candidates.append(f"{scale_attr[:-7]}_act_scale")
-            for attr in candidates:
-                buf = getattr(group, attr, None)
-                if buf is not None:
-                    return {s_key: buf, pt_key: True}
-        if prefix and prefix in getattr(self.method, "act_scales", {}):
-            return {s_key: self.method.act_scales[prefix], pt_key: True}
-        raise ValueError(
-            f"Calibrated Per-Tensor Static HiF8 requires calibrated '{scale_attr}_act_scale' buffers"
-        )
-
-    def quantize_weight(self, group: ParamGroup, *names: str) -> None:
-        group.quantize(self.fmt, self.ops, *names, allow_cpu=self.allow_cpu)
-
-    @staticmethod
-    def weight(group: ParamGroup, name: str):
-        return group.quantized(name) if hasattr(group, f"{name}_q") else getattr(group, name)
-
-    def quantize(self, x: torch.Tensor, *, prefix: str | None = None,
-                 group: ParamGroup | None = None, scale_attr: str | None = None):
-        return getattr(self.ops, f"{self.op_prefix}_quantize")(x, **self._scale_kw(group, scale_attr, prefix))
-
-    def rmsnorm_quantize(self, x: torch.Tensor, weight: torch.Tensor, eps: float, *, prefix: str | None = None,
-                         group: ParamGroup | None = None, scale_attr: str | None = None):
-        op_name = "hifloat8_rms_norm_quantize" if self.fmt == "hif8" else f"{self.op_prefix}_rmsnorm_quantize"
-        return getattr(self.ops, op_name)(x, weight, eps, **self._scale_kw(group, scale_attr, prefix))
-
-    def gemm_epilogue(self, x, weight, bias=None, *, activation=None, residual=None, out_quant: bool = False,
-                      prefix: str | None = None, out_group: ParamGroup | None = None,
-                      out_scale_attr: str | None = None):
-        kw = self._scale_kw(out_group, out_scale_attr, prefix, out=True) if out_quant else {}
-        return getattr(self.ops, f"{self.op_prefix}_gemm_epilogue")(
-            x, weight, bias, activation=activation, residual=residual, out_quant=out_quant, **kw
-        )
-
-    def gemm_glu_quantize(self, x, weight, *, prefix: str | None = None,
-                          group: ParamGroup | None = None, scale_attr: str | None = None):
-        return getattr(self.ops, f"{self.op_prefix}_gemm_glu_quantize")(
-            x, weight, **self._scale_kw(group, scale_attr, prefix)
-        )
-
-    def qkv_rope_epilogue(self, x, weight, bias, cos, sin, num_heads: int, head_dim: int):
-        return getattr(self.ops, f"{self.op_prefix}_qkv_rope_epilogue")(x, weight, bias, cos, sin, num_heads, head_dim)
-
-    def add_rms_norm_quantize(self, x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float,
-                              *, prefix: str | None = None, group: ParamGroup | None = None,
-                              scale_attr: str | None = None):
-        if self.fmt == "hif8":
-            return self.ops.hifloat8_add_rms_norm_quantize(
-                x, residual, weight, eps, **self._scale_kw(group, scale_attr, prefix)
-            )
-        add_quant = getattr(self.ops.mxfp8_rmsnorm_quantize, "add_quant", None)
-        if add_quant is not None:
-            return add_quant(x, residual, weight, eps)
-        x_sum, normed = self.ops.add_rms_norm(x, residual, weight, eps)
-        return x_sum, self.quantize(
-            normed.reshape(-1, normed.shape[-1]), prefix=prefix, group=group, scale_attr=scale_attr
-        )
-
-    def silu_mul_quantize(self, gu: torch.Tensor, *, prefix: str | None = None,
-                          group: ParamGroup | None = None, scale_attr: str | None = None):
-        return getattr(self.ops, f"{self.op_prefix}_silu_mul_quantize")(
-            gu, **self._scale_kw(group, scale_attr, prefix)
-        )
+_StageQuant = StageQuant
 
 
 def _stage_quant(ops, config: QuantConfig | None, group: str, in_features: int | None = None,
-                 out_features: int | None = None) -> _StageQuant | None:
-    if config is None:
-        return None
-    name = config.method_for(group)
-    if name == "bf16":
-        return None
-    method = make_method(name, config)
-    if in_features is not None and out_features is not None and not method.supports(in_features, out_features):
-        return None
-    return _StageQuant(ops, method)
+                 out_features: int | None = None) -> StageQuant | None:
+    return stage_quant_for(config, group, in_features, out_features, ops=ops)
 
 
 def pad_vit_gate_up(
@@ -522,7 +430,7 @@ class OptimizedPrefill(nn.Module):
                 self.stage_ops = (
                     attn_op_name, "hifloat8_add_rms_norm_quantize", f"{op_pfx}_quantize",
                     "hifloat8_rms_norm_quantize", f"{op_pfx}_gemm_epilogue", f"{op_pfx}_gemm_glu_quantize",
-                    f"{op_pfx}_qkv_rope_kvcache",
+                    f"{op_pfx}_qkv_rope_kvcache", "hifloat8_post_attn_mlp_norm",
                 )
             else:
                 self.stage_ops = (
@@ -577,20 +485,33 @@ class OptimizedPrefill(nn.Module):
                 if i == last:
                     return
                 o = attn_op(q_rot, k_arg, v_arg)
-                o_q = pq.quantize(o.reshape(p, -1), prefix=f"{prefix}.o", group=layer, scale_attr="o")
-                o_out = pq.gemm_epilogue(o_q, pq.weight(layer, "o"), prefix=f"{prefix}.o").view(1, p, -1)
-                h, normed = pq.add_rms_norm_quantize(
-                    o_out, h, layer.post_norm, eps,
-                    prefix=f"{prefix}.mlp.gate_up", group=layer, scale_attr="gate_up",
-                )
-                hidden_q = pq.gemm_glu_quantize(normed, pq.weight(layer, "gate_up"),
-                                                prefix=f"{prefix}.mlp.down", group=layer, scale_attr="down")
-                down_out = pq.gemm_epilogue(hidden_q, pq.weight(layer, "down"),
-                                            prefix=f"{prefix}.mlp.down").view(1, p, -1)
-                h, normed = pq.add_rms_norm_quantize(
-                    down_out, h, self.layers[i + 1].input_norm, eps,
-                    prefix=f"prefill.layers.{i + 1}.qkv", group=self.layers[i + 1], scale_attr="qkv",
-                )
+                if pq.fmt == "hif8":
+                    h, _, normed = ops.hifloat8_post_attn_mlp_norm(
+                        o.reshape(p, -1), h, pq.weight(layer, "o"), layer.post_norm,
+                        pq.weight(layer, "gate_up"), pq.weight(layer, "down"),
+                        self.layers[i + 1].input_norm, eps,
+                        o_act_scale=pq.scale_kw(layer, "o", prefix=f"{prefix}.o")["scale"],
+                        gate_up_act_scale=pq.scale_kw(layer, "gate_up", prefix=f"{prefix}.mlp.gate_up")["scale"],
+                        down_act_scale=pq.scale_kw(layer, "down", prefix=f"{prefix}.mlp.down")["scale"],
+                        next_act_scale=pq.scale_kw(
+                            self.layers[i + 1], "qkv", prefix=f"prefill.layers.{i + 1}.qkv"
+                        )["scale"],
+                    )
+                else:
+                    o_q = pq.quantize(o.reshape(p, -1), prefix=f"{prefix}.o", group=layer, scale_attr="o")
+                    o_out = pq.gemm_epilogue(o_q, pq.weight(layer, "o"), prefix=f"{prefix}.o").view(1, p, -1)
+                    h, normed = pq.add_rms_norm_quantize(
+                        o_out, h, layer.post_norm, eps,
+                        prefix=f"{prefix}.mlp.gate_up", group=layer, scale_attr="gate_up",
+                    )
+                    hidden_q = pq.gemm_glu_quantize(normed, pq.weight(layer, "gate_up"),
+                                                    prefix=f"{prefix}.mlp.down", group=layer, scale_attr="down")
+                    down_out = pq.gemm_epilogue(hidden_q, pq.weight(layer, "down"),
+                                                prefix=f"{prefix}.mlp.down").view(1, p, -1)
+                    h, normed = pq.add_rms_norm_quantize(
+                        down_out, h, self.layers[i + 1].input_norm, eps,
+                        prefix=f"prefill.layers.{i + 1}.qkv", group=self.layers[i + 1], scale_attr="qkv",
+                    )
             return
         normed = ops.rms_norm(h, self.layers[0].input_norm, eps)
         for i, layer in enumerate(self.layers):
@@ -600,10 +521,10 @@ class OptimizedPrefill(nn.Module):
             if i == last:
                 return
             o = ops.causal_attention(q.view(1, p, heads, d), keys.transpose(0, 1)[None], values.transpose(0, 1)[None])
-            h, normed = ops.add_rms_norm(ops.gemm_epilogue(o.reshape(p, -1), layer.o).view(1, p, -1), h,
-                                         layer.post_norm, eps)
-            h, normed = ops.mlp_add_rms_norm(normed.view(p, -1), layer.gate_up, layer.down, h,
-                                             self.layers[i + 1].input_norm, eps)
+            h, normed = ops.post_attn_mlp_norm(
+                o.reshape(p, -1), h, layer.o, layer.post_norm, layer.gate_up, layer.down,
+                self.layers[i + 1].input_norm, eps, o_transposed=False, down_transposed=False,
+            )
 
 
 class OptimizedAction(nn.Module):
@@ -640,7 +561,8 @@ class OptimizedAction(nn.Module):
             if self._quant.fmt == "hif8":
                 head_ops = ("flow_velocity_euler", "linear", "silu", f"{op_pfx}_quantize",
                             "hifloat8_rms_norm_quantize", "hifloat8_add_rms_norm_quantize",
-                            f"{op_pfx}_gemm_epilogue", f"{op_pfx}_gemm_glu_quantize", f"{op_pfx}_qkv_rope_kvcache")
+                            f"{op_pfx}_gemm_epilogue", f"{op_pfx}_gemm_glu_quantize",
+                            f"{op_pfx}_qkv_rope_kvcache", "hifloat8_post_attn_mlp_norm")
             else:
                 head_ops = ("flow_velocity_euler", "linear", "silu", f"{op_pfx}_quantize",
                             f"{op_pfx}_rmsnorm_quantize", f"{op_pfx}_gemm_epilogue", f"{op_pfx}_gemm_glu_quantize",
@@ -738,30 +660,52 @@ class OptimizedAction(nn.Module):
                         heads, kv_heads, d, start=p, q_bnsd=False,
                     )
                     o = attn_op(q_rot, k_arg, v_arg, start, p, flash_mask=flash_mask)
-                    o_q = aq.quantize(o[0], prefix=f"{layer_prefix}.o", group=layer, scale_attr="o")
-                    o_out = aq.gemm_epilogue(o_q, aq.weight(layer, "o"), prefix=f"{layer_prefix}.o")[None]
-                    h, normed = aq.add_rms_norm_quantize(
-                        o_out, h, layer.post_norm, eps,
-                        prefix=f"{layer_prefix}.mlp.gate_up", group=layer, scale_attr="gate_up",
-                    )
-                    hidden_q = aq.gemm_glu_quantize(normed, aq.weight(layer, "gate_up"),
-                                                    prefix=f"{layer_prefix}.mlp.down", group=layer, scale_attr="down")
-                    down_out = aq.gemm_epilogue(hidden_q, aq.weight(layer, "down"),
-                                                prefix=f"{layer_prefix}.mlp.down")[None]
-                    if i == last:
-                        h, normed = ops.add_rms_norm(down_out, h, self.final_norm, eps)
-                    else:
-                        h, normed = aq.add_rms_norm_quantize(
-                            down_out, h, self.layers[i + 1].input_norm, eps,
-                            prefix=f"action.layers.{i + 1}.qkv", group=self.layers[i + 1], scale_attr="qkv",
+                    following = self.final_norm if i == last else self.layers[i + 1].input_norm
+                    if aq.fmt == "hif8":
+                        next_scale = (
+                            None
+                            if i == last
+                            else aq.scale_kw(
+                                self.layers[i + 1], "qkv", prefix=f"action.layers.{i + 1}.qkv"
+                            )["scale"]
                         )
+                        h, normed_bf16, normed_q = ops.hifloat8_post_attn_mlp_norm(
+                            o[0], h, aq.weight(layer, "o"), layer.post_norm,
+                            aq.weight(layer, "gate_up"), aq.weight(layer, "down"), following, eps,
+                            o_act_scale=aq.scale_kw(layer, "o", prefix=f"{layer_prefix}.o")["scale"],
+                            gate_up_act_scale=aq.scale_kw(
+                                layer, "gate_up", prefix=f"{layer_prefix}.mlp.gate_up"
+                            )["scale"],
+                            down_act_scale=aq.scale_kw(layer, "down", prefix=f"{layer_prefix}.mlp.down")["scale"],
+                            next_act_scale=next_scale,
+                        )
+                        normed = normed_bf16 if i == last else normed_q
+                    else:
+                        o_q = aq.quantize(o[0], prefix=f"{layer_prefix}.o", group=layer, scale_attr="o")
+                        o_out = aq.gemm_epilogue(o_q, aq.weight(layer, "o"), prefix=f"{layer_prefix}.o")[None]
+                        h, normed = aq.add_rms_norm_quantize(
+                            o_out, h, layer.post_norm, eps,
+                            prefix=f"{layer_prefix}.mlp.gate_up", group=layer, scale_attr="gate_up",
+                        )
+                        hidden_q = aq.gemm_glu_quantize(
+                            normed, aq.weight(layer, "gate_up"),
+                            prefix=f"{layer_prefix}.mlp.down", group=layer, scale_attr="down",
+                        )
+                        down_out = aq.gemm_epilogue(hidden_q, aq.weight(layer, "down"),
+                                                    prefix=f"{layer_prefix}.mlp.down")[None]
+                        if i == last:
+                            h, normed = ops.add_rms_norm(down_out, h, following, eps)
+                        else:
+                            h, normed = aq.add_rms_norm_quantize(
+                                down_out, h, following, eps,
+                                prefix=f"action.layers.{i + 1}.qkv", group=self.layers[i + 1], scale_attr="qkv",
+                            )
                 x = ops.flow_velocity_euler(x, normed, self.action_head.proj_back.weight, dts[step],
                                             dof_mask, padding, pinned_rows, prefix)
             out.copy_(x)
             return
         prefetch_weights, qkv_rope_kvcache = ops.prefetch_weights, ops.qkv_rope_kvcache
-        gemm_epilogue, gemm_glu_epilogue = ops.gemm_epilogue, ops.gemm_glu_epilogue
-        add_rms_norm = ops.add_rms_norm
+        post_attn_mlp_norm = ops.post_attn_mlp_norm
         for step in range(steps):
             tau = torch.where(pinned, torch.ones_like(times[step]), times[step])
             h = self.action_head.embed(x, tau, dof).to(DTYPE)
@@ -775,10 +719,11 @@ class OptimizedAction(nn.Module):
                                      keys, values, p, heads, kv_heads, d)
                 o = ops.prefix_kvcache_attention(q.view(1, horizon, heads, d), k_arg, v_arg, start, p,
                                                  flash_mask=flash_mask)
-                h, normed = add_rms_norm(gemm_epilogue(o[0], layer.o_t.t())[None], h, layer.post_norm, eps)
-                hidden = gemm_glu_epilogue(normed[0], layer.gate_up)
                 following = self.final_norm if i == last else self.layers[i + 1].input_norm
-                h, normed = add_rms_norm(gemm_epilogue(hidden, layer.down_t.t())[None], h, following, eps)
+                h, normed = post_attn_mlp_norm(
+                    o[0], h, layer.o_t, layer.post_norm, layer.gate_up, layer.down_t, following, eps,
+                    o_transposed=True, down_transposed=True,
+                )
             x = ops.flow_velocity_euler(x, normed, self.action_head.proj_back.weight, dts[step], dof_mask, padding,
                                         pinned_rows, prefix)
         ops.join_prefetch()

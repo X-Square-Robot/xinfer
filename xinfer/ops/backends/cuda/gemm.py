@@ -53,7 +53,13 @@ import torch
 
 from xinfer.ops.backends.cuda import gemm_tuning
 from xinfer.ops.backends.cuda._native import KERNELS, NATIVE, Carver, arch, derived, empty_mxfp8, lib, scratch
-from xinfer.ops.backends.cuda.norm import add_rms_norm, rmsnorm
+from xinfer.ops.backends.cuda.norm import (
+    add_rms_norm,
+    gated_residual_modulated_rms_norm,
+    identity_layer_norms_,
+    modulated_rms_norm,
+    rmsnorm,
+)
 from xinfer.ops.layout import mxfp8 as layout
 from xinfer.ops.reference import gemm as reference
 from xinfer.ops.registry import note_reference_call, register
@@ -436,6 +442,63 @@ def mlp_add_rms_norm(x, gate_up, down, residual, weight, eps):
         cls.run(c, down, residual.view(c.m, -1))  # adds into the residual in place
         return residual, rmsnorm(residual, weight, eps)
     return gemm_add_rms_norm(gemm_glu_epilogue(x, gate_up), down, residual, weight, eps)
+
+
+@register("identity_mlp_chain", backend="cuda", deterministic=False, **NATIVE)
+def identity_mlp_chain(h, branch, gate, gate_up_weights, down_weights, modulations, eps, *,
+                       pinned_modulations=None, pinned_rows=None, down_transposed=True):
+    if branch is not None:
+        h = h.clone()
+        branch = branch.clone()
+    for k in range(len(gate_up_weights)):
+        m_in = modulations[2 * k]
+        m_post = modulations[2 * k + 1]
+        if pinned_rows is not None and pinned_modulations is not None:
+            pm_in = pinned_modulations[2 * k]
+            pm_post = pinned_modulations[2 * k + 1]
+        else:
+            pm_in = pm_post = None
+        if k == 0 and branch is None:
+            normed0, gate0 = modulated_rms_norm(
+                h, m_in, eps, pinned_modulation=pm_in, pinned_rows=pinned_rows
+            )
+            normed, gate, h = gated_residual_modulated_rms_norm(
+                h, normed0, gate0, m_post, eps, pinned_modulation=pm_post, pinned_rows=pinned_rows
+            )
+        else:
+            gate = identity_layer_norms_(
+                h, branch, gate, m_in, m_post, eps,
+                pinned_input_modulation=pm_in, pinned_post_modulation=pm_post, pinned_rows=pinned_rows,
+            )
+            normed = branch
+        hid = gemm_glu_epilogue(normed.reshape(-1, normed.shape[-1]), gate_up_weights[k])
+        d_w = down_weights[k].t() if down_transposed else down_weights[k]
+        branch = gemm_epilogue(hid, d_w).reshape(h.shape)
+    return h, branch, gate
+
+
+@register("post_attn_mlp_norm", backend="cuda", deterministic=False, **NATIVE)
+def post_attn_mlp_norm(attn_out, residual, o_weight, post_norm, gate_up, down_weight, next_norm, eps, *,
+                       o_transposed=False, down_transposed=False):
+    o_w = o_weight.t() if o_transposed else o_weight
+    d_w = down_weight.t() if down_transposed else down_weight
+    h, mid = gemm_add_rms_norm(attn_out, o_w, residual, post_norm, eps)
+    return mlp_add_rms_norm(mid.reshape(-1, mid.shape[-1]), gate_up, d_w, h, next_norm, eps)
+
+
+@register("gated_post_attn_mlp", backend="cuda", deterministic=False, **NATIVE)
+def gated_post_attn_mlp(attn_out, residual, branch_gate, o_weight, post_mod, gate_up, down_weight, eps, *,
+                        pinned_post_mod=None, pinned_rows=None, o_transposed=True, down_transposed=True):
+    o_w = o_weight.t() if o_transposed else o_weight
+    d_w = down_weight.t() if down_transposed else down_weight
+    mixed = gemm_epilogue(attn_out, o_w).reshape(residual.shape)
+    mid, post_gate, h_out = gated_residual_modulated_rms_norm(
+        residual, mixed, branch_gate, post_mod, eps,
+        pinned_modulation=pinned_post_mod, pinned_rows=pinned_rows,
+    )
+    hid = gemm_glu_epilogue(mid.reshape(-1, mid.shape[-1]), gate_up)
+    branch_out = gemm_epilogue(hid, d_w).reshape(residual.shape)
+    return h_out, branch_out, post_gate
 
 
 PREFETCH_GRID = 2  # CTAs issuing the L2 prefetches: a few keep DRAM busy without taking SMs from the compute stream

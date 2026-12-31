@@ -122,10 +122,11 @@ MXFP8 = ("mxfp8_quantize", "mxfp8_layer_norm_quantize", "mxfp8_zero_centered_rms
 FUSED = ("gemm_epilogue", "gemm_split", "gemm_glu_epilogue", "qkv_rope_epilogue", "qkv_rope_split",
          "qkv_rope_kvcache", "rms_norm",
          "add_rms_norm", "gemm_add_rms_norm", "mlp_add_rms_norm", "prefix_kvcache_attention", "flow_velocity_euler")
-NANO = ("layer_norm_cast", "zero_centered_rms_norm", "add_zero_centered_rms_norm", "modulated_rms_norm",
-           "gated_residual_modulated_rms_norm", "identity_layer_norms_", "qkv_norm_split", "qkv_norm_rope_kvcache",
-           "rope_full", "rot_pos", "pos_embed_interp", "segment_attention", "gated_kvcache_attention",
-           "gated_delta_net", "flow_input_embed")
+NANO = ("layer_norm_cast", "add_layer_norm_cast", "zero_centered_rms_norm", "add_zero_centered_rms_norm",
+           "modulated_rms_norm", "gated_residual_modulated_rms_norm", "identity_layer_norms_", "qkv_norm_split",
+           "qkv_norm_rope_kvcache", "rope_full", "rot_pos", "pos_embed_interp", "segment_attention",
+           "gated_kvcache_attention", "gated_delta_net", "flow_input_embed", "action_step_preamble",
+           "identity_mlp_chain", "post_attn_mlp_norm", "gated_post_attn_mlp")
 PREFETCH = ("prefetch_weights", "join_prefetch")  # L2 prefetches on integrated GPUs, nothing elsewhere
 
 

@@ -47,8 +47,9 @@ FUSED_OPS = frozenset({
     "layer_norm_cast", "zero_centered_rms_norm", "add_zero_centered_rms_norm",
     "gated_delta_net", "rope_full", "qkv_norm_split",
     "segment_attention", "gated_causal_attention", "gated_kvcache_attention",
-    "flow_input_embed", "modulated_rms_norm",
+    "flow_input_embed", "action_step_preamble", "modulated_rms_norm",
     "gated_residual_modulated_rms_norm", "identity_layer_norms_", "qkv_norm_rope_kvcache",
+    "add_layer_norm_cast", "identity_mlp_chain", "post_attn_mlp_norm", "gated_post_attn_mlp",
     "mxfp8_rmsnorm_quantize", "mxfp8_silu_mul_quantize", "mxfp8_layer_norm_quantize",
     "mxfp8_zero_centered_rms_norm_quantize", "mxfp8_add_zero_centered_rms_norm_quantize",
     "mxfp8_gemm_epilogue", "mxfp8_gemm_glu_quantize", "mxfp8_qkv_rope_epilogue",
@@ -64,6 +65,7 @@ FUSED_OPS = frozenset({
     "hifloat8_cube_prefill_causal",
     "hifloat8_gemm_silu_mul", "hifloat8_gemm_residual",
     "hifloat8_gated_causal_attention", "hifloat8_gated_kvcache_attention",
+    "hifloat8_identity_mlp_chain", "hifloat8_post_attn_mlp_norm", "hifloat8_gated_post_attn_mlp",
 })
 
 for _spec in (
@@ -305,6 +307,28 @@ _cuda_kernel_specs = (
            "flow_velocity_euler(x[B, M, A] fp32, h[B, M, K] (normed), weight[A, K], dt, dof_mask=None,"
            " padding_velocity=None, pinned=None, pinned_values=None) -> fp32[B, M, A]  # flow velocity",
            flow.flow_velocity_euler),
+    OpSpec("action_step_preamble",
+           "action_step_preamble(positions[3, 1, M], inv_freq[R/2], mrope_section, prefix_p, *,"
+           " inference_delay=None, noise=None, prefix=None, padding_action=None)"
+           " -> (cos[M, R/2], sin[M, R/2], pinned_rows, prefix_len, z, padding)",
+           flow.action_step_preamble),
+    OpSpec("add_layer_norm_cast",
+           "add_layer_norm_cast(x[..., K], residual[..., K], weight[K], bias[K], eps, *, proj_bias=None)"
+           " -> (sum_out, normed)",
+           norm.add_layer_norm_cast),
+    OpSpec("identity_mlp_chain",
+           "identity_mlp_chain(h[1, M, K], branch, gate, gate_up_weights, down_weights, modulations, eps, *,"
+           " pinned_modulations=None, pinned_rows=None, down_transposed=True) -> (h_out, branch_out, gate_out)",
+           gemm.identity_mlp_chain),
+    OpSpec("post_attn_mlp_norm",
+           "post_attn_mlp_norm(attn_out[M, HD], residual, o_weight, post_norm[K], gate_up[2I, K], down_weight,"
+           " next_norm[K], eps, *, o_transposed=False, down_transposed=False) -> (h_out, normed_next)",
+           gemm.post_attn_mlp_norm),
+    OpSpec("gated_post_attn_mlp",
+           "gated_post_attn_mlp(attn_out[M, HD], residual, branch_gate, o_weight, post_mod, gate_up[2I, K],"
+           " down_weight, eps, *, pinned_post_mod=None, pinned_rows=None, o_transposed=True, down_transposed=True)"
+           " -> (h_out, branch_out, post_gate)",
+           gemm.gated_post_attn_mlp),
     # NVFP4 (xinfer/ops/reference/nvfp4.py): packed E2M1 uint8 [M, K/2] with E4M3 scales per 16 columns.
     OpSpec(
         "nvfp4_quantize",
@@ -522,6 +546,27 @@ _hifloat8_kernel_specs = (
         " gate_thd, *, seq_len, flash_mask=None, scale=None, q_scale=None, p_scale=None, scales_5=None,"
         " emit_hf8=False, out_scale=None) -> BF16 [B*M, HD] or (uint8, scale)",
         hifloat8.cube_action_splitkv,
+    ),
+    OpSpec(
+        "hifloat8_identity_mlp_chain",
+        "hifloat8_identity_mlp_chain(h[1, M, K], branch, gate, gate_up_weights, down_weights,"
+        " gate_up_act_scales, down_act_scales, modulations, eps, *, pinned_modulations=None,"
+        " pinned_rows=None) -> (h_out, branch_out, gate_out)",
+        hifloat8.identity_mlp_chain,
+    ),
+    OpSpec(
+        "hifloat8_post_attn_mlp_norm",
+        "hifloat8_post_attn_mlp_norm(attn_in, residual, o_weight, post_norm[K], gate_up_weight,"
+        " down_weight, next_norm[K], eps, *, gate_up_act_scale, down_act_scale, o_act_scale=None,"
+        " next_act_scale=None) -> (h_out, normed_bf16, next_q_pair)",
+        hifloat8.post_attn_mlp_norm,
+    ),
+    OpSpec(
+        "hifloat8_gated_post_attn_mlp",
+        "hifloat8_gated_post_attn_mlp(attn_in, residual, branch_gate, o_weight, post_mod,"
+        " gate_up_weight, down_weight, eps, *, gate_up_act_scale, down_act_scale, o_act_scale=None,"
+        " pinned_post_mod=None, pinned_rows=None) -> (h_out, branch_out, post_gate)",
+        hifloat8.gated_post_attn_mlp,
     ),
 )
 for _spec in _hifloat8_kernel_specs:

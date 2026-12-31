@@ -17,6 +17,7 @@ from xinfer.ops.backends.ascend._support import (
     PLATFORMS, PRIORITY, VERSION, canonical, entry, has_functions, partial, xc,
 )
 from xinfer.ops.reference.norm import (
+    add_layer_norm_cast as reference_add_layer_norm_cast,
     add_rms_norm as reference_add_rms_norm,
     add_zero_centered_rms_norm as reference_add_zero_centered_rms_norm,
     gated_residual_modulated_rms_norm as reference_gated_residual_modulated_rms_norm,
@@ -149,6 +150,26 @@ def layer_norm_cast(x, weight, bias, eps):
     # The entry normalizes in place and returns its first tensor, while this operator's contract is functional:
     # the caller keeps using ``x`` as its residual. Clone so the entry overwrites the copy.
     return _layernorm_inplace(x.clone(), weight, bias, float(eps))
+
+
+@register("add_layer_norm_cast", backend="ascend", priority=PRIORITY, platforms=PLATFORMS,
+          requires=xc,
+          version=VERSION)
+@partial(
+    reference_add_layer_norm_cast,
+    check=lambda x, residual, weight, bias, eps, *, proj_bias=None: (
+        _layer_norm_supported(x, weight, bias, eps)
+        and residual.device == x.device
+        and residual.shape == x.shape
+        and (proj_bias is None or (proj_bias.device == x.device and proj_bias.shape == (x.shape[-1],)))
+    ),
+)
+def add_layer_norm_cast(x, residual, weight, bias, eps, *, proj_bias=None):
+    total = x.float() + residual.float()
+    if proj_bias is not None:
+        total = total + proj_bias.float()
+    sum_out = total.to(x.dtype)
+    return sum_out, layer_norm_cast(sum_out, weight, bias, eps)
 
 
 def _zero_centered_supported(x, weight, eps):
