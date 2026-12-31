@@ -223,9 +223,33 @@ class OpTable:
         platform_name: name of the platform the selections were made for.
     """
 
-    def __init__(self, platform_name: str, selections: Mapping[str, Implementation]):
+    def __init__(
+        self,
+        platform_name: str,
+        selections: Mapping[str, Implementation],
+        *,
+        _wraps: tuple[Callable[[Implementation], Callable], ...] = (),
+    ):
         self.platform_name = platform_name
         self._selections = dict(selections)
+        self._wraps = tuple(_wraps)
+
+    @staticmethod
+    def _wrap_implementation(
+        implementation: Implementation, wrap: Callable[[Implementation], Callable]
+    ) -> Implementation:
+        function = wrap(implementation)
+        binder = getattr(implementation.function, "bind", None)
+        if binder is not None:
+            def bind(*, layer_index, _i=implementation, _binder=binder):
+                return wrap(replace(_i, function=_binder(layer_index=layer_index)))
+            function.bind = bind
+        if getattr(implementation.function, "_needs_dispatch_table", False):
+            try:
+                function._needs_dispatch_table = True
+            except AttributeError:
+                pass
+        return replace(implementation, function=function)
 
     def wrapped(self, wrap: Callable[[Implementation], Callable]) -> "OpTable":
         """A copy of this table whose operators call ``wrap(implementation)`` instead, for instrumentation.
@@ -241,21 +265,24 @@ class OpTable:
         Returns:
             The wrapped ``OpTable``.
         """
-        selections = {}
-        for name, implementation in self._selections.items():
-            function = wrap(implementation)
-            binder = getattr(implementation.function, "bind", None)
-            if binder is not None:
-                def bind(*, layer_index, _i=implementation, _binder=binder):
-                    return wrap(replace(_i, function=_binder(layer_index=layer_index)))
-                function.bind = bind
-            if getattr(implementation.function, "_needs_dispatch_table", False):
-                try:
-                    function._needs_dispatch_table = True
-                except AttributeError:
-                    pass
-            selections[name] = replace(implementation, function=function)
-        return OpTable(self.platform_name, selections)
+        selections = {
+            name: self._wrap_implementation(implementation, wrap)
+            for name, implementation in self._selections.items()
+        }
+        return OpTable(self.platform_name, selections, _wraps=(*self._wraps, wrap))
+
+    def replacing(self, replacements: Mapping[str, Implementation]) -> "OpTable":
+        """A copy of this table with ``replacements`` substituted while preserving active ``wrapped`` hooks."""
+        unknown = set(replacements) - set(self._selections)
+        if unknown:
+            raise KeyError(f"unknown operators in table replacement: {sorted(unknown)}")
+        merged = dict(self._selections)
+        for name, implementation in replacements.items():
+            current = implementation
+            for wrap in self._wraps:
+                current = self._wrap_implementation(current, wrap)
+            merged[name] = current
+        return OpTable(self.platform_name, merged, _wraps=self._wraps)
 
     def __getattr__(self, name: str) -> Callable:
         """The selected implementation's callable for operator ``name``.

@@ -5,6 +5,7 @@ import torch
 
 from xinfer import ops
 from xinfer.ops import Contract, OpRegistry, OpSpec, use_ops
+from xinfer.ops.registry import current_dispatch_table
 from xinfer.platforms.interface import Platform, PlatformCapabilities
 
 
@@ -412,3 +413,56 @@ def test_wrapped_wraps_only_table_entries_under_their_own_names():
     assert wrapped.double(3) == 30
     assert seen == ["double"]
     assert wrapped.report() == custom.report()
+
+
+def test_wrapped_table_preserves_instrumentation_when_replacing_implementations():
+    reg = OpRegistry()
+    reg.define(OpSpec("op", "op(x) -> x", lambda x: x + 1))
+
+    def fast_fn(x):
+        return x * 10, current_dispatch_table()
+
+    fast_fn.can_fuse = lambda x: x > 0
+    fast_fn.sub_op = lambda x: x * 20
+    fast_fn.bind = lambda *, layer_index: (lambda x: x * 10 + layer_index)
+    fast_fn._needs_dispatch_table = True
+    base_impl = reg.add("op", lambda x: x + 2, backend="ascend", library="kernels", platforms=("ascend",), contract=TOL)
+    fast_impl = reg.add("op", fast_fn, backend="ascend", library="alt", platforms=("ascend",), contract=TOL)
+    assert base_impl.name == "ascend:kernels"
+
+    calls = []
+
+    def make_recorder(tag):
+        def recorder(implementation):
+            def call(*args, **kwargs):
+                calls.append((tag, implementation.op, implementation.name))
+                return implementation.function(*args, **kwargs)
+
+            return call
+
+        return recorder
+
+    table = (
+        reg.build_table(_platform("ascend-950dt9582", "ascend950dt9582", "ascend"), backends={"op": "ascend:kernels"})
+        .wrapped(make_recorder("inner"))
+        .wrapped(make_recorder("outer"))
+    )
+    assert table.op(3) == 5
+    replaced = table.replacing({"op": fast_impl})
+    assert replaced.selection("op").name == "ascend:alt"
+    assert not hasattr(replaced.op, "can_fuse")
+    assert not hasattr(replaced.op, "sub_op")
+    val, active_tbl = replaced.op(3)
+    assert val == 30 and active_tbl is replaced
+    bound = replaced.bind("op", layer_index=7)
+    assert bound(3) == 37
+    assert calls == [
+        ("outer", "op", "ascend:kernels"),
+        ("inner", "op", "ascend:kernels"),
+        ("outer", "op", "ascend:alt"),
+        ("inner", "op", "ascend:alt"),
+        ("outer", "op", "ascend:alt"),
+        ("inner", "op", "ascend:alt"),
+    ]
+    with pytest.raises(KeyError, match="unknown operators"):
+        replaced.replacing({"missing": fast_impl})
